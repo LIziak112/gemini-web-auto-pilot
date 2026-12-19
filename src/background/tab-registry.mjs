@@ -65,9 +65,13 @@ export class TabRegistry {
     return true;
   }
 
-  updateTelemetry(tabId, patch = {}) {
+  updateTelemetry(tabId, rawPatch = {}) {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
+    const patch =
+      rawPatch && typeof rawPatch.payload === 'object' && rawPatch.payload !== null
+        ? { ...rawPatch, ...rawPatch.payload }
+        : rawPatch || {};
 
     if (typeof patch.url === 'string') entry.url = patch.url;
     if (typeof patch.title === 'string') entry.title = patch.title;

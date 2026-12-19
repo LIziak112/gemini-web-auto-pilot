@@ -136,13 +136,28 @@ export function createContentAutoPilot(env = {}) {
   }
 
   function connectPort() {
-    disconnectPort();
-    if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') return;
+    clearTimer(portRotateTimer);
+    portRotateTimer = null;
+    const prevPort = port;
+    if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') {
+      disconnectPort();
+      return;
+    }
 
     try {
       const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
-      if (!nextPort) return;
+      if (!nextPort) {
+        disconnectPort();
+        return;
+      }
       port = nextPort;
+      if (prevPort && prevPort !== nextPort) {
+        try {
+          prevPort.disconnect?.();
+        } catch {
+          // ignore
+        }
+      }
       if (port.onMessage && typeof port.onMessage.addListener === 'function') {
         port.onMessage.addListener(handlePortMessage);
       }
