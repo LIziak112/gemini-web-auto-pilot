@@ -6,6 +6,7 @@
   "license": "MIT",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "pack": "node scripts/pack.mjs",
     "test": "node --test tests/*.test.mjs",
     "test:pr1": "node --test tests/matcher.test.mjs"
   }
