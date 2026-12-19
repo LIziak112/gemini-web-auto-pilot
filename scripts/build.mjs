@@ -17,125 +17,220 @@ const FORBIDDEN_CSP_SINKS = [
   { name: 'new Function(', re: /\bnew\s+Function\s*\(/ },
 ];
 
-export function transformModuleSource(source, relPath = '<module>') {
-  const lines = source.split(/\r?\n/);
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'delete',
+  'void',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'new',
+  'yield',
+  'await',
+  'else',
+  'do',
+]);
+
+/**
+ * Lexical scanner that masks comments, strings, template literals, and regex literals
+ * into equal-length spaces (preserving newlines and character offsets) so top-level
+ * import/export parsing never misfires on string/template/regex contents.
+ */
+export function maskNonCodeRegions(source) {
+  const len = source.length;
+  const chars = Array.from(source);
   let i = 0;
-  let inBlockComment = false;
+  let lastSigChar = '';
+  let lastWord = '';
+  const templateBraceDepthStack = [];
 
-  // Strictly strip ONLY contiguous header-level relative ESM imports so strings/templates below are untouched
-  while (i < lines.length) {
-    const trimmed = lines[i].trim();
-    if (inBlockComment) {
-      if (trimmed.includes('*/')) {
-        inBlockComment = false;
+  const blankRange = (start, end) => {
+    for (let k = start; k < end; k++) {
+      if (chars[k] !== '\n' && chars[k] !== '\r') {
+        chars[k] = ' ';
       }
-      i += 1;
-      continue;
     }
-    if (!trimmed || trimmed.startsWith('//')) {
-      i += 1;
-      continue;
-    }
-    if (trimmed.startsWith('/*')) {
-      if (!trimmed.includes('*/')) {
-        inBlockComment = true;
+  };
+
+  const canStartRegex = () => {
+    if (!lastSigChar) return true;
+    if ('({[=:;,!&|?+-*~^%<>'.includes(lastSigChar)) return true;
+    if (lastWord && REGEX_PRECEDING_KEYWORDS.has(lastWord)) return true;
+    return false;
+  };
+
+  const consumeTemplateTail = (openBacktickIdx) => {
+    let pos = openBacktickIdx + 1;
+    while (pos < len) {
+      const c = source[pos];
+      if (c === '\\') {
+        pos += 2;
+        continue;
       }
-      i += 1;
+      if (c === '`') {
+        blankRange(openBacktickIdx, pos + 1);
+        lastSigChar = '`';
+        lastWord = '';
+        return pos + 1;
+      }
+      if (c === '$' && source[pos + 1] === '{') {
+        blankRange(openBacktickIdx, pos + 2);
+        templateBraceDepthStack.push(0);
+        lastSigChar = '{';
+        lastWord = '';
+        return pos + 2;
+      }
+      pos += 1;
+    }
+    blankRange(openBacktickIdx, len);
+    return len;
+  };
+
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (templateBraceDepthStack.length > 0) {
+      if (ch === '{') {
+        templateBraceDepthStack[templateBraceDepthStack.length - 1] += 1;
+        lastSigChar = '{';
+        lastWord = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        const topDepth = templateBraceDepthStack[templateBraceDepthStack.length - 1];
+        if (topDepth === 0) {
+          templateBraceDepthStack.pop();
+          i = consumeTemplateTail(i);
+          continue;
+        }
+        templateBraceDepthStack[templateBraceDepthStack.length - 1] -= 1;
+        lastSigChar = '}';
+        lastWord = '';
+        i += 1;
+        continue;
+      }
+    }
+
+    if (ch === '/' && next === '/') {
+      const start = i;
+      i += 2;
+      while (i < len && source[i] !== '\n') i += 1;
+      blankRange(start, i);
       continue;
     }
-    if (!/^import(?:\s|\{|\*)/.test(trimmed)) {
-      break;
+
+    if (ch === '/' && next === '*') {
+      const start = i;
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i = Math.min(len, i + 2);
+      blankRange(start, i);
+      continue;
     }
 
-    const start = i;
-    let stmt = lines[i];
-    while (!stmt.includes(';') && i + 1 < lines.length) {
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      const start = i;
       i += 1;
-      stmt += '\n' + lines[i];
+      while (i < len) {
+        if (source[i] === '\\') {
+          i += 2;
+        } else if (source[i] === quote) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      blankRange(start, i);
+      lastSigChar = quote;
+      lastWord = '';
+      continue;
     }
 
-    if (/\bas\b/.test(stmt)) {
-      throw new Error(`[build] Aliased or namespace import is not supported in ${relPath}: ${stmt.trim()}`);
-    }
-    const stmtNoComment = stmt.replace(/\/\/[^\n]*$/gm, '').trim();
-    if (!/['"]\.\.?\/[^'"]+['"]\s*;$/.test(stmtNoComment)) {
-      throw new Error(`[build] Non-relative import is not allowed in ${relPath}: ${stmt.trim()}`);
+    if (ch === '`') {
+      i = consumeTemplateTail(i);
+      continue;
     }
 
-    for (let k = start; k <= i; k++) {
-      lines[k] = '';
+    if (ch === '/' && canStartRegex()) {
+      const start = i;
+      i += 1;
+      let inCharClass = false;
+      while (i < len) {
+        const rc = source[i];
+        if (rc === '\\') {
+          i += 2;
+          continue;
+        }
+        if (rc === '[') inCharClass = true;
+        else if (rc === ']') inCharClass = false;
+        else if (rc === '/' && !inCharClass) {
+          i += 1;
+          while (i < len && /[A-Za-z]/.test(source[i])) i += 1;
+          break;
+        } else if (rc === '\n' || rc === '\r') {
+          break;
+        }
+        i += 1;
+      }
+      blankRange(start, i);
+      lastSigChar = '/';
+      lastWord = '';
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && /[A-Za-z0-9_$]/.test(source[i])) i += 1;
+      lastWord = source.slice(start, i);
+      lastSigChar = source[i - 1];
+      continue;
+    }
+
+    if (!/\s/.test(ch)) {
+      lastSigChar = ch;
+      lastWord = '';
     }
     i += 1;
   }
 
-  const outLines = [];
-  let inTemplate = false;
-  let inMultiComment = false;
+  return chars.join('');
+}
 
-  for (let idx = 0; idx < lines.length; idx++) {
-    let line = lines[idx];
-    const activeOutsideLiteral = !inTemplate && !inMultiComment;
-
-    if (activeOutsideLiteral) {
-      if (/^\s*import\s+[\w*{]/.test(line)) {
-        throw new Error(`[build] Mid-file import statement is not allowed in ${relPath}`);
-      }
-      line = line.replace(/^\s*export\s+\{[^;{}]*\}(?:\s+from\s+['"][^'"]+['"])?;\s*$/, '');
-      line = line.replace(/^export\s+(?:default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\b)/, '');
-    }
-
-    // Track multiline block comments & backtick template literals across lines
-    let pos = 0;
-    while (pos < line.length) {
-      if (inMultiComment) {
-        const endC = line.indexOf('*/', pos);
-        if (endC === -1) break;
-        inMultiComment = false;
-        pos = endC + 2;
-        continue;
-      }
-      if (inTemplate) {
-        const ch = line[pos];
-        if (ch === '\\') {
-          pos += 2;
-          continue;
-        }
-        if (ch === '`') {
-          inTemplate = false;
-        }
-        pos += 1;
-        continue;
-      }
-      const ch = line[pos];
-      const next = line[pos + 1];
-      if (ch === '/' && next === '/') break;
-      if (ch === '/' && next === '*') {
-        inMultiComment = true;
-        pos += 2;
-        continue;
-      }
-      if (ch === "'" || ch === '"') {
-        const quote = ch;
-        pos += 1;
-        while (pos < line.length) {
-          if (line[pos] === '\\') pos += 2;
-          else if (line[pos] === quote) { pos += 1; break; }
-          else pos += 1;
-        }
-        continue;
-      }
-      if (ch === '`') {
-        inTemplate = true;
-        pos += 1;
-        continue;
-      }
-      pos += 1;
-    }
-
-    outLines.push(line);
+function parseImportSpecifiers(clause) {
+  const trimmed = clause.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('*')) {
+    const nsMatch = trimmed.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/);
+    if (!nsMatch) throw new Error(`Unsupported namespace import clause: ${clause}`);
+    return [{ imported: '*', local: nsMatch[1] }];
   }
-
-  return outLines.join('\n').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) {
+    throw new Error(`Default imports are not supported in internal modules: ${clause}`);
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return [];
+  return inner
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const asMatch = part.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+      if (asMatch) {
+        return { imported: asMatch[1], local: asMatch[2], aliased: true };
+      }
+      if (!/^[A-Za-z_$][\w$]*$/.test(part)) {
+        throw new Error(`Invalid import specifier "${part}"`);
+      }
+      return { imported: part, local: part, aliased: false };
+    });
 }
 
 function extractDeclaredIdentifiers(declBody) {
@@ -150,32 +245,184 @@ function extractDeclaredIdentifiers(declBody) {
     .filter((id) => /^[A-Za-z_$][\w$]*$/.test(id));
 }
 
-function assertNoDuplicateTopLevelDecls(moduleEntries, bundleLabel) {
-  const seen = new Map();
-  const fnOrClassRegex = /^(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)\b/gm;
-  const varDeclRegex = /^(?:const|let|var)\s+([^;\n]+)/gm;
+/**
+ * Parses a module using lexical masking, returning:
+ * - imports: [{ specifiers, sourcePath }]
+ * - exports: [{ local, exported }]
+ * - strippedCode: module body with import/export syntax removed cleanly
+ */
+export function analyzeModuleSource(source, relPath = '<module>', { allowAliases = true } = {}) {
+  const masked = maskNonCodeRegions(source);
+  const edits = [];
+  const imports = [];
+  const exports = [];
 
-  const recordSymbol = (symbol, relPath) => {
-    const prev = seen.get(symbol);
-    if (prev && prev !== relPath) {
-      throw new Error(
-        `[build] Duplicate top-level declaration "${symbol}" in ${bundleLabel}: defined in both ${prev} and ${relPath}`,
-      );
+  // 1. Parse all top-level import statements in masked code
+  const importRegex = /(?:^|\n)[ \t]*import\b([\s\S]*?);/g;
+  let m;
+  while ((m = importRegex.exec(masked)) !== null) {
+    const stmtOffset = m[0].startsWith('\n') ? m.index + 1 : m.index;
+    let stmtEnd = m.index + m[0].length;
+    const lineEndIdx = source.indexOf('\n', stmtEnd);
+    const restOfLine = lineEndIdx === -1 ? source.slice(stmtEnd) : source.slice(stmtEnd, lineEndIdx);
+    if (/^[ \t]*(?:\/\/[^\r\n]*)?\r?$/.test(restOfLine)) {
+      stmtEnd = lineEndIdx === -1 ? source.length : lineEndIdx;
     }
-    seen.set(symbol, relPath);
-  };
+    const rawStmt = source.slice(stmtOffset, stmtEnd);
+    const rawNoComments = rawStmt
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/\/\/[^\n]*/g, ' ')
+      .trim();
 
-  for (const { relPath, code } of moduleEntries) {
-    let match;
-    while ((match = fnOrClassRegex.exec(code)) !== null) {
-      recordSymbol(match[1], relPath);
+    // Verify no non-import code appeared before a mid-file import
+    const beforeMasked = masked.slice(0, stmtOffset);
+    const priorNonImport = beforeMasked
+      .replace(/(?:^|\n)[ \t]*import\b[\s\S]*?;/g, ' ')
+      .trim();
+    if (priorNonImport.length > 0) {
+      throw new Error(`[build] Mid-file import statement is not allowed in ${relPath}`);
     }
-    while ((match = varDeclRegex.exec(code)) !== null) {
-      for (const sym of extractDeclaredIdentifiers(match[1])) {
-        recordSymbol(sym, relPath);
+
+    const fromMatch = rawNoComments.match(/^import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]\s*;$/);
+    const sideEffectMatch = !fromMatch ? rawNoComments.match(/^import\s+['"]([^'"]+)['"]\s*;$/) : null;
+    if (!fromMatch && !sideEffectMatch) {
+      throw new Error(`[build] Malformed import in ${relPath}: ${rawStmt.trim()}`);
+    }
+
+    const moduleSpec = fromMatch ? fromMatch[2] : sideEffectMatch[1];
+    if (!/^\.\.?\//.test(moduleSpec)) {
+      throw new Error(`[build] Non-relative import is not allowed in ${relPath}: ${rawStmt.trim()}`);
+    }
+
+    let specifiers = [];
+    if (fromMatch) {
+      const clause = fromMatch[1].trim();
+      if (!allowAliases && /\bas\b/.test(clause)) {
+        throw new Error(`[build] Aliased or namespace import is not supported in ${relPath}: ${rawStmt.trim()}`);
+      }
+      specifiers = parseImportSpecifiers(clause);
+    }
+
+    imports.push({ specifiers, sourcePath: moduleSpec });
+    edits.push({ start: stmtOffset, end: stmtEnd, replacement: '' });
+  }
+
+  // Catch any un-semicoloned or malformed import statements left in masked code
+  const leftoverMasked = edits.reduceRight(
+    (acc, e) => acc.slice(0, e.start) + acc.slice(e.end),
+    masked,
+  );
+  if (/(?:^|\n)[ \t]*import(?:\s|\{|\*|['"])/.test(leftoverMasked)) {
+    const badLine = source.split(/\r?\n/).find((l) => /^\s*import\b/.test(l)) || 'import';
+    if (!/['"]\.\.?\/[^'"]+['"]/.test(badLine)) {
+      throw new Error(`[build] Non-relative import is not allowed in ${relPath}: ${badLine.trim()}`);
+    }
+    throw new Error(`[build] Malformed or mid-file import statement is not allowed in ${relPath}`);
+  }
+
+  // 2. Parse export declarations: `export async function foo`, `export function foo`, `export class Foo`, `export const/let/var ...`
+  const exportDeclRegex = /(?:^|\n)([ \t]*)export\s+(?:default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\b)/g;
+  while ((m = exportDeclRegex.exec(masked)) !== null) {
+    const hasLeadingNewline = m[0].startsWith('\n');
+    const indentLen = m[1].length;
+    const kwStart = m.index + (hasLeadingNewline ? 1 : 0) + indentLen;
+    const kwEnd = m.index + m[0].length;
+    edits.push({ start: kwStart, end: kwEnd, replacement: '' });
+
+    const tailMasked = masked.slice(kwEnd);
+    const fnOrClass = tailMasked.match(/^(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/);
+    if (fnOrClass) {
+      exports.push({ local: fnOrClass[1], exported: fnOrClass[1] });
+    } else {
+      const varMatch = tailMasked.match(/^(?:const|let|var)\s+([^;\n]+)/);
+      if (varMatch) {
+        const rawDeclSlice = source.slice(kwEnd, kwEnd + varMatch[0].length);
+        const declBody = rawDeclSlice.replace(/^(?:const|let|var)\s+/, '');
+        for (const id of extractDeclaredIdentifiers(declBody)) {
+          exports.push({ local: id, exported: id });
+        }
       }
     }
   }
+
+  // 3. Parse named export lists: `export { a, b as c };` or `export { a } from './dep.mjs';`
+  const exportListRegex = /(?:^|\n)[ \t]*export\s*\{([^}]*)\}(?:\s*from\s*['"]([^'"]+)['"])?\s*;?/g;
+  while ((m = exportListRegex.exec(masked)) !== null) {
+    const stmtStart = m[0].startsWith('\n') ? m.index + 1 : m.index;
+    const stmtEnd = m.index + m[0].length;
+    const rawClause = source.slice(m.index + m[0].indexOf('{') + 1, m.index + m[0].indexOf('}'));
+    const reExportFrom = m[2]
+      ? source
+          .slice(stmtStart, stmtEnd)
+          .match(/from\s*['"]([^'"]+)['"]/)?.[1] ?? null
+      : null;
+
+    if (reExportFrom && !/^\.\.?\//.test(reExportFrom)) {
+      throw new Error(`[build] Non-relative re-export is not allowed in ${relPath}`);
+    }
+
+    const items = rawClause
+      .replace(/\/\*[\s\S]*?\*\//g, ' ')
+      .replace(/\/\/[^\n]*/g, ' ')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const reExportSpecs = [];
+    for (const item of items) {
+      const asMatch = item.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+      const local = asMatch ? asMatch[1] : item;
+      const exported = asMatch ? asMatch[2] : item;
+      if (reExportFrom) {
+        reExportSpecs.push({ imported: local, local: `__reexport_${exported}`, exported });
+      } else {
+        exports.push({ local, exported });
+      }
+    }
+
+    if (reExportFrom) {
+      imports.push({
+        specifiers: reExportSpecs.map((s) => ({ imported: s.imported, local: s.local, aliased: true })),
+        sourcePath: reExportFrom,
+      });
+      for (const s of reExportSpecs) {
+        exports.push({ local: s.local, exported: s.exported });
+      }
+    }
+
+    edits.push({ start: stmtStart, end: stmtEnd, replacement: '' });
+  }
+
+  edits.sort((a, b) => b.start - a.start);
+  let out = source;
+  for (const edit of edits) {
+    out = out.slice(0, edit.start) + edit.replacement + out.slice(edit.end);
+  }
+
+  return {
+    imports,
+    exports,
+    strippedCode: out.trim(),
+  };
+}
+
+export function transformModuleSource(source, relPath = '<module>') {
+  return analyzeModuleSource(source, relPath, { allowAliases: false }).strippedCode;
+}
+
+function indentBlock(code, spaces = 2) {
+  const pad = ' '.repeat(spaces);
+  return code
+    .split('\n')
+    .map((line) => (line.trim().length > 0 ? pad + line : ''))
+    .join('\n');
+}
+
+function makeModuleVarName(relPath, index) {
+  const base = path
+    .basename(relPath, path.extname(relPath))
+    .replace(/[^A-Za-z0-9_$]/g, '_');
+  return `__gwap_m${index}_${base}`;
 }
 
 function assertCspAndSyntaxGates(code, bundleLabel, { isClassicScript = false } = {}) {
@@ -192,7 +439,6 @@ function assertCspAndSyntaxGates(code, bundleLabel, { isClassicScript = false } 
   } else if (typeof vm.SourceTextModule === 'function') {
     new vm.SourceTextModule(code, { identifier: bundleLabel });
   } else {
-    // Parse ESM bundle by stripping top-level export keywords in a scratch syntax check
     const syntaxProbe = code
       .replace(/^export\s+(?:default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, '')
       .replace(/^\s*export\s+\{[^;{}]*\};\s*$/gm, '');
@@ -200,72 +446,166 @@ function assertCspAndSyntaxGates(code, bundleLabel, { isClassicScript = false } 
   }
 }
 
-export function bundleModules(relPaths, { wrapIife = false, bundleLabel = 'bundle' } = {}) {
-  const entries = relPaths.map((relPath) => {
-    const absPath = path.join(ROOT_DIR, relPath);
+/**
+ * Automatically walks the relative ESM dependency graph from `entryRelPath` in topological post-order
+ * and emits lexically isolated module closures so private top-level helpers across modules never collide.
+ */
+export function bundleEntry(entryRelPath, { wrapIife = false, bundleLabel = entryRelPath } = {}) {
+  const visited = new Set();
+  const visiting = new Set();
+  const ordered = [];
+
+  function visit(relPath) {
+    const normRel = relPath.split(path.sep).join('/');
+    if (visited.has(normRel)) return normRel;
+    if (visiting.has(normRel)) {
+      throw new Error(`[build] Circular dependency detected involving ${normRel}`);
+    }
+    visiting.add(normRel);
+
+    const absPath = path.join(ROOT_DIR, normRel);
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`[build] Missing imported module "${normRel}"`);
+    }
     const raw = fs.readFileSync(absPath, 'utf8');
-    const code = transformModuleSource(raw, relPath);
-    return { relPath, code };
+    const analysis = analyzeModuleSource(raw, normRel, { allowAliases: true });
+
+    const resolvedDeps = [];
+    for (const imp of analysis.imports) {
+      const targetAbs = path.resolve(path.dirname(absPath), imp.sourcePath);
+      const targetRel = path.relative(ROOT_DIR, targetAbs).split(path.sep).join('/');
+      visit(targetRel);
+      resolvedDeps.push({ ...imp, targetRel });
+    }
+
+    visiting.delete(normRel);
+    visited.add(normRel);
+    ordered.push({
+      relPath: normRel,
+      imports: resolvedDeps,
+      exports: analysis.exports,
+      strippedCode: analysis.strippedCode,
+    });
+    return normRel;
+  }
+
+  visit(entryRelPath);
+
+  const moduleVarByPath = new Map();
+  ordered.forEach((mod, idx) => {
+    moduleVarByPath.set(mod.relPath, makeModuleVarName(mod.relPath, idx));
   });
 
-  assertNoDuplicateTopLevelDecls(entries, bundleLabel);
+  const chunks = [];
+  for (let idx = 0; idx < ordered.length; idx++) {
+    const mod = ordered[idx];
+    const modVar = moduleVarByPath.get(mod.relPath);
+    const isEntry = idx === ordered.length - 1;
 
-  const body = entries.map((e) => `// --- ${e.relPath} ---\n${e.code}`).join('\n\n');
-  const bundled = wrapIife ? `(() => {\n'use strict';\n\n${body}\n})();\n` : `${body}\n`;
+    const importBindings = [];
+    for (const imp of mod.imports) {
+      const depVar = moduleVarByPath.get(imp.targetRel);
+      const nsSpecs = imp.specifiers.filter((s) => s.imported === '*');
+      const namedSpecs = imp.specifiers.filter((s) => s.imported !== '*');
+
+      for (const ns of nsSpecs) {
+        importBindings.push(`const ${ns.local} = ${depVar};`);
+      }
+      if (namedSpecs.length > 0) {
+        const fields = namedSpecs
+          .map((s) => (s.imported === s.local ? s.local : `${s.imported}: ${s.local}`))
+          .join(', ');
+        importBindings.push(`const { ${fields} } = ${depVar};`);
+      }
+    }
+
+    const uniqueExports = [];
+    const seenExported = new Set();
+    for (const exp of mod.exports) {
+      if (!seenExported.has(exp.exported)) {
+        seenExported.add(exp.exported);
+        uniqueExports.push(exp);
+      }
+    }
+
+    const returnFields = uniqueExports
+      .map((e) => (e.local === e.exported ? e.exported : `${e.exported}: ${e.local}`))
+      .join(', ');
+
+    const innerParts = [];
+    if (importBindings.length > 0) {
+      innerParts.push(importBindings.join('\n'));
+    }
+    if (mod.strippedCode) {
+      innerParts.push(mod.strippedCode);
+    }
+    if (uniqueExports.length > 0 && (!isEntry || !wrapIife)) {
+      innerParts.push(`return Object.freeze({ ${returnFields} });`);
+    }
+
+    const closureBody = indentBlock(innerParts.join('\n\n'), 2);
+    if (isEntry && wrapIife) {
+      chunks.push(`// --- ${mod.relPath} ---\n(() => {\n${closureBody}\n})();`);
+    } else {
+      chunks.push(`// --- ${mod.relPath} ---\nconst ${modVar} = (() => {\n${closureBody}\n})();`);
+      if (isEntry && !wrapIife && uniqueExports.length > 0) {
+        const entryDestructure = uniqueExports.map((e) => e.exported).join(', ');
+        chunks.push(`const { ${entryDestructure} } = ${modVar};\nexport { ${entryDestructure} };`);
+      }
+    }
+  }
+
+  const joined = chunks.join('\n\n');
+  const bundled = wrapIife
+    ? `(() => {\n'use strict';\n\n${indentBlock(joined, 2)}\n})();\n`
+    : `${joined}\n`;
 
   assertCspAndSyntaxGates(bundled, bundleLabel, { isClassicScript: wrapIife });
   return bundled;
+}
+
+export function bundleModules(relPaths, { wrapIife = false, bundleLabel = 'bundle' } = {}) {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) {
+    throw new Error('[build] bundleModules requires at least one module path');
+  }
+  return bundleEntry(relPaths[relPaths.length - 1], { wrapIife, bundleLabel });
 }
 
 export function build() {
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   fs.mkdirSync(DIST_DIR, { recursive: true });
 
-  // 1. Background service worker (ES module)
-  const swBundle = bundleModules(
-    [
-      'src/shared/contracts.mjs',
-      'src/background/tab-registry.mjs',
-      'src/background/service-worker.mjs',
-    ],
-    { bundleLabel: 'dist/service-worker.js' },
-  );
-  fs.writeFileSync(path.join(DIST_DIR, 'service-worker.js'), swBundle, 'utf8');
+  const targets = [
+    {
+      entry: 'src/background/service-worker.mjs',
+      out: 'service-worker.js',
+      wrapIife: false,
+    },
+    {
+      entry: 'src/content/raf-keepalive-main.mjs',
+      out: 'raf-keepalive-main.js',
+      wrapIife: true,
+    },
+    {
+      entry: 'src/content/index.mjs',
+      out: 'content.js',
+      wrapIife: true,
+    },
+    {
+      entry: 'src/popup/popup.mjs',
+      out: 'popup.js',
+      wrapIife: false,
+    },
+  ];
 
-  // 2. MAIN-world background requestAnimationFrame keepalive (classic IIFE)
-  const rafBundle = bundleModules(
-    ['src/content/raf-keepalive-main.mjs'],
-    { wrapIife: true, bundleLabel: 'dist/raf-keepalive-main.js' },
-  );
-  fs.writeFileSync(path.join(DIST_DIR, 'raf-keepalive-main.js'), rafBundle, 'utf8');
+  for (const target of targets) {
+    const bundled = bundleEntry(target.entry, {
+      wrapIife: target.wrapIife,
+      bundleLabel: `dist/${target.out}`,
+    });
+    fs.writeFileSync(path.join(DIST_DIR, target.out), bundled, 'utf8');
+  }
 
-  // 3. ISOLATED-world content script (classic IIFE)
-  const contentBundle = bundleModules(
-    [
-      'src/shared/contracts.mjs',
-      'src/shared/dom-walker.mjs',
-      'src/shared/matcher.mjs',
-      'src/content/circuit-breaker.mjs',
-      'src/content/click-dispatcher.mjs',
-      'src/content/engine.mjs',
-      'src/content/hud.mjs',
-      'src/content/index.mjs',
-    ],
-    { wrapIife: true, bundleLabel: 'dist/content.js' },
-  );
-  fs.writeFileSync(path.join(DIST_DIR, 'content.js'), contentBundle, 'utf8');
-
-  // 4. Popup JS (ES module)
-  const popupBundle = bundleModules(
-    [
-      'src/shared/contracts.mjs',
-      'src/popup/popup.mjs',
-    ],
-    { bundleLabel: 'dist/popup.js' },
-  );
-  fs.writeFileSync(path.join(DIST_DIR, 'popup.js'), popupBundle, 'utf8');
-
-  // 5. Popup HTML & CSS
   fs.copyFileSync(
     path.join(ROOT_DIR, 'src/popup/popup.html'),
     path.join(DIST_DIR, 'popup.html'),
