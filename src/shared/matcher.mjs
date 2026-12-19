@@ -327,16 +327,8 @@ export function selectBestActions(root, policyConfig, tabState = null, nowMs = D
 
     // Cheap O(1) checks before label extraction or layout checks
     if (btn.disabled === true) continue;
-    if (tabState) {
-      if (
-        tabState.initialHistoricalNodes?.has(btn)
-      ) {
-        continue;
-      }
-      const lastClickedAt = tabState.clickedCooldownMap?.get(btn);
-      if (lastClickedAt && nowMs - lastClickedAt < cfg.elementCooldownMs) {
-        continue;
-      }
+    if (tabState?.initialHistoricalNodes?.has(btn)) {
+      continue;
     }
 
     const label = extractCleanButtonLabel(btn);
@@ -364,5 +356,15 @@ export function selectBestActions(root, policyConfig, tabState = null, nowMs = D
     }
   }
 
-  return Array.from(bestByGroup.values());
+  const results = [];
+  for (const winner of bestByGroup.values()) {
+    if (tabState?.clickedCooldownMap) {
+      const lastClickedAt = tabState.clickedCooldownMap.get(winner.button);
+      if (lastClickedAt !== undefined && nowMs - lastClickedAt < cfg.elementCooldownMs) {
+        continue;
+      }
+    }
+    results.push(winner);
+  }
+  return results;
 }

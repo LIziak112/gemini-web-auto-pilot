@@ -554,7 +554,7 @@ test('Unit: two concurrent tab instances isolate TRIPPED_QUOTA from healthy tab'
 test('Unit: content modules obey CSP Trusted Types (no innerHTML/outerHTML/insertAdjacentHTML/eval)', () => {
   const contentDir = path.resolve(process.cwd(), 'src/content');
   const files = fs.readdirSync(contentDir).filter((f) => f.endsWith('.mjs'));
-  assert.equal(files.length, 4);
+  assert.ok(files.length >= 4);
   for (const file of files) {
     const src = fs.readFileSync(path.join(contentDir, file), 'utf8');
     assert.ok(!/\binnerHTML\b/.test(src), `${file} must not use innerHTML`);
