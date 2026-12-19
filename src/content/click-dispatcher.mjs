@@ -1,0 +1,108 @@
+/**
+ * Framework-compatible human-like click sequence dispatcher.
+ * Strictly CSP Trusted-Types safe (no raw HTML injection or dynamic code execution).
+ */
+
+function computeClickCenter(clickTarget) {
+  if (!clickTarget || typeof clickTarget.getBoundingClientRect !== 'function') {
+    return { clientX: 0, clientY: 0 };
+  }
+  const rect = clickTarget.getBoundingClientRect();
+  if (!rect) return { clientX: 0, clientY: 0 };
+
+  const left = Number.isFinite(rect.left) ? rect.left : Number.isFinite(rect.x) ? rect.x : 0;
+  const top = Number.isFinite(rect.top) ? rect.top : Number.isFinite(rect.y) ? rect.y : 0;
+  const width = Number.isFinite(rect.width) ? rect.width : 0;
+  const height = Number.isFinite(rect.height) ? rect.height : 0;
+
+  return {
+    clientX: left + width / 2,
+    clientY: top + height / 2,
+  };
+}
+
+function createSyntheticEvent(win, type, { isPointer, clientX, clientY }) {
+  const buttons = type === 'pointerdown' || type === 'mousedown' ? 1 : 0;
+  const baseInit = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    clientX,
+    clientY,
+    button: 0,
+    buttons,
+  };
+
+  if (isPointer) {
+    const pointerInit = {
+      ...baseInit,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+    };
+    if (win && typeof win.PointerEvent === 'function') {
+      return new win.PointerEvent(type, pointerInit);
+    }
+    if (win && typeof win.MouseEvent === 'function') {
+      return new win.MouseEvent(type, baseInit);
+    }
+    return { type, ...pointerInit };
+  }
+
+  if (win && typeof win.MouseEvent === 'function') {
+    return new win.MouseEvent(type, baseInit);
+  }
+  return { type, ...baseInit };
+}
+
+export function dispatchHumanClickSequence(
+  clickTarget,
+  sourceButton,
+  { delayMs = 180, timerApi = globalThis, win = globalThis.window, onDispatched } = {}
+) {
+  const schedule =
+    timerApi && typeof timerApi.setTimeout === 'function'
+      ? timerApi.setTimeout.bind(timerApi)
+      : setTimeout;
+
+  const effectiveDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+
+  return schedule(() => {
+    if (!sourceButton || !clickTarget) return;
+    if (
+      sourceButton.isConnected === false ||
+      sourceButton.disabled === true ||
+      clickTarget.isConnected === false ||
+      clickTarget.disabled === true
+    ) {
+      return;
+    }
+
+    const { clientX, clientY } = computeClickCenter(clickTarget);
+
+    if (typeof clickTarget.dispatchEvent === 'function') {
+      const sequence = [
+        { type: 'pointerdown', isPointer: true },
+        { type: 'mousedown', isPointer: false },
+        { type: 'pointerup', isPointer: true },
+        { type: 'mouseup', isPointer: false },
+      ];
+      for (let i = 0; i < sequence.length; i++) {
+        const evt = createSyntheticEvent(win, sequence[i].type, {
+          isPointer: sequence[i].isPointer,
+          clientX,
+          clientY,
+        });
+        clickTarget.dispatchEvent(evt);
+      }
+    }
+
+    if (typeof clickTarget.click === 'function') {
+      clickTarget.click();
+    }
+
+    if (typeof onDispatched === 'function') {
+      onDispatched({ clickTarget, sourceButton });
+    }
+  }, effectiveDelay);
+}
