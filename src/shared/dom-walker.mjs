@@ -23,6 +23,12 @@ const EXCLUDED_IDS = new Set([
   'gemini-auto-allow-widget',
 ]);
 
+const EXCLUDED_TEST_IDS = new Set([
+  'conversations-list',
+  'conversation-list',
+  'all-conversations',
+]);
+
 const ICON_TAG_NAMES = new Set([
   'MAT-ICON',
   'SVG',
@@ -57,7 +63,16 @@ const CANDIDATE_ROLES = new Set([
   'option',
 ]);
 
-function getClassStr(el) {
+const NON_TEXT_INPUT_TYPES = new Set([
+  'hidden',
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+]);
+
+export function getClassStr(el) {
   if (!el) return '';
   const cn = el.className;
   if (typeof cn === 'string') return cn;
@@ -76,8 +91,13 @@ export function isExcludedSubtreeNode(el) {
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'navigation') return true;
 
-  const testId = typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '') : '';
-  if (testId && (testId.includes('conversation') || testId.includes('suggestion'))) {
+  const testId = typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
+  if (
+    testId &&
+    (EXCLUDED_TEST_IDS.has(testId) ||
+      testId.includes('sidenav') ||
+      testId.includes('suggestion'))
+  ) {
     return true;
   }
 
@@ -156,8 +176,9 @@ function collectCleanTextSegments(node, parts, visited) {
     }
   }
 
-  // If custom button wraps text solely inside an open shadowRoot without light-DOM text
-  if (node.nodeType === 1 && node.shadowRoot && parts.length === 0) {
+  // Fallback into open shadowRoot whenever light-DOM yielded only whitespace/empty nodes
+  const hasVisibleText = parts.some((p) => p.trim().length > 0);
+  if (node.nodeType === 1 && node.shadowRoot && !hasVisibleText) {
     collectCleanTextSegments(node.shadowRoot, parts, visited);
   }
 }
@@ -186,12 +207,114 @@ export function extractCleanButtonLabel(btn) {
 
 export function resolveClickableTarget(btn) {
   if (!btn) return null;
-  const tag = (btn.tagName || '').toUpperCase();
-  if (tag !== 'BUTTON' && btn.shadowRoot && typeof btn.shadowRoot.querySelector === 'function') {
-    const innerBtn = btn.shadowRoot.querySelector('button, [role="button"]');
-    if (innerBtn) return innerBtn;
+  if ((btn.tagName || '').toUpperCase() === 'BUTTON') return btn;
+
+  // Multi-layer Shadow DOM piercing to find the innermost native <button> or [role="button"]
+  let deepestClickable = null;
+  const stack = btn.shadowRoot ? [{ node: btn.shadowRoot, depth: 1 }] : [];
+
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop();
+    if (!node || depth > 8) continue;
+
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+      if (tag === 'BUTTON') {
+        return node;
+      }
+      if (role === 'button') {
+        deepestClickable = node;
+      }
+      if (node.shadowRoot) {
+        stack.push({ node: node.shadowRoot, depth: depth + 1 });
+      }
+    }
+
+    const children = node.children || node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+          stack.push({ node: child, depth });
+        }
+      }
+    }
   }
-  return btn;
+
+  return deepestClickable || btn;
+}
+
+export function hasEditableTextInputsDeep(container) {
+  if (!container) return false;
+  const stack = [container];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA') return true;
+      if (tag === 'INPUT') {
+        const type = (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || 'text') : 'text').toLowerCase();
+        if (!NON_TEXT_INPUT_TYPES.has(type)) return true;
+      }
+      if (typeof node.getAttribute === 'function' && node.getAttribute('contenteditable') === 'true') {
+        return true;
+      }
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
+      }
+    }
+
+    const children = node.children || node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+          stack.push(child);
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function extractFullTextDeep(container) {
+  if (!container) return '';
+  const parts = [];
+  const stack = [container];
+  const visited = new Set();
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || visited.has(node)) continue;
+    visited.add(node);
+
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      continue;
+    }
+
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
+      }
+    }
+
+    const children = node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+  }
+
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 export function getParentAcrossShadow(node) {
@@ -236,8 +359,6 @@ export function collectCandidateButtonsFast(root, out = []) {
 
       if (isButtonCandidateElement(node)) {
         out.push(node);
-        // If this is a custom Material Web button whose shadowRoot contains an inner <button>,
-        // avoid pushing the inner shadow <button> as a duplicate candidate; resolveClickableTarget handles it.
         const tag = (node.tagName || '').toUpperCase();
         if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
           continue;

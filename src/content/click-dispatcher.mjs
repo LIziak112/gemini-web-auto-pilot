@@ -58,16 +58,17 @@ function createSyntheticEvent(win, type, { isPointer, clientX, clientY }) {
 export function dispatchHumanClickSequence(
   clickTarget,
   sourceButton,
-  { delayMs = 180, timerApi = globalThis, win = globalThis.window, onDispatched } = {}
+  {
+    delayMs = 180,
+    syncWhenZero = false,
+    shouldAbort = null,
+    timerApi = globalThis,
+    win = globalThis.window,
+    onDispatched,
+  } = {}
 ) {
-  const schedule =
-    timerApi && typeof timerApi.setTimeout === 'function'
-      ? timerApi.setTimeout.bind(timerApi)
-      : setTimeout;
-
-  const effectiveDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
-
-  return schedule(() => {
+  const executeClick = () => {
+    if (typeof shouldAbort === 'function' && shouldAbort()) return;
     if (!sourceButton || !clickTarget) return;
     if (
       sourceButton.isConnected === false ||
@@ -104,5 +105,18 @@ export function dispatchHumanClickSequence(
     if (typeof onDispatched === 'function') {
       onDispatched({ clickTarget, sourceButton });
     }
-  }, effectiveDelay);
+  };
+
+  const effectiveDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+  if (effectiveDelay === 0 && syncWhenZero) {
+    executeClick();
+    return null;
+  }
+
+  const schedule =
+    timerApi && typeof timerApi.setTimeout === 'function'
+      ? timerApi.setTimeout.bind(timerApi)
+      : setTimeout;
+
+  return schedule(executeClick, effectiveDelay);
 }

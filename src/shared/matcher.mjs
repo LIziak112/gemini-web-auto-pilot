@@ -2,20 +2,23 @@ import { ACTION_TIERS, normalizePolicyConfig } from './contracts.mjs';
 import {
   collectCandidateButtonsFast,
   extractCleanButtonLabel,
+  extractFullTextDeep,
   findAncestorAcrossShadow,
+  getClassStr,
+  hasEditableTextInputsDeep,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
   resolveClickableTarget,
 } from './dom-walker.mjs';
 
 const BLOCKED_EXACT_REGEX =
-  /^(不允许|不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|接管任务|接管任務|不，谢谢|不用了|管理|设置|設置|了解详情|了解更多|编辑|修改|修改方案|编辑方案|重命名|退出|注销|断开|斷開|撤销|撤銷|举报|don't allow|do not allow|never allow|disallow|deny|reject|cancel|close|delete|remove|clear|stop|pause|take over|take over task|no thanks|not now|manage|settings|learn more|edit|edit plan|modify plan|rename|sign out|log out|disconnect|revoke|report)$/i;
+  /^(不允许|不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|接管任务|接管任務|不，谢谢|不用了|管理|设置|設置|了解详情|了解更多|编辑|修改|修改方案|编辑方案|重命名|退出|注销|断开|斷開|撤销|撤銷|举报|don't allow|do not allow|never allow|disallow|deny|reject|cancel|close|delete|remove|clear|stop|pause|take over|take over task|no thanks|not now|manage|settings|learn more|edit|edit plan|modify plan|rename|sign out|log out|disconnect|unlink|revoke|report)$/i;
 
 const NEGATIVE_SUBSTRING_REGEX =
-  /(不允许|不允許|拒绝|拒絕|取消|删除|刪除|移除|清空|停止|暂停|暫停|接管|退出登录|断开连接|撤销|撤銷|举报|修改方案|don't\s*allow|do\s*not\s*allow|never\s*allow|disallow|deny|reject|delete|remove|take\s*over|sign\s*out|log\s*out|revoke|disconnect|edit\s*plan)/i;
+  /(不允许|不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|退出登录|断开|斷開|撤销|撤銷|举报|修改方案|编辑方案|don't\s*allow|do\s*not\s*allow|never\s*allow|\bdisallow\b|\bdeny\b|\breject\b|\bcancel\b|\bclose\b|\bdelete\b|\bremove\b|\bclear\b|\bstop\b|\bpause\b|take\s*over|sign\s*out|log\s*out|\brevoke\b|\bdisconnect\b|\bunlink\b|edit\s*plan|modify\s*plan)/i;
 
 const DESTRUCTIVE_CONTEXT_REGEX =
-  /(删除此对话|刪除對話|删除对话|删除聊天|删除活动记录|永久删除|确定要删除|移除扩展|断开连接|退出账号|举报内容|撤销权限|delete this chat|delete chat|delete conversation|delete activity|permanently delete|are you sure you want to delete|remove extension|unlink|revoke access)/i;
+  /(删除此对话|刪除對話|删除对话|删除聊天|删除活动记录|确认删除|确定删除|确定要删除|永久删除|永久移除|移除扩展|断开连接|退出账号|注销账号|举报内容|撤销权限|撤销访问|删除[^\n。！？]{0,18}(?:对话|聊天|文件|数据|账号|账户|项目|记录)|永久(?:删除|移除)[^\n。！？]{0,18}(?:数据|文件|对话|账号)?|撤销[^\n。！？]{0,18}(?:权限|令牌|密钥|访问|授权)|delete\s+(?:this\s+|your\s+|the\s+|all\s+)?(?:chat|conversation|activity|account|file|files|data|project|record)|permanently\s+(?:delete|remove)|are\s+you\s+sure\s+you\s+want\s+to\s+(?:delete|remove|revoke|unlink)|remove\s+extension|\bunlink\b[^.?!]{0,24}(?:account|drive|workspace|app)|\brevoke\b[^.?!]{0,28}(?:access|token|api|permission|key))/i;
 
 const QUOTA_OR_FATAL_ERROR_REGEX =
   /(reached your limit|you've reached your|quota exceeded|rate limit exceeded|too many requests|try again later|已达到上限|已达使用上限|达到使用上限|配额已用尽|额度已用完|请求过于频繁|请稍后再试)/i;
@@ -121,15 +124,15 @@ const DYNAMIC_ALLOW_REGEX_ZH =
 const DYNAMIC_ALLOW_REGEX_EN =
   /^(always allow|allow|authorize|approve)\s+(gemini|chrome|browser|agent|tool|mcp|access|this action|this task|this tool|to\s+\w+).{0,28}$/i;
 
-const DISALLOWED_ROUTE_PREFIX_REGEX =
-  /^\/(?:u\/\d+\/)?(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
+const DISALLOWED_ROUTE_SEGMENT_REGEX =
+  /(?:^|\/)(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
 
 const ELIGIBLE_CHAT_ROUTE_REGEX =
   /^\/(?:u\/\d+\/?)?(?:$|app(?:\/|$)|harness(?:\/|$))/i;
 
 export function isEligibleChatRoute(pathname = '/app') {
   const clean = String(pathname || '').trim() || '/';
-  if (DISALLOWED_ROUTE_PREFIX_REGEX.test(clean)) return false;
+  if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(clean)) return false;
   return ELIGIBLE_CHAT_ROUTE_REGEX.test(clean);
 }
 
@@ -218,7 +221,7 @@ function isDialogContainer(el) {
   if (tag === 'MAT-MDC-DIALOG-CONTAINER' || tag === 'MD-DIALOG') return true;
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'dialog' || role === 'alertdialog' || role === 'menu') return true;
-  const cls = typeof el.className === 'string' ? el.className : '';
+  const cls = getClassStr(el);
   return cls.includes('cdk-overlay-pane');
 }
 
@@ -227,7 +230,7 @@ function isMainChatWorkspace(el) {
   if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'main') return true;
-  const cls = typeof el.className === 'string' ? el.className : '';
+  const cls = getClassStr(el);
   return cls.includes('chat-container');
 }
 
@@ -235,20 +238,12 @@ function isCardContainer(el) {
   const tag = (el.tagName || '').toUpperCase();
   if (tag === 'MODEL-RESPONSE' || tag === 'MAT-CARD') return true;
   if (typeof el.getAttribute === 'function' && el.getAttribute('data-message-id')) return true;
-  const cls = typeof el.className === 'string' ? el.className : '';
+  const cls = getClassStr(el);
   return (
     cls.includes('mat-mdc-card') ||
     cls.includes('tool-confirmation-card') ||
     cls.includes('confirmation-card')
   );
-}
-
-function hasEditableTextInputs(container) {
-  if (!container || typeof container.querySelector !== 'function') return false;
-  const found = container.querySelector(
-    'input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]'
-  );
-  return Boolean(found);
 }
 
 export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
@@ -259,12 +254,12 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   const excludedAncestor = findAncestorAcrossShadow(btn, isExcludedSubtreeNode);
   if (excludedAncestor) return false;
 
-  // Guard 2: Dialog / overlay destructive check & editable input form check
+  // Guard 2: Dialog / overlay destructive check & deep editable input form check
   const dialog = findAncestorAcrossShadow(btn, isDialogContainer);
   if (dialog) {
-    const dialogText = String(dialog.textContent || '').replace(/\s+/g, ' ');
+    const dialogText = extractFullTextDeep(dialog);
     if (DESTRUCTIVE_CONTEXT_REGEX.test(dialogText)) return false;
-    if (matchInfo.score < 70 && hasEditableTextInputs(dialog)) return false;
+    if (matchInfo.score < 70 && hasEditableTextInputsDeep(dialog)) return false;
     return true;
   }
 
@@ -272,12 +267,12 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   const mainArea = findAncestorAcrossShadow(btn, isMainChatWorkspace);
   if (!mainArea) return false;
 
-  // Guard 4: Enclosing card destructive check & editable input guard for lower-confidence buttons
+  // Guard 4: Enclosing card full-text destructive check & deep editable input guard
   const card = findAncestorAcrossShadow(btn, isCardContainer);
   if (card) {
-    const cardSnippet = String(card.textContent || '').replace(/\s+/g, ' ').slice(0, 800);
-    if (DESTRUCTIVE_CONTEXT_REGEX.test(cardSnippet)) return false;
-    if (matchInfo.score < 70 && hasEditableTextInputs(card)) return false;
+    const cardText = extractFullTextDeep(card);
+    if (DESTRUCTIVE_CONTEXT_REGEX.test(cardText)) return false;
+    if (matchInfo.score < 70 && hasEditableTextInputsDeep(card)) return false;
   }
 
   return true;
@@ -290,6 +285,7 @@ export function resolveActionGroupContainer(btn) {
       tag === 'MAT-DIALOG-ACTIONS' ||
       tag === 'MAT-MDC-DIALOG-CONTAINER' ||
       tag === 'MD-DIALOG' ||
+      tag === 'MAT-CARD' ||
       tag === 'MODEL-RESPONSE'
     ) {
       return true;
@@ -297,9 +293,10 @@ export function resolveActionGroupContainer(btn) {
     const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
     if (role === 'dialog' || role === 'alertdialog' || role === 'menu') return true;
     if (typeof el.getAttribute === 'function' && el.getAttribute('data-message-id')) return true;
-    const cls = typeof el.className === 'string' ? el.className : '';
+    const cls = getClassStr(el);
     return (
       cls.includes('mat-mdc-dialog-actions') ||
+      cls.includes('mat-mdc-card') ||
       cls.includes('tool-confirmation-card') ||
       cls.includes('confirmation-card')
     );

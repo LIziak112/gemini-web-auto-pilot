@@ -20,6 +20,7 @@ import {
 import { dispatchHumanClickSequence } from './click-dispatcher.mjs';
 
 const DEBOUNCE_MS = 120;
+const PORT_RECONNECT_DELAY_MS = 60;
 const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
 const OBSERVER_OPTIONS = {
   childList: true,
@@ -65,23 +66,38 @@ export function createContentAutoPilot(env = {}) {
   let started = false;
   let webLockAcquired = false;
   let port = null;
+  let isConnectingPort = false;
   let portRotateTimer = null;
+  let portReconnectTimer = null;
   let debounceTimer = null;
   let deferTimer = null;
   const observers = [];
   const pendingClickTimers = new Set();
 
-  function getStateSnapshot() {
-    const effectiveEnabled =
-      typeof tabState.tabEnabledOverride === 'boolean'
-        ? tabState.tabEnabledOverride
-        : policy.globalEnabled;
+  function isEffectiveEnabled() {
+    return typeof tabState.tabEnabledOverride === 'boolean'
+      ? tabState.tabEnabledOverride
+      : policy.globalEnabled;
+  }
 
+  function cancelPendingActionTimers() {
+    clearTimer(debounceTimer);
+    debounceTimer = null;
+    clearTimer(deferTimer);
+    deferTimer = null;
+
+    for (const handle of pendingClickTimers) {
+      clearTimer(handle);
+    }
+    pendingClickTimers.clear();
+  }
+
+  function getStateSnapshot() {
     return {
       sessionId: tabState.sessionId,
       routePath: tabState.routePath,
       tabEnabledOverride: tabState.tabEnabledOverride,
-      effectiveEnabled,
+      effectiveEnabled: isEffectiveEnabled(),
       approvalTier: policy.approvalTier,
       breakerState: tabState.breakerState,
       breakerReason: tabState.breakerReason,
@@ -102,11 +118,16 @@ export function createContentAutoPilot(env = {}) {
   }
 
   function sendPortMessage(msg) {
-    if (!port || typeof port.postMessage !== 'function') return;
+    if (!port && started && !isConnectingPort) {
+      connectPort();
+    }
+    if (!port || typeof port.postMessage !== 'function') return false;
     try {
       port.postMessage(msg);
+      return true;
     } catch {
-      // Port may have been invalidated by SW restart
+      port = null;
+      return false;
     }
   }
 
@@ -125,29 +146,47 @@ export function createContentAutoPilot(env = {}) {
   function disconnectPort() {
     clearTimer(portRotateTimer);
     portRotateTimer = null;
+    clearTimer(portReconnectTimer);
+    portReconnectTimer = null;
     if (port) {
+      const toClose = port;
+      port = null;
       try {
-        port.disconnect?.();
+        toClose.disconnect?.();
       } catch {
         // ignore
       }
-      port = null;
     }
   }
 
+  function schedulePortReconnect() {
+    if (!started || port !== null || portReconnectTimer !== null) return;
+    portReconnectTimer = setTimer(() => {
+      portReconnectTimer = null;
+      if (started && !port) {
+        connectPort();
+      }
+    }, PORT_RECONNECT_DELAY_MS);
+  }
+
   function connectPort() {
+    if (isConnectingPort) return;
     clearTimer(portRotateTimer);
     portRotateTimer = null;
+    clearTimer(portReconnectTimer);
+    portReconnectTimer = null;
+
     const prevPort = port;
     if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') {
       disconnectPort();
       return;
     }
 
+    isConnectingPort = true;
     try {
       const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
       if (!nextPort) {
-        disconnectPort();
+        isConnectingPort = false;
         return;
       }
       port = nextPort;
@@ -165,9 +204,14 @@ export function createContentAutoPilot(env = {}) {
         port.onDisconnect.addListener(() => {
           if (port === nextPort) {
             port = null;
+            if (started) {
+              schedulePortReconnect();
+            }
           }
         });
       }
+      isConnectingPort = false;
+
       sendPortMessage({
         type: MSG_TYPES.TAB_READY,
         payload: getStateSnapshot(),
@@ -176,7 +220,11 @@ export function createContentAutoPilot(env = {}) {
         if (started) connectPort();
       }, PORT_ROTATE_INTERVAL_MS);
     } catch {
+      isConnectingPort = false;
       port = null;
+      if (started) {
+        schedulePortReconnect();
+      }
     }
   }
 
@@ -214,8 +262,28 @@ export function createContentAutoPilot(env = {}) {
     }
   }
 
+  function handleRouteTransition(nextPathname) {
+    const cleanNext = String(nextPathname || '/app');
+    if (cleanNext === tabState.routePath) return;
+
+    cancelPendingActionTimers();
+    tabState.routePath = cleanNext;
+    tabState.consecutiveContinues = 0;
+    tabState.lastResponseFingerprint = '';
+    tabState.isStreamingActive = false;
+    if (
+      tabState.breakerState === BREAKER_STATES.TRIPPED_CAP ||
+      tabState.breakerState === BREAKER_STATES.TRIPPED_STAGNANT
+    ) {
+      tabState.breakerState = BREAKER_STATES.CLOSED;
+      tabState.breakerReason = '';
+    }
+    captureInitialHistoricalChips();
+    emitState();
+  }
+
   function scheduleDebouncedScan() {
-    if (!started) return;
+    if (!started || !isEffectiveEnabled()) return;
 
     if (doc?.hidden === true) {
       sendPortMessage({
@@ -264,7 +332,7 @@ export function createContentAutoPilot(env = {}) {
 
     tabState.lastDomMutationAt = getNow();
     if (location?.pathname && location.pathname !== tabState.routePath) {
-      tabState.routePath = String(location.pathname);
+      handleRouteTransition(location.pathname);
     }
     scheduleDebouncedScan();
   }
@@ -324,17 +392,30 @@ export function createContentAutoPilot(env = {}) {
       reason,
     });
 
-    if (doc?.hidden !== true && deferTimer === null) {
-      deferTimer = setTimer(() => {
-        deferTimer = null;
-        if (started) scanNow();
-      }, safeDelay);
+    if (deferTimer !== null) {
+      clearTimer(deferTimer);
+      deferTimer = null;
     }
+    deferTimer = setTimer(() => {
+      deferTimer = null;
+      if (started) scanNow();
+    }, safeDelay);
   }
 
   function scanNow() {
+    clearTimer(deferTimer);
+    deferTimer = null;
+
     if (location?.pathname && location.pathname !== tabState.routePath) {
-      tabState.routePath = String(location.pathname);
+      handleRouteTransition(location.pathname);
+    }
+
+    if (!port && started && !isConnectingPort) {
+      connectPort();
+    }
+
+    if (!isEffectiveEnabled()) {
+      return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
     }
 
     if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
@@ -385,12 +466,19 @@ export function createContentAutoPilot(env = {}) {
         tabState.clickedCooldownMap.set(candidate.button, getNow());
         executed += 1;
 
-        const handle = dispatchHumanClickSequence(candidate.clickTarget, candidate.button, {
-          delayMs: policy.clickDelayMs,
+        const isHiddenTab = doc?.hidden === true;
+        let handle = null;
+        handle = dispatchHumanClickSequence(candidate.clickTarget, candidate.button, {
+          delayMs: isHiddenTab ? 0 : policy.clickDelayMs,
+          syncWhenZero: isHiddenTab,
+          shouldAbort: () => !started || !isEffectiveEnabled(),
           timerApi,
           win,
           onDispatched: () => {
-            pendingClickTimers.delete(handle);
+            if (handle !== null) {
+              pendingClickTimers.delete(handle);
+            }
+            tabState.clickedCooldownMap.set(candidate.button, getNow());
             tabState.approvedCount += 1;
             tabState.lastActionLabel = candidate.label;
             if (candidate.tier === ACTION_TIERS.CONTINUE_STREAM) {
@@ -402,7 +490,9 @@ export function createContentAutoPilot(env = {}) {
             emitState();
           },
         });
-        pendingClickTimers.add(handle);
+        if (handle !== null) {
+          pendingClickTimers.add(handle);
+        }
       }
     }
 
@@ -431,15 +521,7 @@ export function createContentAutoPilot(env = {}) {
     if (!started) return;
     started = false;
 
-    clearTimer(debounceTimer);
-    debounceTimer = null;
-    clearTimer(deferTimer);
-    deferTimer = null;
-
-    for (const handle of pendingClickTimers) {
-      clearTimer(handle);
-    }
-    pendingClickTimers.clear();
+    cancelPendingActionTimers();
 
     while (observers.length > 0) {
       const obs = observers.pop();
@@ -455,14 +537,20 @@ export function createContentAutoPilot(env = {}) {
 
   function updatePolicy(nextPolicy) {
     policy = normalizePolicyConfig(nextPolicy);
+    if (!isEffectiveEnabled()) {
+      cancelPendingActionTimers();
+    }
     emitState();
-    if (started) scanNow();
+    if (started && isEffectiveEnabled()) scanNow();
   }
 
   function setTabOverride(enabledOrNull) {
     tabState.tabEnabledOverride = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
+    if (!isEffectiveEnabled()) {
+      cancelPendingActionTimers();
+    }
     emitState();
-    if (started && tabState.tabEnabledOverride !== false) scanNow();
+    if (started && isEffectiveEnabled()) scanNow();
   }
 
   function cycleApprovalTier() {
@@ -476,7 +564,7 @@ export function createContentAutoPilot(env = {}) {
   function resetBreaker() {
     resetTabBreaker(tabState);
     emitState();
-    if (started) scanNow();
+    if (started && isEffectiveEnabled()) scanNow();
   }
 
   function notifyUserPromptSubmitted() {
@@ -501,6 +589,7 @@ export function createContentAutoPilot(env = {}) {
     cycleApprovalTier,
     resetBreaker,
     notifyUserPromptSubmitted,
+    notifyRouteChanged: handleRouteTransition,
     getStateSnapshot,
   };
 }

@@ -31,15 +31,36 @@ function transformModuleSource(source) {
   return out.trim();
 }
 
-function bundleModules(relPaths, { wrapIife = false, keepExportForEntry = false } = {}) {
-  const chunks = relPaths.map((relPath) => {
+function assertNoDuplicateTopLevelDecls(moduleEntries, bundleLabel) {
+  const seen = new Map();
+  const declRegex = /^(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)\b/gm;
+
+  for (const { relPath, code } of moduleEntries) {
+    let match;
+    while ((match = declRegex.exec(code)) !== null) {
+      const symbol = match[1];
+      const prev = seen.get(symbol);
+      if (prev) {
+        throw new Error(
+          `[build] Duplicate top-level declaration "${symbol}" in ${bundleLabel}: defined in both ${prev} and ${relPath}`,
+        );
+      }
+      seen.set(symbol, relPath);
+    }
+  }
+}
+
+function bundleModules(relPaths, { wrapIife = false, bundleLabel = 'bundle' } = {}) {
+  const entries = relPaths.map((relPath) => {
     const absPath = path.join(ROOT_DIR, relPath);
     const raw = fs.readFileSync(absPath, 'utf8');
-    const transformed = transformModuleSource(raw);
-    return `// --- ${relPath} ---\n${transformed}`;
+    const code = transformModuleSource(raw);
+    return { relPath, code };
   });
 
-  const body = chunks.join('\n\n');
+  assertNoDuplicateTopLevelDecls(entries, bundleLabel);
+
+  const body = entries.map((e) => `// --- ${e.relPath} ---\n${e.code}`).join('\n\n');
   if (wrapIife) {
     return `(() => {\n'use strict';\n\n${body}\n})();\n`;
   }
@@ -51,11 +72,14 @@ export function build() {
   fs.mkdirSync(DIST_DIR, { recursive: true });
 
   // 1. Background service worker (ES module)
-  const swBundle = bundleModules([
-    'src/shared/contracts.mjs',
-    'src/background/tab-registry.mjs',
-    'src/background/service-worker.mjs',
-  ]);
+  const swBundle = bundleModules(
+    [
+      'src/shared/contracts.mjs',
+      'src/background/tab-registry.mjs',
+      'src/background/service-worker.mjs',
+    ],
+    { bundleLabel: 'dist/service-worker.js' },
+  );
   fs.writeFileSync(path.join(DIST_DIR, 'service-worker.js'), swBundle, 'utf8');
 
   // 2. Content script (classic IIFE — no import/export allowed)
@@ -70,15 +94,18 @@ export function build() {
       'src/content/hud.mjs',
       'src/content/index.mjs',
     ],
-    { wrapIife: true },
+    { wrapIife: true, bundleLabel: 'dist/content.js' },
   );
   fs.writeFileSync(path.join(DIST_DIR, 'content.js'), contentBundle, 'utf8');
 
   // 3. Popup JS (ES module)
-  const popupBundle = bundleModules([
-    'src/shared/contracts.mjs',
-    'src/popup/popup.mjs',
-  ]);
+  const popupBundle = bundleModules(
+    [
+      'src/shared/contracts.mjs',
+      'src/popup/popup.mjs',
+    ],
+    { bundleLabel: 'dist/popup.js' },
+  );
   fs.writeFileSync(path.join(DIST_DIR, 'popup.js'), popupBundle, 'utf8');
 
   // 4. Popup HTML & CSS

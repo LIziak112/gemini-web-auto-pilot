@@ -1,5 +1,6 @@
 import { ACTION_TIERS, BREAKER_STATES } from '../shared/contracts.mjs';
 import {
+  getClassStr,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
 } from '../shared/dom-walker.mjs';
@@ -18,14 +19,6 @@ export function computeTextFingerprint(text) {
     hash = Math.imul(hash, 0x01000193);
   }
   return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function getClassStr(el) {
-  if (!el) return '';
-  const cn = el.className;
-  if (typeof cn === 'string') return cn;
-  if (cn && typeof cn.baseVal === 'string') return cn.baseVal;
-  return typeof el.getAttribute === 'function' ? (el.getAttribute('class') || '') : '';
 }
 
 function isStopOrStreamingElement(el) {
@@ -82,7 +75,6 @@ export function extractLatestResponseText(root) {
   let lastResponseEl = null;
   const stack = [root];
 
-  // Pre-order DFS so the last visited element is the latest in document order
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node) continue;
