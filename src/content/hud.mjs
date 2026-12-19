@@ -147,6 +147,7 @@ export function createInPageHud({
 
   let dragging = false;
   let moved = false;
+  let hasCustomPosition = false;
   let activePointerId = null;
   let startX = 0;
   let startY = 0;
@@ -192,6 +193,25 @@ export function createInPageHud({
     applyVisibility();
   };
 
+  const triggerPrimaryAction = () => {
+    const isTripped = (currentState.breakerState || BREAKER_STATES.CLOSED) !== BREAKER_STATES.CLOSED;
+    if (isTripped) {
+      if (typeof onResetBreaker === 'function') onResetBreaker();
+    } else if (typeof onToggleEnabled === 'function') {
+      onToggleEnabled();
+    }
+  };
+
+  const onWindowResize = () => {
+    if (!mounted || !hasCustomPosition || !host?.style) return;
+    const curLeft = Number.parseFloat(host.style.left);
+    const curTop = Number.parseFloat(host.style.top);
+    if (!Number.isFinite(curLeft) || !Number.isFinite(curTop)) return;
+    const clamped = clampPosition(curLeft, curTop);
+    host.style.left = `${clamped.left}px`;
+    host.style.top = `${clamped.top}px`;
+  };
+
   const onPointerMove = (e) => {
     if (!dragging) return;
     if (activePointerId !== null && e?.pointerId !== undefined && e.pointerId !== activePointerId) {
@@ -207,6 +227,7 @@ export function createInPageHud({
       moved = true;
     }
     if (moved && host?.style) {
+      hasCustomPosition = true;
       const clamped = clampPosition(startLeft + dx, startTop + dy);
       host.style.left = `${clamped.left}px`;
       host.style.top = `${clamped.top}px`;
@@ -228,6 +249,13 @@ export function createInPageHud({
     if (activePointerId !== null && e?.pointerId !== undefined && e.pointerId !== activePointerId) {
       return;
     }
+    if (activePointerId !== null && typeof pill?.releasePointerCapture === 'function') {
+      try {
+        pill.releasePointerCapture(activePointerId);
+      } catch {
+        // ignore if pointer capture was not active
+      }
+    }
     const wasMoved = moved;
     dragging = false;
     moved = false;
@@ -235,12 +263,7 @@ export function createInPageHud({
     detachDragListeners();
 
     if (!wasMoved) {
-      const isTripped = (currentState.breakerState || BREAKER_STATES.CLOSED) !== BREAKER_STATES.CLOSED;
-      if (isTripped) {
-        if (typeof onResetBreaker === 'function') onResetBreaker();
-      } else if (typeof onToggleEnabled === 'function') {
-        onToggleEnabled();
-      }
+      triggerPrimaryAction();
     }
   };
 
@@ -249,6 +272,13 @@ export function createInPageHud({
     dragging = true;
     moved = false;
     activePointerId = e?.pointerId ?? null;
+    if (activePointerId !== null && typeof pill?.setPointerCapture === 'function') {
+      try {
+        pill.setPointerCapture(activePointerId);
+      } catch {
+        // ignore synthetic events
+      }
+    }
     startX = Number(e?.clientX ?? 0);
     startY = Number(e?.clientY ?? 0);
 
@@ -267,6 +297,14 @@ export function createInPageHud({
     }
   };
 
+  const onKeyDown = (e) => {
+    const key = e?.key;
+    if (key === 'Enter' || key === ' ') {
+      e?.preventDefault?.();
+      triggerPrimaryAction();
+    }
+  };
+
   const onContextMenu = (e) => {
     e?.preventDefault?.();
     e?.stopPropagation?.();
@@ -275,9 +313,29 @@ export function createInPageHud({
     }
   };
 
+  function removeStaleHudElements() {
+    if (typeof doc?.getElementById === 'function') {
+      const stale = doc.getElementById(HUD_HOST_ID);
+      if (stale && stale !== host) {
+        stale.remove?.();
+      }
+    }
+    if (doc?.body?.children) {
+      const children = Array.from(doc.body.children);
+      for (let i = 0; i < children.length; i++) {
+        if (children[i] && children[i] !== host && children[i].id === HUD_HOST_ID) {
+          children[i].remove?.();
+        }
+      }
+    }
+  }
+
   function mount() {
     if (mounted) return host;
     if (!doc?.body || typeof doc.createElement !== 'function') return null;
+
+    // Clean up any orphaned #gwap-hud-host left behind by an updated/invalidated Isolated World
+    removeStaleHudElements();
 
     host = doc.createElement('div');
     host.id = HUD_HOST_ID;
@@ -320,6 +378,8 @@ export function createInPageHud({
 
     pill.addEventListener?.('pointerdown', onPointerDown);
     pill.addEventListener?.('contextmenu', onContextMenu);
+    pill.addEventListener?.('keydown', onKeyDown);
+    win?.addEventListener?.('resize', onWindowResize);
 
     doc.body.appendChild(host);
     mounted = true;
@@ -337,9 +397,11 @@ export function createInPageHud({
 
   function destroy() {
     detachDragListeners();
+    win?.removeEventListener?.('resize', onWindowResize);
     if (pill && typeof pill.removeEventListener === 'function') {
       pill.removeEventListener('pointerdown', onPointerDown);
       pill.removeEventListener('contextmenu', onContextMenu);
+      pill.removeEventListener('keydown', onKeyDown);
     }
     if (host) {
       if (typeof host.remove === 'function') {
@@ -355,6 +417,7 @@ export function createInPageHud({
     dot = null;
     label = null;
     resetBadge = null;
+    hasCustomPosition = false;
     mounted = false;
   }
 

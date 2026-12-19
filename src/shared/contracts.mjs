@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-
 export const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
 export const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
 export const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
@@ -39,6 +37,7 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   approvalTier: 'always', // 'always' | 'session' | 'once'
   autoAdvanceTask: true,
   autoClickContinue: true,
+  allowQuickYesChips: true,
   showInPageHud: true,
   clickDelayMs: 180,
   settleWindowMs: 1800,
@@ -76,6 +75,7 @@ export function normalizePolicyConfig(raw = {}) {
     approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
     autoAdvanceTask: typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
     autoClickContinue: typeof src.autoClickContinue === 'boolean' ? src.autoClickContinue : DEFAULT_POLICY_CONFIG.autoClickContinue,
+    allowQuickYesChips: typeof src.allowQuickYesChips === 'boolean' ? src.allowQuickYesChips : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
     showInPageHud: typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
     clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
     settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
@@ -85,11 +85,18 @@ export function normalizePolicyConfig(raw = {}) {
   };
 }
 
+let fallbackSeq = 0;
 function generateId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  return crypto.randomUUID();
+  fallbackSeq = (fallbackSeq + 1) & 0xfffff;
+  return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
+  if (globalEnabled === false) return false;
+  return tabEnabledOverride !== false;
 }
 
 export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
@@ -102,10 +109,13 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     observedShadowRoots: new WeakSet(),
     lastDomMutationAt: nowMs,
     isStreamingActive: false,
+    hasLiveSessionActivity: false,
     consecutiveContinues: 0,
     approvedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',
+    recentResponseFingerprints: [],
+    lastResponseLength: 0,
     breakerState: BREAKER_STATES.CLOSED,
     breakerReason: '',
   };

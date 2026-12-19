@@ -173,9 +173,9 @@ test('manifest.json conforms to MV3 and official chrome-extensions skill require
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, 'Gemini Web Auto-Pilot');
-  assert.equal(manifest.version, '0.1.2');
+  assert.equal(manifest.version, '0.1.3');
   assert.ok(manifest.description && manifest.description.length >= 20);
-  assert.deepEqual(manifest.permissions, ['storage', 'tabs', 'alarms', 'scripting']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'scripting']);
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
   assert.deepEqual(manifest.icons, {
     '16': 'icons/icon-16.png',

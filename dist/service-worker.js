@@ -1,5 +1,4 @@
 // --- src/shared/contracts.mjs ---
-const crypto = globalThis.crypto;
 const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
 const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
 const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
@@ -39,6 +38,7 @@ const DEFAULT_POLICY_CONFIG = Object.freeze({
   approvalTier: 'always', // 'always' | 'session' | 'once'
   autoAdvanceTask: true,
   autoClickContinue: true,
+  allowQuickYesChips: true,
   showInPageHud: true,
   clickDelayMs: 180,
   settleWindowMs: 1800,
@@ -76,6 +76,7 @@ function normalizePolicyConfig(raw = {}) {
     approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
     autoAdvanceTask: typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
     autoClickContinue: typeof src.autoClickContinue === 'boolean' ? src.autoClickContinue : DEFAULT_POLICY_CONFIG.autoClickContinue,
+    allowQuickYesChips: typeof src.allowQuickYesChips === 'boolean' ? src.allowQuickYesChips : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
     showInPageHud: typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
     clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
     settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
@@ -85,11 +86,18 @@ function normalizePolicyConfig(raw = {}) {
   };
 }
 
+let fallbackSeq = 0;
 function generateId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  return crypto.randomUUID();
+  fallbackSeq = (fallbackSeq + 1) & 0xfffff;
+  return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
+  if (globalEnabled === false) return false;
+  return tabEnabledOverride !== false;
 }
 
 function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
@@ -102,10 +110,13 @@ function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     observedShadowRoots: new WeakSet(),
     lastDomMutationAt: nowMs,
     isStreamingActive: false,
+    hasLiveSessionActivity: false,
     consecutiveContinues: 0,
     approvedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',
+    recentResponseFingerprints: [],
+    lastResponseLength: 0,
     breakerState: BREAKER_STATES.CLOSED,
     breakerReason: '',
   };
@@ -144,13 +155,44 @@ class TabRegistry {
     for (let i = 0; i < snapshots.length; i++) {
       const snap = snapshots[i];
       if (!snap || typeof snap.tabId !== 'number' || !Number.isFinite(snap.tabId)) continue;
-      if (this.tabs.has(snap.tabId)) continue;
+      const existing = this.tabs.get(snap.tabId);
+      if (existing) {
+        if (!existing.url && typeof snap.url === 'string') existing.url = snap.url;
+        if (!existing.title && typeof snap.title === 'string') existing.title = snap.title;
+        if (
+          typeof snap.approvedCount === 'number' &&
+          Number.isFinite(snap.approvedCount) &&
+          existing.approvedCount === 0
+        ) {
+          existing.approvedCount = Math.max(0, Math.floor(snap.approvedCount));
+        }
+        if (
+          !existing.pendingSyncReset &&
+          existing.breakerState === BREAKER_STATES.CLOSED &&
+          typeof snap.breakerState === 'string' &&
+          snap.breakerState !== BREAKER_STATES.CLOSED
+        ) {
+          existing.breakerState = snap.breakerState;
+          existing.breakerReason = typeof snap.breakerReason === 'string' ? snap.breakerReason : '';
+          existing.pendingSyncReset = false;
+        }
+        if (
+          !existing.pendingSyncOverride &&
+          existing.tabEnabledOverride === null &&
+          typeof snap.tabEnabledOverride === 'boolean'
+        ) {
+          existing.tabEnabledOverride = snap.tabEnabledOverride;
+          existing.pendingSyncOverride = true;
+        }
+        continue;
+      }
 
       this.tabs.set(snap.tabId, {
         tabId: snap.tabId,
         port: null,
         url: typeof snap.url === 'string' ? snap.url : '',
         title: typeof snap.title === 'string' ? snap.title : '',
+        routePath: typeof snap.routePath === 'string' ? snap.routePath : '/app',
         approvedCount:
           typeof snap.approvedCount === 'number' && Number.isFinite(snap.approvedCount)
             ? Math.max(0, Math.floor(snap.approvedCount))
@@ -164,8 +206,13 @@ class TabRegistry {
           snap.tabEnabledOverride === null || typeof snap.tabEnabledOverride === 'boolean'
             ? snap.tabEnabledOverride
             : null,
+        isStreamingActive: snap.isStreamingActive === true,
+        lastDomMutationAt: typeof snap.lastDomMutationAt === 'number' ? snap.lastDomMutationAt : now,
+        lastActivityAt: typeof snap.lastActivityAt === 'number' ? snap.lastActivityAt : now,
         connectedAt: typeof snap.connectedAt === 'number' ? snap.connectedAt : now,
         lastSeenAt: typeof snap.lastSeenAt === 'number' ? snap.lastSeenAt : now,
+        pendingSyncOverride: false,
+        pendingSyncReset: false,
         timers: new Map(),
       });
       restored += 1;
@@ -181,6 +228,7 @@ class TabRegistry {
       if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
       if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
       existing.lastSeenAt = now;
+      existing.lastActivityAt = now;
       return existing;
     }
 
@@ -189,12 +237,18 @@ class TabRegistry {
       port,
       url: typeof meta.url === 'string' ? meta.url : '',
       title: typeof meta.title === 'string' ? meta.title : '',
+      routePath: '/app',
       approvedCount: 0,
       breakerState: BREAKER_STATES.CLOSED,
       breakerReason: '',
       tabEnabledOverride: null,
+      isStreamingActive: false,
+      lastDomMutationAt: now,
+      lastActivityAt: now,
       connectedAt: now,
       lastSeenAt: now,
+      pendingSyncOverride: false,
+      pendingSyncReset: false,
       timers: new Map(),
     };
     this.tabs.set(tabId, entry);
@@ -207,50 +261,76 @@ class TabRegistry {
     if (entry.port !== disconnectedPort) return false;
 
     this.clearTabTimers(tabId);
-    this.tabs.delete(tabId);
+    entry.port = null;
+    entry.lastSeenAt = this.nowFn();
     return true;
   }
 
   updateTelemetry(tabId, rawPatch = {}) {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
+    const now = this.nowFn();
     const patch =
       rawPatch && typeof rawPatch.payload === 'object' && rawPatch.payload !== null
         ? { ...rawPatch, ...rawPatch.payload }
         : rawPatch || {};
 
-    if (typeof patch.url === 'string') entry.url = patch.url;
-    if (typeof patch.title === 'string') entry.title = patch.title;
+    if (typeof patch.url === 'string' && patch.url.length > 0) entry.url = patch.url;
+    if (typeof patch.title === 'string' && patch.title.length > 0) entry.title = patch.title;
+    if (typeof patch.routePath === 'string' && patch.routePath.length > 0) entry.routePath = patch.routePath;
     if (typeof patch.approvedCount === 'number' && Number.isFinite(patch.approvedCount)) {
-      entry.approvedCount = Math.max(0, Math.floor(patch.approvedCount));
+      const nextCount = Math.max(0, Math.floor(patch.approvedCount));
+      if (nextCount !== entry.approvedCount) {
+        entry.lastActivityAt = now;
+      }
+      entry.approvedCount = nextCount;
     }
-    if (typeof patch.breakerState === 'string' && patch.breakerState.length > 0) {
-      entry.breakerState = patch.breakerState;
+    if (!entry.pendingSyncReset) {
+      if (typeof patch.breakerState === 'string' && patch.breakerState.length > 0) {
+        entry.breakerState = patch.breakerState;
+      }
+      if (typeof patch.breakerReason === 'string') {
+        entry.breakerReason = patch.breakerReason;
+      }
     }
-    if (typeof patch.breakerReason === 'string') {
-      entry.breakerReason = patch.breakerReason;
-    }
-    if (patch.tabEnabledOverride === null || typeof patch.tabEnabledOverride === 'boolean') {
+    if (
+      !entry.pendingSyncOverride &&
+      (patch.tabEnabledOverride === null || typeof patch.tabEnabledOverride === 'boolean')
+    ) {
       entry.tabEnabledOverride = patch.tabEnabledOverride;
     }
-    entry.lastSeenAt = this.nowFn();
+    if (typeof patch.isStreamingActive === 'boolean') {
+      entry.isStreamingActive = patch.isStreamingActive;
+      if (patch.isStreamingActive) entry.lastActivityAt = now;
+    }
+    if (typeof patch.lastDomMutationAt === 'number' && Number.isFinite(patch.lastDomMutationAt)) {
+      if (patch.lastDomMutationAt > entry.lastDomMutationAt) {
+        entry.lastActivityAt = now;
+      }
+      entry.lastDomMutationAt = patch.lastDomMutationAt;
+    }
+    entry.lastSeenAt = now;
     return entry;
   }
 
   resetBreaker(tabId) {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
+    const now = this.nowFn();
     entry.breakerState = BREAKER_STATES.CLOSED;
     entry.breakerReason = '';
-    entry.lastSeenAt = this.nowFn();
+    entry.lastSeenAt = now;
+    entry.lastActivityAt = now;
     return entry;
   }
 
   setTabOverride(tabId, enabled) {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
+    const now = this.nowFn();
     entry.tabEnabledOverride = typeof enabled === 'boolean' ? enabled : null;
-    entry.lastSeenAt = this.nowFn();
+    entry.lastSeenAt = now;
+    entry.lastActivityAt = now;
     return entry;
   }
 
@@ -258,6 +338,7 @@ class TabRegistry {
     const entry = this.tabs.get(tabId);
     if (!entry || typeof onFire !== 'function') return false;
 
+    entry.lastActivityAt = this.nowFn();
     const reasonKey = String(reason || 'tick');
     const existingTimerId = entry.timers.get(reasonKey);
     if (existingTimerId !== undefined) {
@@ -311,10 +392,14 @@ class TabRegistry {
         tabId: entry.tabId,
         url: entry.url,
         title: entry.title,
+        routePath: entry.routePath,
         approvedCount: entry.approvedCount,
         breakerState: entry.breakerState,
         breakerReason: entry.breakerReason,
         tabEnabledOverride: entry.tabEnabledOverride,
+        isStreamingActive: entry.isStreamingActive,
+        lastDomMutationAt: entry.lastDomMutationAt,
+        lastActivityAt: entry.lastActivityAt,
         connectedAt: entry.connectedAt,
         lastSeenAt: entry.lastSeenAt,
         pendingTimers: entry.timers.size,
@@ -332,6 +417,9 @@ class TabRegistry {
 
 // --- src/background/service-worker.mjs ---
 const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
+const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
+const ACTIVE_WINDOW_MS = 90_000;
+const COLD_IDLE_WINDOW_MS = 300_000;
 
 async function safeInvokeAsync(fn) {
   try {
@@ -342,19 +430,29 @@ async function safeInvokeAsync(fn) {
 }
 
 function safePostMessage(port, payload) {
-  if (!port || typeof port.postMessage !== 'function') return;
-  void safeInvokeAsync(() => port.postMessage(payload));
+  if (!port || typeof port.postMessage !== 'function') return false;
+  try {
+    port.postMessage(payload);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
-function setAutoDiscardableFalse(chromeApi, tabId) {
+function setTabAutoDiscardable(chromeApi, tabId, autoDiscardable) {
   if (!chromeApi?.tabs?.update) return;
-  void safeInvokeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
+  void safeInvokeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable }));
 }
 
-function isEffectiveEnabled(entry, globalEnabled) {
-  if (entry.tabEnabledOverride === true) return true;
-  if (entry.tabEnabledOverride === false) return false;
-  return globalEnabled !== false;
+function isEntryEffectiveEnabled(entry, globalEnabled) {
+  return computeEffectiveEnabled(globalEnabled, entry?.tabEnabledOverride ?? null);
+}
+
+function shouldProtectTabFromDiscard(entry, globalEnabled) {
+  if (!entry) return false;
+  if (!isEntryEffectiveEnabled(entry, globalEnabled)) return false;
+  if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) return false;
+  return true;
 }
 
 function updateTabBadge(chromeApi, tabId, entry, globalEnabled) {
@@ -365,7 +463,7 @@ function updateTabBadge(chromeApi, tabId, entry, globalEnabled) {
   if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) {
     text = '!';
     color = '#d93025';
-  } else if (!isEffectiveEnabled(entry, globalEnabled)) {
+  } else if (!isEntryEffectiveEnabled(entry, globalEnabled)) {
     text = 'OFF';
     color = '#5f6368';
   } else if (entry.approvedCount > 0) {
@@ -382,17 +480,57 @@ function updateTabBadge(chromeApi, tabId, entry, globalEnabled) {
 function initBackgroundServiceWorker({
   chromeApi = globalThis.chrome,
   timerApi = globalThis,
+  nowFn = null,
 } = {}) {
-  const registry = new TabRegistry({ timerApi });
+  const getNow = typeof nowFn === 'function'
+    ? nowFn
+    : typeof timerApi?.now === 'function'
+      ? () => timerApi.now()
+      : () => Date.now();
+
+  const registry = new TabRegistry({ timerApi, nowFn: getNow });
   let policy = normalizePolicyConfig();
   let disposed = false;
+  const hasAsyncHydration = Boolean(
+    chromeApi?.storage?.local?.get || chromeApi?.storage?.session?.get,
+  );
+  let hydrated = !hasAsyncHydration;
   let activePollHandle = null;
+  let currentPollIntervalMs = 0;
+  const lastDiscardSettingByTab = new Map();
 
-  const hasConnectedPort = () => {
+  const syncTabDiscardProtection = (entry) => {
+    if (!entry || typeof entry.tabId !== 'number') return;
+    const desiredAutoDiscardable = !shouldProtectTabFromDiscard(entry, policy.globalEnabled);
+    if (lastDiscardSettingByTab.get(entry.tabId) === desiredAutoDiscardable) return;
+    lastDiscardSettingByTab.set(entry.tabId, desiredAutoDiscardable);
+    setTabAutoDiscardable(chromeApi, entry.tabId, desiredAutoDiscardable);
+  };
+
+  // Compute 3-tier adaptive polling interval:
+  // - 1500ms (ACTIVE_TASK): active streaming, pending timers, or activity within 90s
+  // - 10000ms (WARM_IDLE): connected & enabled tab idle for 90s..300s
+  // - 0 (COLD_IDLE -> stop interval so MV3 SW sleeps; MutationObserver wakes on demand): >300s idle or all paused/tripped
+  const computeDesiredPollIntervalMs = () => {
+    if (disposed || !policy.globalEnabled) return 0;
+    const now = getNow();
+    let hasWarmTab = false;
+
     for (const entry of registry.tabs.values()) {
-      if (entry.port) return true;
+      if (!entry.port) continue;
+      if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
+      if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
+
+      const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
+      if (entry.isStreamingActive || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
+        return SW_ACTIVE_POLL_INTERVAL_MS;
+      }
+      if (idleMs < COLD_IDLE_WINDOW_MS) {
+        hasWarmTab = true;
+      }
     }
-    return false;
+
+    return hasWarmTab ? SW_WARM_IDLE_POLL_INTERVAL_MS : 0;
   };
 
   const stopActivePoll = () => {
@@ -402,24 +540,35 @@ function initBackgroundServiceWorker({
       }
       activePollHandle = null;
     }
+    currentPollIntervalMs = 0;
   };
 
   const ensureActivePoll = () => {
     if (disposed || typeof timerApi?.setInterval !== 'function') return;
-    if (!hasConnectedPort()) {
+    const desiredMs = computeDesiredPollIntervalMs();
+    if (desiredMs <= 0) {
       stopActivePoll();
       return;
     }
-    if (activePollHandle !== null) return;
+    if (activePollHandle !== null && currentPollIntervalMs === desiredMs) {
+      return;
+    }
 
+    stopActivePoll();
+    currentPollIntervalMs = desiredMs;
     activePollHandle = timerApi.setInterval(() => {
-      if (disposed || !hasConnectedPort()) {
+      const nextDesired = computeDesiredPollIntervalMs();
+      if (disposed || nextDesired <= 0) {
         stopActivePoll();
         return;
       }
-      const sentAt = Date.now();
+      const sentAt = getNow();
       for (const entry of registry.tabs.values()) {
-        if (entry.port) {
+        if (
+          entry.port &&
+          isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
+          entry.breakerState === BREAKER_STATES.CLOSED
+        ) {
           safePostMessage(entry.port, {
             type: MSG_TYPES.WAKE_TICK,
             reason: 'sw_active_poll',
@@ -427,7 +576,11 @@ function initBackgroundServiceWorker({
           });
         }
       }
-    }, SW_ACTIVE_POLL_INTERVAL_MS);
+      if (nextDesired !== currentPollIntervalMs) {
+        ensureActivePoll();
+      }
+    }, desiredMs);
+
     if (activePollHandle && typeof activePollHandle.unref === 'function') {
       activePollHandle.unref();
     }
@@ -442,9 +595,44 @@ function initBackgroundServiceWorker({
     });
   };
 
-  const refreshAllBadges = () => {
+  const refreshAllBadgesAndLocks = () => {
     for (const entry of registry.tabs.values()) {
       updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
+      syncTabDiscardProtection(entry);
+    }
+    ensureActivePoll();
+  };
+
+  const reconcileClosedGhostTabs = async () => {
+    if (!chromeApi?.tabs?.query) return;
+    let hasDisconnectedEntry = false;
+    for (const entry of registry.tabs.values()) {
+      if (!entry.port) {
+        hasDisconnectedEntry = true;
+        break;
+      }
+    }
+    if (!hasDisconnectedEntry) return;
+
+    try {
+      const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
+      if (!Array.isArray(openTabs)) return;
+      const liveIds = new Set(
+        openTabs.map((t) => t?.id).filter((id) => typeof id === 'number'),
+      );
+      let removedAny = false;
+      for (const [tabId, entry] of Array.from(registry.tabs.entries())) {
+        if (!entry.port && !liveIds.has(tabId)) {
+          registry.removeTab(tabId);
+          lastDiscardSettingByTab.delete(tabId);
+          removedAny = true;
+        }
+      }
+      if (removedAny) {
+        void persistSessionSnapshots();
+      }
+    } catch {
+      // Ignore query failures in mock environments
     }
   };
 
@@ -468,7 +656,11 @@ function initBackgroundServiceWorker({
     }
 
     if (!disposed) {
-      refreshAllBadges();
+      await reconcileClosedGhostTabs();
+      hydrated = true;
+      refreshAllBadgesAndLocks();
+    } else {
+      hydrated = true;
     }
   };
 
@@ -482,7 +674,10 @@ function initBackgroundServiceWorker({
       for (let i = 0; i < openTabs.length; i++) {
         const tab = openTabs[i];
         if (!tab || typeof tab.id !== 'number') continue;
-        setAutoDiscardableFalse(chromeApi, tab.id);
+        if (policy.globalEnabled) {
+          lastDiscardSettingByTab.set(tab.id, false);
+          setTabAutoDiscardable(chromeApi, tab.id, false);
+        }
         await safeInvokeAsync(async () => {
           await chromeApi.scripting.executeScript({
             target: { tabId: tab.id },
@@ -501,14 +696,36 @@ function initBackgroundServiceWorker({
   };
 
   const onInstalled = () => {
-    void injectIntoExistingGeminiTabs();
+    void (async () => {
+      await ready;
+      await injectIntoExistingGeminiTabs();
+    })();
   };
 
   const onStorageChanged = (changes, areaName) => {
     if (areaName && areaName !== 'local') return;
     if (!changes || !(STORAGE_KEY_POLICY in changes)) return;
     policy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY]?.newValue);
-    refreshAllBadges();
+    refreshAllBadgesAndLocks();
+  };
+
+  const flushPendingCommandsToPort = (entry) => {
+    if (!entry?.port) return;
+    if (entry.pendingSyncOverride) {
+      if (
+        safePostMessage(entry.port, {
+          type: MSG_TYPES.SET_TAB_OVERRIDE,
+          enabled: entry.tabEnabledOverride,
+        })
+      ) {
+        entry.pendingSyncOverride = false;
+      }
+    }
+    if (entry.pendingSyncReset) {
+      if (safePostMessage(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER })) {
+        entry.pendingSyncReset = false;
+      }
+    }
   };
 
   const onConnect = (port) => {
@@ -520,10 +737,26 @@ function initBackgroundServiceWorker({
       url: port.sender?.tab?.url,
       title: port.sender?.tab?.title,
     });
-    setAutoDiscardableFalse(chromeApi, tabId);
+    flushPendingCommandsToPort(entry);
+    syncTabDiscardProtection(entry);
     updateTabBadge(chromeApi, tabId, entry, policy.globalEnabled);
     ensureActivePoll();
-    void persistSessionSnapshots();
+    if (hydrated) {
+      void persistSessionSnapshots();
+    } else {
+      void (async () => {
+        await ready;
+        if (disposed) return;
+        const current = registry.get(tabId);
+        if (current) {
+          flushPendingCommandsToPort(current);
+          syncTabDiscardProtection(current);
+          updateTabBadge(chromeApi, tabId, current, policy.globalEnabled);
+          ensureActivePoll();
+          void persistSessionSnapshots();
+        }
+      })();
+    }
 
     const onPortMessage = (msg) => {
       if (!msg || typeof msg !== 'object') return;
@@ -531,7 +764,10 @@ function initBackgroundServiceWorker({
         case MSG_TYPES.TAB_READY: {
           const updated = registry.updateTelemetry(tabId, msg);
           if (updated) {
+            flushPendingCommandsToPort(updated);
+            syncTabDiscardProtection(updated);
             updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+            ensureActivePoll();
             void persistSessionSnapshots();
           }
           break;
@@ -542,15 +778,18 @@ function initBackgroundServiceWorker({
             safePostMessage(currentEntry.port, {
               type: MSG_TYPES.WAKE_TICK,
               reason,
-              sentAt: Date.now(),
+              sentAt: getNow(),
             });
           });
+          ensureActivePoll();
           break;
         }
         case MSG_TYPES.TAB_TELEMETRY: {
           const updated = registry.updateTelemetry(tabId, msg);
           if (updated) {
+            syncTabDiscardProtection(updated);
             updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+            ensureActivePoll();
             void persistSessionSnapshots();
           }
           break;
@@ -559,7 +798,7 @@ function initBackgroundServiceWorker({
           const current = registry.get(tabId);
           safePostMessage(current?.port ?? port, {
             type: MSG_TYPES.PONG,
-            ts: Date.now(),
+            ts: getNow(),
           });
           break;
         }
@@ -580,43 +819,145 @@ function initBackgroundServiceWorker({
   };
 
   const onTabRemoved = (tabId) => {
+    lastDiscardSettingByTab.delete(tabId);
     if (registry.removeTab(tabId)) {
       ensureActivePoll();
       void persistSessionSnapshots();
     }
   };
 
+  const deliverControlCommand = async (entry, payload) => {
+    if (entry.port && safePostMessage(entry.port, payload)) {
+      return true;
+    }
+    if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+      try {
+        await chromeApi.tabs.sendMessage(entry.tabId, payload);
+        return true;
+      } catch {
+        // Tab content script may reconnect shortly via Port; keep pendingSync flag set
+      }
+    }
+    return false;
+  };
+
+  const applyControlCommandSync = (msg) => {
+    if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
+      const entry = registry.resetBreaker(msg.tabId);
+      if (!entry) return { ok: false, tabId: msg.tabId, reason: 'tab_not_found' };
+      updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
+      syncTabDiscardProtection(entry);
+      ensureActivePoll();
+      const delivered = safePostMessage(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
+      if (!delivered) entry.pendingSyncReset = true;
+      void persistSessionSnapshots();
+      return { ok: delivered, queued: !delivered, tabId: msg.tabId, entry };
+    }
+
+    if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+      const normalizedOverride =
+        msg.enabled === true && policy.globalEnabled === true
+          ? null
+          : typeof msg.enabled === 'boolean'
+            ? msg.enabled
+            : null;
+      const entry = registry.setTabOverride(msg.tabId, normalizedOverride);
+      if (!entry) return { ok: false, tabId: msg.tabId, reason: 'tab_not_found' };
+      updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
+      syncTabDiscardProtection(entry);
+      ensureActivePoll();
+      const payload = { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: normalizedOverride };
+      const delivered = safePostMessage(entry.port, payload);
+      if (!delivered) entry.pendingSyncOverride = true;
+      void persistSessionSnapshots();
+      return { ok: delivered, queued: !delivered, tabId: msg.tabId, enabled: normalizedOverride, entry };
+    }
+
+    return { ok: false };
+  };
+
   const onRuntimeMessage = (msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
 
     if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
+      // Cold-boot guard: if initial storage hydration is still in flight and no ports connected yet, await ready!
+      if (!hydrated && registry.size === 0) {
+        void (async () => {
+          await ready;
+          sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
+        })();
+        return true;
+      }
+
+      // Already hydrated (or live ports already attached): respond immediately & reconcile any stale ghosts in background
       sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
+      void reconcileClosedGhostTabs();
       return false;
     }
 
-    if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
-      const entry = registry.resetBreaker(msg.tabId);
-      if (entry) {
-        updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
-        safePostMessage(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
-        void persistSessionSnapshots();
+    if (msg.type === MSG_TYPES.RESET_TAB_BREAKER || msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+      if (hydrated || registry.get(msg.tabId)) {
+        const syncRes = applyControlCommandSync(msg);
+        if (!syncRes.entry) {
+          sendResponse?.({ ok: false, tabId: msg.tabId, reason: 'tab_not_found' });
+          return false;
+        }
+        if (syncRes.ok || typeof chromeApi?.tabs?.sendMessage !== 'function') {
+          sendResponse?.({
+            ok: syncRes.ok,
+            queued: syncRes.queued,
+            tabId: msg.tabId,
+            ...(msg.type === MSG_TYPES.SET_TAB_OVERRIDE ? { enabled: syncRes.enabled } : {}),
+          });
+          return false;
+        }
+        const payload =
+          msg.type === MSG_TYPES.RESET_TAB_BREAKER
+            ? { type: MSG_TYPES.RESET_TAB_BREAKER }
+            : { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: syncRes.enabled };
+        void (async () => {
+          const delivered = await deliverControlCommand(syncRes.entry, payload);
+          if (delivered) {
+            if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) syncRes.entry.pendingSyncReset = false;
+            else syncRes.entry.pendingSyncOverride = false;
+          }
+          sendResponse?.({
+            ok: delivered,
+            queued: !delivered,
+            tabId: msg.tabId,
+            ...(msg.type === MSG_TYPES.SET_TAB_OVERRIDE ? { enabled: syncRes.enabled } : {}),
+          });
+        })();
+        return true;
       }
-      sendResponse?.({ ok: Boolean(entry), tabId: msg.tabId });
-      return false;
-    }
 
-    if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-      const entry = registry.setTabOverride(msg.tabId, msg.enabled);
-      if (entry) {
-        updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
-        safePostMessage(entry.port, {
-          type: MSG_TYPES.SET_TAB_OVERRIDE,
-          enabled: msg.enabled,
+      void (async () => {
+        await ready;
+        const res = applyControlCommandSync(msg);
+        if (!res.entry) {
+          sendResponse?.({ ok: false, tabId: msg.tabId, reason: 'tab_not_found' });
+          return;
+        }
+        let delivered = res.ok;
+        if (!delivered && typeof chromeApi?.tabs?.sendMessage === 'function') {
+          const payload =
+            msg.type === MSG_TYPES.RESET_TAB_BREAKER
+              ? { type: MSG_TYPES.RESET_TAB_BREAKER }
+              : { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: res.enabled };
+          delivered = await deliverControlCommand(res.entry, payload);
+          if (delivered) {
+            if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) res.entry.pendingSyncReset = false;
+            else res.entry.pendingSyncOverride = false;
+          }
+        }
+        sendResponse?.({
+          ok: delivered,
+          queued: !delivered,
+          tabId: msg.tabId,
+          ...(msg.type === MSG_TYPES.SET_TAB_OVERRIDE ? { enabled: res.enabled } : {}),
         });
-        void persistSessionSnapshots();
-      }
-      sendResponse?.({ ok: Boolean(entry), tabId: msg.tabId, enabled: msg.enabled });
-      return false;
+      })();
+      return true;
     }
 
     return false;
@@ -624,16 +965,49 @@ function initBackgroundServiceWorker({
 
   const onAlarm = (alarm) => {
     if (alarm?.name !== SW_HEARTBEAT_ALARM_NAME) return;
-    const ts = Date.now();
-    for (const entry of registry.tabs.values()) {
-      if (entry.port) {
-        safePostMessage(entry.port, {
-          type: MSG_TYPES.PING,
-          ts,
-          rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
-        });
+    if (hydrated || registry.size > 0) {
+      const ts = getNow();
+      for (const entry of registry.tabs.values()) {
+        if (entry.port) {
+          safePostMessage(entry.port, {
+            type: MSG_TYPES.PING,
+            ts,
+            rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
+          });
+        } else if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+          void safeInvokeAsync(() =>
+            chromeApi.tabs.sendMessage(entry.tabId, {
+              type: MSG_TYPES.PING,
+              ts,
+            }),
+          );
+        }
       }
+      void reconcileClosedGhostTabs();
+      return;
     }
+
+    void (async () => {
+      await ready;
+      await reconcileClosedGhostTabs();
+      const ts = getNow();
+      for (const entry of registry.tabs.values()) {
+        if (entry.port) {
+          safePostMessage(entry.port, {
+            type: MSG_TYPES.PING,
+            ts,
+            rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
+          });
+        } else if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+          await safeInvokeAsync(() =>
+            chromeApi.tabs.sendMessage(entry.tabId, {
+              type: MSG_TYPES.PING,
+              ts,
+            }),
+          );
+        }
+      }
+    })();
   };
 
   chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
@@ -662,7 +1036,13 @@ function initBackgroundServiceWorker({
     registry.dispose();
   };
 
-  return { registry, ready, injectIntoExistingGeminiTabs, dispose };
+  return {
+    registry,
+    ready,
+    injectIntoExistingGeminiTabs,
+    getPollIntervalMs: () => currentPollIntervalMs,
+    dispose,
+  };
 }
 
 if (globalThis.chrome?.runtime?.onConnect) {

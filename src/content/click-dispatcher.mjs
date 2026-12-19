@@ -1,3 +1,5 @@
+import { isDisabledElement } from '../shared/dom-walker.mjs';
+
 /**
  * Framework-compatible human-like click sequence dispatcher.
  * Strictly CSP Trusted-Types safe (no raw HTML injection or dynamic code execution).
@@ -27,11 +29,15 @@ function createSyntheticEvent(win, type, { isPointer, clientX, clientY }) {
     bubbles: true,
     cancelable: true,
     composed: true,
+    detail: 1,
     clientX,
     clientY,
     button: 0,
     buttons,
   };
+  if (win && win === win.window) {
+    baseInit.view = win;
+  }
 
   if (isPointer) {
     const pointerInit = {
@@ -65,21 +71,25 @@ export function dispatchHumanClickSequence(
     timerApi = globalThis,
     win = globalThis.window,
     onDispatched,
-  } = {}
+  } = {},
 ) {
   const executeClick = () => {
     if (typeof shouldAbort === 'function' && shouldAbort()) return;
     if (!sourceButton || !clickTarget) return;
     if (
       sourceButton.isConnected === false ||
-      sourceButton.disabled === true ||
+      isDisabledElement(sourceButton) ||
       clickTarget.isConnected === false ||
-      clickTarget.disabled === true
+      isDisabledElement(clickTarget)
     ) {
       return;
     }
 
-    try { clickTarget.focus?.({ preventScroll: true }); } catch {}
+    try {
+      clickTarget.focus?.({ preventScroll: true });
+    } catch {
+      // ignore focus errors on detached/mock targets
+    }
     const { clientX, clientY } = computeClickCenter(clickTarget);
 
     if (typeof clickTarget.dispatchEvent === 'function') {

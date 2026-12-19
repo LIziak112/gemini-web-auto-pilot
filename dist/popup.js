@@ -1,5 +1,4 @@
 // --- src/shared/contracts.mjs ---
-const crypto = globalThis.crypto;
 const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
 const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
 const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
@@ -39,6 +38,7 @@ const DEFAULT_POLICY_CONFIG = Object.freeze({
   approvalTier: 'always', // 'always' | 'session' | 'once'
   autoAdvanceTask: true,
   autoClickContinue: true,
+  allowQuickYesChips: true,
   showInPageHud: true,
   clickDelayMs: 180,
   settleWindowMs: 1800,
@@ -76,6 +76,7 @@ function normalizePolicyConfig(raw = {}) {
     approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
     autoAdvanceTask: typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
     autoClickContinue: typeof src.autoClickContinue === 'boolean' ? src.autoClickContinue : DEFAULT_POLICY_CONFIG.autoClickContinue,
+    allowQuickYesChips: typeof src.allowQuickYesChips === 'boolean' ? src.allowQuickYesChips : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
     showInPageHud: typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
     clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
     settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
@@ -85,11 +86,18 @@ function normalizePolicyConfig(raw = {}) {
   };
 }
 
+let fallbackSeq = 0;
 function generateId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
-  return crypto.randomUUID();
+  fallbackSeq = (fallbackSeq + 1) & 0xfffff;
+  return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
+  if (globalEnabled === false) return false;
+  return tabEnabledOverride !== false;
 }
 
 function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
@@ -102,16 +110,21 @@ function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     observedShadowRoots: new WeakSet(),
     lastDomMutationAt: nowMs,
     isStreamingActive: false,
+    hasLiveSessionActivity: false,
     consecutiveContinues: 0,
     approvedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',
+    recentResponseFingerprints: [],
+    lastResponseLength: 0,
     breakerState: BREAKER_STATES.CLOSED,
     breakerReason: '',
   };
 }
 
 // --- src/popup/popup.mjs ---
+const CUSTOM_LABELS_DEBOUNCE_MS = 250;
+
 function clearChildren(el) {
   if (!el) return;
   while (el.firstChild) {
@@ -120,9 +133,7 @@ function clearChildren(el) {
 }
 
 function isEffectiveEnabled(tab, globalEnabled) {
-  if (tab.tabEnabledOverride === true) return true;
-  if (tab.tabEnabledOverride === false) return false;
-  return globalEnabled !== false;
+  return computeEffectiveEnabled(globalEnabled, tab?.tabEnabledOverride ?? null);
 }
 
 async function sendRuntimeMessage(chromeApi, msg) {
@@ -132,7 +143,11 @@ async function sendRuntimeMessage(chromeApi, msg) {
   try {
     if (fn.length >= 2) {
       const res = await new Promise((resolve) => {
-        fn.call(chromeApi.runtime, msg, (val) => resolve(val ?? null));
+        fn.call(chromeApi.runtime, msg, (val) => {
+          // Always read chrome.runtime.lastError so Chrome never logs an unchecked runtime error
+          void chromeApi?.runtime?.lastError;
+          resolve(val ?? null);
+        });
       });
       return res;
     }
@@ -151,7 +166,10 @@ async function readPolicyFromStorage(chromeApi) {
     let items;
     if (fn.length >= 2) {
       items = await new Promise((resolve) => {
-        fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY], (val) => resolve(val ?? {}));
+        fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY], (val) => {
+          void chromeApi?.runtime?.lastError;
+          resolve(val ?? {});
+        });
       });
     } else {
       items = await fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY]);
@@ -173,10 +191,27 @@ async function writePolicyToStorage(chromeApi, policy) {
   }
 }
 
+function formatTabDisplayName(tab) {
+  const rawTitle = typeof tab?.title === 'string' ? tab.title.trim() : '';
+  if (rawTitle) {
+    const truncated = rawTitle.length > 28 ? `${rawTitle.slice(0, 27)}…` : rawTitle;
+    return `${truncated} (#${tab.tabId})`;
+  }
+  return `Tab #${tab.tabId}`;
+}
+
 function initPopup(env = globalThis) {
   const doc = env.document || globalThis.document;
   const chromeApi = env.chrome || globalThis.chrome;
+  const timerApi = env.timerApi || globalThis;
   if (!doc) return null;
+
+  const setTimer = typeof timerApi?.setTimeout === 'function'
+    ? timerApi.setTimeout.bind(timerApi)
+    : setTimeout;
+  const clearTimer = typeof timerApi?.clearTimeout === 'function'
+    ? timerApi.clearTimeout.bind(timerApi)
+    : clearTimeout;
 
   const globalEnabledEl = doc.getElementById('globalEnabled');
   const approvalTierEl = doc.getElementById('approvalTier');
@@ -189,6 +224,7 @@ function initPopup(env = globalThis) {
 
   let policy = normalizePolicyConfig();
   let lastTabs = [];
+  let customLabelsDebounceTimer = null;
 
   const syncForm = () => {
     if (globalEnabledEl) globalEnabledEl.checked = Boolean(policy.globalEnabled);
@@ -236,7 +272,10 @@ function initPopup(env = globalThis) {
       title.className = 'tab-title';
 
       const nameSpan = doc.createElement('span');
-      nameSpan.textContent = `Tab #${tab.tabId}`;
+      nameSpan.textContent = formatTabDisplayName(tab);
+      if (typeof tab.title === 'string' && tab.title.length > 0) {
+        nameSpan.setAttribute?.('title', tab.title);
+      }
 
       const badge = doc.createElement('span');
       if (tripped) {
@@ -272,10 +311,16 @@ function initPopup(env = globalThis) {
       toggleBtn.setAttribute?.('data-tab-id', String(tab.tabId));
       toggleBtn.textContent = effectiveEnabled ? '暂停' : '恢复';
       toggleBtn.addEventListener?.('click', async () => {
+        if (!policy.globalEnabled && !effectiveEnabled) {
+          // Resuming when global kill-switch is OFF turns globalEnabled back ON and clears override
+          commitPolicyPatch({ globalEnabled: true });
+          syncForm();
+        }
+        const nextOverride = effectiveEnabled ? false : null;
         await sendRuntimeMessage(chromeApi, {
           type: MSG_TYPES.SET_TAB_OVERRIDE,
           tabId: tab.tabId,
-          enabled: !effectiveEnabled,
+          enabled: nextOverride,
         });
         await refreshTabs();
       });
@@ -332,7 +377,20 @@ function initPopup(env = globalThis) {
   showInPageHudEl?.addEventListener?.('change', () => {
     commitPolicyPatch({ showInPageHud: Boolean(showInPageHudEl.checked) });
   });
+  customAllowLabelsEl?.addEventListener?.('input', () => {
+    if (customLabelsDebounceTimer !== null) {
+      clearTimer(customLabelsDebounceTimer);
+    }
+    customLabelsDebounceTimer = setTimer(() => {
+      customLabelsDebounceTimer = null;
+      commitPolicyPatch({ customAllowLabels: customAllowLabelsEl.value });
+    }, CUSTOM_LABELS_DEBOUNCE_MS);
+  });
   customAllowLabelsEl?.addEventListener?.('change', () => {
+    if (customLabelsDebounceTimer !== null) {
+      clearTimer(customLabelsDebounceTimer);
+      customLabelsDebounceTimer = null;
+    }
     commitPolicyPatch({ customAllowLabels: customAllowLabelsEl.value });
   });
   refreshTabsBtn?.addEventListener?.('click', () => {

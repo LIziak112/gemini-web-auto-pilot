@@ -18,6 +18,12 @@ const EXCLUDED_TAG_NAMES = new Set([
   'SVG',
 ]);
 
+const CODE_CONTAINER_TAG_NAMES = new Set([
+  'CODE-BLOCK',
+  'PRE',
+  'CODE',
+]);
+
 const EXCLUDED_IDS = new Set([
   'gwap-hud-host',
   'gemini-auto-allow-widget',
@@ -45,6 +51,13 @@ const ICON_CLASS_TOKENS = [
   'material-symbols-outlined',
   'material-symbols-rounded',
   'material-symbols-sharp',
+];
+
+const EXIT_ANIMATION_CLASS_TOKENS = [
+  'ng-leave',
+  'mat-mdc-dialog-container-exit',
+  'mdc-dialog--closing',
+  'mat-mdc-snack-bar-handset-exit',
 ];
 
 const CANDIDATE_BUTTON_TAG_NAMES = new Set([
@@ -118,8 +131,9 @@ export function isIconOrHiddenElement(el) {
   if (!el || el.nodeType !== 1) return false;
   const tag = (el.tagName || '').toUpperCase();
   if (ICON_TAG_NAMES.has(tag)) return true;
-  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
-    return true;
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    if (el.getAttribute('hidden') !== null) return true;
   }
   const cls = getClassStr(el);
   if (!cls) return false;
@@ -169,6 +183,7 @@ function collectCleanTextSegments(node, parts, visited) {
     }
   }
 
+  const startLen = parts.length;
   const children = node.childNodes;
   if (children && children.length > 0) {
     for (let i = 0; i < children.length; i++) {
@@ -176,9 +191,15 @@ function collectCleanTextSegments(node, parts, visited) {
     }
   }
 
-  // Fallback into open shadowRoot whenever light-DOM yielded only whitespace/empty nodes
-  const hasVisibleText = parts.some((p) => p.trim().length > 0);
-  if (node.nodeType === 1 && node.shadowRoot && !hasVisibleText) {
+  // Fallback into open shadowRoot whenever THIS node's light-DOM subtree yielded only whitespace/empty nodes
+  let nodeYieldedVisibleText = false;
+  for (let i = startLen; i < parts.length; i++) {
+    if (parts[i].trim().length > 0) {
+      nodeYieldedVisibleText = true;
+      break;
+    }
+  }
+  if (node.nodeType === 1 && node.shadowRoot && !nodeYieldedVisibleText) {
     collectCleanTextSegments(node.shadowRoot, parts, visited);
   }
 }
@@ -245,76 +266,50 @@ export function resolveClickableTarget(btn) {
   return deepestClickable || btn;
 }
 
-export function hasEditableTextInputsDeep(container) {
-  if (!container) return false;
-  const stack = [container];
-
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'TEXTAREA') return true;
-      if (tag === 'INPUT') {
-        const type = (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || 'text') : 'text').toLowerCase();
-        if (!NON_TEXT_INPUT_TYPES.has(type)) return true;
-      }
-      if (typeof node.getAttribute === 'function' && node.getAttribute('contenteditable') === 'true') {
-        return true;
-      }
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
-      }
-    }
-
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
+export function isDisabledElement(el) {
+  if (!el) return true;
+  if (el.disabled === true) return true;
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled')) return true;
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('disabled') !== null) return true;
+    if (el.getAttribute('aria-disabled') === 'true') return true;
+  }
+  if (typeof el.matches === 'function') {
+    try {
+      if (el.matches(':disabled')) return true;
+    } catch {
+      // Ignore custom mock elements without pseudo-class engines
     }
   }
-
   return false;
 }
 
-export function extractFullTextDeep(container) {
-  if (!container) return '';
-  const parts = [];
-  const stack = [container];
-  const visited = new Set();
-
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || visited.has(node)) continue;
-    visited.add(node);
-
-    if (node.nodeType === 3) {
-      if (node.nodeValue) parts.push(node.nodeValue);
-      continue;
-    }
-
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'SCRIPT' || tag === 'STYLE') continue;
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
-      }
-    }
-
-    const children = node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        stack.push(children[i]);
-      }
-    }
+function isExitingElement(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (typeof el.getAttribute === 'function') {
+    const state = el.getAttribute('data-state');
+    if (state === 'closed' || state === 'closing') return true;
   }
+  const cls = getClassStr(el);
+  if (!cls) return false;
+  for (let i = 0; i < EXIT_ANIMATION_CLASS_TOKENS.length; i++) {
+    if (cls.includes(EXIT_ANIMATION_CLASS_TOKENS[i])) return true;
+  }
+  return false;
+}
 
-  return parts.join(' ').replace(/\s+/g, ' ').trim();
+function isUnslottedLightDomChild(el) {
+  const parent = el?.parentNode;
+  if (!parent || parent.nodeType !== 1 || !parent.shadowRoot) return false;
+  // In real browsers, assignedSlot is null when a direct child of a Shadow host matches no <slot>
+  if ('assignedSlot' in el) {
+    return el.assignedSlot === null;
+  }
+  // In lightweight DOM mocks without assignedSlot, verify whether the host's shadowRoot contains any <slot>
+  if (typeof parent.shadowRoot.querySelector === 'function') {
+    return parent.shadowRoot.querySelector('slot') === null;
+  }
+  return false;
 }
 
 export function getParentAcrossShadow(node) {
@@ -342,6 +337,185 @@ export function findAncestorAcrossShadow(startEl, predicate) {
     depth += 1;
   }
   return null;
+}
+
+export function isElementVisibleAndEnabled(btn) {
+  if (!btn) return false;
+  if (btn.isConnected === false) return false;
+  if (isDisabledElement(btn)) return false;
+
+  const doc = btn.ownerDocument || globalThis.document;
+  const isHiddenTab = doc?.hidden === true;
+  const win = doc?.defaultView || globalThis.window;
+
+  // 1. Native Chrome 105+ flat-tree layout visibility check when available (checks ancestor display:none,
+  //    visibility:hidden, content-visibility:hidden, and unslotted nodes while allowing hidden-tab opacity:0)
+  const hasNativeCheckVisibility = typeof btn.checkVisibility === 'function';
+  if (hasNativeCheckVisibility) {
+    const isFlatTreeVisible = btn.checkVisibility({
+      checkOpacity: !isHiddenTab,
+      checkVisibilityCSS: true,
+      contentVisibilityAuto: true,
+    });
+    if (!isFlatTreeVisible) return false;
+  }
+
+  // 2. Cross-Shadow ancestor guard: blocks inert, [hidden], aria-hidden="true", fieldset[disabled],
+  //    closing animations, unslotted light-DOM nodes, and (when checkVisibility is absent) ancestor display:none
+  const blockedAncestor = findAncestorAcrossShadow(btn, (el) => {
+    if (el.inert === true) return true;
+    if (typeof el.getAttribute === 'function') {
+      if (el.getAttribute('hidden') !== null) return true;
+      if (el.getAttribute('inert') !== null) return true;
+      if (el.getAttribute('aria-hidden') === 'true') return true;
+      if ((el.tagName || '').toUpperCase() === 'FIELDSET' && el.getAttribute('disabled') !== null) {
+        return true;
+      }
+    } else if (typeof el.hasAttribute === 'function') {
+      if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
+    }
+    if (el.tagName && el.tagName.toUpperCase() === 'FIELDSET' && el.disabled === true) {
+      return true;
+    }
+    if (isExitingElement(el)) return true;
+
+    if (!hasNativeCheckVisibility) {
+      if (isUnslottedLightDomChild(el)) return true;
+      if (win && typeof win.getComputedStyle === 'function') {
+        const st = win.getComputedStyle(el);
+        if (
+          st &&
+          (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+  if (blockedAncestor) return false;
+
+  // 3. Foreground vs Hidden-tab CSS transition check:
+  //    In foreground tabs, reject pointer-events:none and opacity:0 during enter/exit animations.
+  //    In hidden background tabs, Chromium freezes CSS enter-transitions at frame 0 (opacity:0, pointer-events:none),
+  //    so tolerate frame-0 enter styles while exiting containers were already rejected above.
+  if (!isHiddenTab && win && typeof win.getComputedStyle === 'function') {
+    const style = win.getComputedStyle(btn);
+    if (style) {
+      if (
+        style.pointerEvents === 'none' ||
+        Number.parseFloat(style.opacity ?? '1') === 0
+      ) {
+        return false;
+      }
+    }
+  }
+
+  if (!isHiddenTab && typeof btn.getBoundingClientRect === 'function') {
+    const rect = btn.getBoundingClientRect();
+    if (rect && (rect.width < 6 || rect.height < 6)) {
+      return false;
+    }
+  }
+
+  // 4. Verify pierced inner <button> inside Shadow DOM is not independently disabled
+  const innerTarget = resolveClickableTarget(btn);
+  if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) {
+    return false;
+  }
+
+  return true;
+}
+
+export function hasEditableTextInputsDeep(container) {
+  if (!container) return false;
+  const stack = [container];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      let isTextControl = false;
+
+      if (tag === 'TEXTAREA') {
+        isTextControl = true;
+      } else if (tag === 'INPUT') {
+        const type = (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || 'text') : 'text').toLowerCase();
+        if (!NON_TEXT_INPUT_TYPES.has(type)) {
+          isTextControl = true;
+        }
+      } else if (typeof node.getAttribute === 'function') {
+        const ce = node.getAttribute('contenteditable');
+        if (ce === 'true' || ce === '') {
+          isTextControl = true;
+        }
+      }
+
+      if (isTextControl) {
+        const isReadOnly =
+          node.readOnly === true ||
+          (typeof node.hasAttribute === 'function' && node.hasAttribute('readonly')) ||
+          (typeof node.getAttribute === 'function' && node.getAttribute('readonly') !== null);
+        if (!isReadOnly && isElementVisibleAndEnabled(node)) {
+          return true;
+        }
+      }
+
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
+      }
+    }
+
+    const children = node.children || node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+          stack.push(child);
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function extractFullTextDeep(container, { excludeCode = false } = {}) {
+  if (!container) return '';
+  const parts = [];
+  const stack = [container];
+  const visited = new Set();
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || visited.has(node)) continue;
+    visited.add(node);
+
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      continue;
+    }
+
+    if (node.nodeType === 1) {
+      const tag = (node.tagName || '').toUpperCase();
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+      if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
+      }
+    }
+
+    const children = node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
+      }
+    }
+  }
+
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 export function collectCandidateButtonsFast(root, out = []) {
@@ -382,47 +556,4 @@ export function collectCandidateButtonsFast(root, out = []) {
   }
 
   return out;
-}
-
-export function isElementVisibleAndEnabled(btn) {
-  if (!btn) return false;
-  if (btn.isConnected === false) return false;
-  if (btn.disabled === true) return false;
-  if (typeof btn.getAttribute === 'function') {
-    if (btn.getAttribute('aria-disabled') === 'true') return false;
-    if (btn.getAttribute('hidden') !== null) return false;
-  }
-
-  const doc = btn.ownerDocument || globalThis.document;
-  const isHiddenTab = doc?.hidden === true;
-  const win = doc?.defaultView || globalThis.window;
-
-  if (win && typeof win.getComputedStyle === 'function') {
-    const style = win.getComputedStyle(btn);
-    if (style) {
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        return false;
-      }
-      // In foreground tabs, respect pointer-events:none and opacity:0 during enter/exit animations.
-      // In hidden background tabs, Chromium freezes CSS enter-transitions at frame 0 (opacity:0),
-      // so do NOT reject opacity:0 when the tab is hidden!
-      if (!isHiddenTab) {
-        if (
-          style.pointerEvents === 'none' ||
-          Number.parseFloat(style.opacity ?? '1') === 0
-        ) {
-          return false;
-        }
-      }
-    }
-  }
-
-  if (!isHiddenTab && typeof btn.getBoundingClientRect === 'function') {
-    const rect = btn.getBoundingClientRect();
-    if (rect && (rect.width < 6 || rect.height < 6)) {
-      return false;
-    }
-  }
-
-  return true;
 }
