@@ -21,9 +21,9 @@ import {
   scoreActionLabel,
   selectBestActions,
 } from '../shared/matcher.mjs';
+import { collectPageScanSnapshot } from '../shared/scan-context.mjs';
 import {
   evaluateCandidateWithBreaker,
-  isStreamingIndicatorPresent,
   recordResponseFingerprint,
   resetTabBreaker,
 } from './circuit-breaker.mjs';
@@ -67,9 +67,17 @@ export function createContentAutoPilot(env = {}) {
   let contextInvalidated = false;
   let debounceTimer = null;
   let deferTimer = null;
+  let hasPendingDeferredScan = false;
+  let needsHistoricalCapture = false;
+  let domGeneration = 1;
+  let lastScannedGeneration = 0;
   let lastHiddenScheduleSentAt = -Infinity;
   let lastEmittedSignature = '';
   const pendingClickTimers = new Set();
+
+  function markDirty() {
+    domGeneration += 1;
+  }
 
   function isEffectiveEnabled() {
     return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
@@ -90,6 +98,7 @@ export function createContentAutoPilot(env = {}) {
     debounceTimer = null;
     clearTimer(deferTimer);
     deferTimer = null;
+    hasPendingDeferredScan = false;
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
     }
@@ -129,6 +138,14 @@ export function createContentAutoPilot(env = {}) {
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
       if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+        if (
+          !hasPendingDeferredScan &&
+          !tabState.isStreamingActive &&
+          domGeneration === lastScannedGeneration &&
+          (location?.pathname || tabState.routePath) === tabState.routePath
+        ) {
+          return;
+        }
         scanNow();
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
         resetBreaker();
@@ -148,11 +165,21 @@ export function createContentAutoPilot(env = {}) {
     window: win,
     observedShadowRoots: tabState.observedShadowRoots,
     onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
-    onContentMutation: () => {
+    onStopIndicatorRemoved: () => {
+      markDirty();
+      scheduleDebouncedScan();
+    },
+    onContentMutation: ({ isStructural = true } = {}) => {
       tabState.lastDomMutationAt = getNow();
       tabState.hasLiveSessionActivity = true;
+      markDirty();
+
       if (location?.pathname && location.pathname !== tabState.routePath) {
         handleRouteTransition(location.pathname);
+      }
+
+      if (!isStructural && !hasPendingDeferredScan) {
+        return;
       }
       scheduleDebouncedScan();
     },
@@ -188,10 +215,7 @@ export function createContentAutoPilot(env = {}) {
     transport.setKeepaliveDesired(shouldHoldKeepalive(), tabState.sessionId);
   }
 
-  function captureInitialHistoricalChips() {
-    const root = doc?.body;
-    if (!root) return;
-    const candidates = collectCandidateButtonsFast(root);
+  function markHistoricalContinueChips(candidates) {
     for (let i = 0; i < candidates.length; i++) {
       const btn = candidates[i];
       const label = extractCleanButtonLabel(btn);
@@ -208,6 +232,7 @@ export function createContentAutoPilot(env = {}) {
     if (cleanNext === tabState.routePath) return;
 
     cancelPendingActionTimers();
+    markDirty();
     tabState.routePath = cleanNext;
     tabState.consecutiveContinues = 0;
     tabState.lastResponseFingerprint = '';
@@ -219,7 +244,12 @@ export function createContentAutoPilot(env = {}) {
       tabState.breakerState = BREAKER_STATES.CLOSED;
       tabState.breakerReason = '';
     }
-    captureInitialHistoricalChips();
+    if (!isEffectiveEnabled() && doc?.body) {
+      markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
+      needsHistoricalCapture = false;
+    } else {
+      needsHistoricalCapture = true;
+    }
     syncKeepaliveState();
     emitState({ force: true });
   }
@@ -246,6 +276,7 @@ export function createContentAutoPilot(env = {}) {
   }
 
   function scheduleDeferTick(delayMs, reason) {
+    hasPendingDeferredScan = true;
     const safeDelay =
       Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
     transport.send({
@@ -265,6 +296,7 @@ export function createContentAutoPilot(env = {}) {
   function scanNow() {
     clearTimer(deferTimer);
     deferTimer = null;
+    hasPendingDeferredScan = false;
 
     if (!transport.ensureConnected() && contextInvalidated) {
       return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
@@ -283,21 +315,32 @@ export function createContentAutoPilot(env = {}) {
       return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
     }
 
-    const streamingPresent = isStreamingIndicatorPresent(root);
-    if (streamingPresent) {
-      tabState.isStreamingActive = true;
+    const scanStartGen = domGeneration;
+    const pageSnapshot = collectPageScanSnapshot(root);
+
+    if (needsHistoricalCapture) {
+      needsHistoricalCapture = false;
+      // When a modal is open on boot, collect all historical chips from root; otherwise reuse pageSnapshot.candidates!
+      const bootCandidates = pageSnapshot.blockingModal
+        ? collectCandidateButtonsFast(root)
+        : pageSnapshot.candidates;
+      markHistoricalContinueChips(bootCandidates);
+    }
+
+    tabState.isStreamingActive = pageSnapshot.isStreaming;
+    if (pageSnapshot.isStreaming) {
       tabState.hasLiveSessionActivity = true;
     }
 
     const nowMs = getNow();
-    const initialBlockingModal = findTopmostBlockingModal(root);
-    const actions = selectBestActions(root, policy, tabState, nowMs, null, initialBlockingModal);
+    const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
     if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
       scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
+      lastScannedGeneration = scanStartGen;
       return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
     }
 
-    const hadBlockingModalAtStart = Boolean(initialBlockingModal);
+    const hadBlockingModalAtStart = Boolean(pageSnapshot.blockingModal);
     let executed = 0;
     let deferred = 0;
     let tripped = false;
@@ -314,6 +357,7 @@ export function createContentAutoPilot(env = {}) {
         policyConfig: policy,
         tabState,
         nowMs: getNow(),
+        pageSnapshot: executed === 0 ? pageSnapshot : null,
       });
 
       if (evalResult.decision === 'BLOCKED_BREAKER') break;
@@ -336,6 +380,7 @@ export function createContentAutoPilot(env = {}) {
         tabState.isStreamingActive = false;
         tabState.hasLiveSessionActivity = true;
         tabState.clickedCooldownMap.set(candidate.button, getNow());
+        markDirty();
         executed += 1;
 
         const isHiddenTab = doc?.hidden === true;
@@ -386,6 +431,10 @@ export function createContentAutoPilot(env = {}) {
       }
     }
 
+    if (executed === 0 && deferred === 0) {
+      lastScannedGeneration = scanStartGen;
+    }
+
     return { executed, deferred, tripped, blocked: false, actionsCount: actions.length };
   }
 
@@ -393,8 +442,16 @@ export function createContentAutoPilot(env = {}) {
     if (started || contextInvalidated) return;
     started = true;
     tabState.routePath = location?.pathname || tabState.routePath;
+    markDirty();
 
-    captureInitialHistoricalChips();
+    if (!isEffectiveEnabled() && doc?.body) {
+      markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
+      needsHistoricalCapture = false;
+    } else {
+      // Reuse the initial scanNow() snapshot so start() does NOT walk a 30k-node DOM twice!
+      needsHistoricalCapture = true;
+    }
+
     transport.start(tabState.sessionId, shouldHoldKeepalive());
     domMonitor.start(doc?.body);
     emitState({ force: true });
@@ -412,6 +469,7 @@ export function createContentAutoPilot(env = {}) {
 
   function updatePolicy(nextPolicy) {
     policy = normalizePolicyConfig(nextPolicy);
+    markDirty();
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
@@ -422,6 +480,7 @@ export function createContentAutoPilot(env = {}) {
 
   function setTabOverride(enabledOrNull) {
     tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
+    markDirty();
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
@@ -434,18 +493,21 @@ export function createContentAutoPilot(env = {}) {
     const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
     const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
     policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
+    markDirty();
     emitState({ force: true });
     return nextTier;
   }
 
   function resetBreaker() {
     resetTabBreaker(tabState);
+    markDirty();
     syncKeepaliveState();
     emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
   function notifyUserPromptSubmitted() {
+    markDirty();
     tabState.consecutiveContinues = 0;
     tabState.lastResponseFingerprint = '';
     tabState.recentResponseFingerprints = [];

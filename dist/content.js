@@ -296,10 +296,7 @@
 
     const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
-    const PROSE_MARKDOWN_CLASS_TOKENS = [
-      'markdown-main-panel',
-      'response-content-markdown',
-    ];
+    const PROSE_MARKDOWN_CLASS_TOKENS = ['markdown-main-panel', 'response-content-markdown'];
 
     const EXCLUDED_IDS = new Set(['gwap-hud-host', 'gemini-auto-allow-widget']);
 
@@ -361,6 +358,17 @@
       STOP: 2,
     });
 
+    function getUpperTag(el) {
+      const raw = el?.tagName;
+      if (!raw) return '';
+      // Fast path: HTML element tagNames are already uppercase ASCII
+      for (let i = 0; i < raw.length; i++) {
+        const code = raw.charCodeAt(i);
+        if (code >= 97 && code <= 122) return raw.toUpperCase();
+      }
+      return raw;
+    }
+
     function getClassStr(el) {
       if (!el) return '';
       const cn = el.className;
@@ -369,10 +377,6 @@
       return typeof el.getAttribute === 'function' ? el.getAttribute('class') || '' : '';
     }
 
-    /**
-     * Unified iterative Shadow-DOM tree walker so modules never duplicate DFS stack boilerplate.
-     * Visitor returns WALK_ACTIONS.CONTINUE (0), WALK_ACTIONS.SKIP_SUBTREE (1), or WALK_ACTIONS.STOP (2).
-     */
     function walkShadowTree(root, visitor, { includeTextNodes = false, maxDepth = Infinity } = {}) {
       if (!root || typeof visitor !== 'function') return;
       const useDepth = Number.isFinite(maxDepth);
@@ -392,7 +396,8 @@
           stack.push(useDepth ? { node: node.shadowRoot, depth: depth + 1 } : node.shadowRoot);
         }
 
-        const children = includeTextNodes ? node.childNodes : node.children || node.childNodes;
+        // Prefer childNodes over children to avoid HTMLCollection/getter array allocations in hot loops
+        const children = node.childNodes || node.children;
         if (children && children.length > 0) {
           for (let i = children.length - 1; i >= 0; i--) {
             const child = children[i];
@@ -405,24 +410,27 @@
       }
     }
 
-    function isExcludedSubtreeNode(el) {
+    function isExcludedSubtreeNode(el, precomputedTag) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
       if (EXCLUDED_TAG_NAMES.has(tag)) return true;
 
       const id = el.id || (typeof el.getAttribute === 'function' ? el.getAttribute('id') : '');
       if (id && EXCLUDED_IDS.has(id)) return true;
 
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
-      if (role === 'navigation') return true;
-
-      const testId =
-        typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
-      if (
-        testId &&
-        (EXCLUDED_TEST_IDS.has(testId) || testId.includes('sidenav') || testId.includes('suggestion'))
-      ) {
-        return true;
+      if (typeof el.getAttribute === 'function') {
+        if (el.getAttribute('role') === 'navigation') return true;
+        const rawTestId = el.getAttribute('data-test-id');
+        if (rawTestId) {
+          const testId = rawTestId.toLowerCase();
+          if (
+            EXCLUDED_TEST_IDS.has(testId) ||
+            testId.includes('sidenav') ||
+            testId.includes('suggestion')
+          ) {
+            return true;
+          }
+        }
       }
 
       const cls = getClassStr(el);
@@ -436,7 +444,7 @@
 
     function isIconOrHiddenElement(el) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = getUpperTag(el);
       if (ICON_TAG_NAMES.has(tag)) return true;
       if (typeof el.getAttribute === 'function') {
         if (el.getAttribute('aria-hidden') === 'true') return true;
@@ -450,17 +458,22 @@
       return false;
     }
 
-    function isButtonCandidateElement(el) {
+    function isButtonCandidateElement(el, precomputedTag, precomputedRole, precomputedCls) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
       if (CANDIDATE_BUTTON_TAG_NAMES.has(tag)) return true;
 
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+      const role =
+        precomputedRole !== undefined
+          ? precomputedRole
+          : typeof el.getAttribute === 'function'
+            ? el.getAttribute('role')
+            : null;
       if (role && CANDIDATE_ROLES.has(role.toLowerCase())) return true;
 
       if (tag === 'A') {
-        const cls = getClassStr(el);
-        if (cls.includes('mdc-button') || cls.includes('mat-mdc-button-base')) return true;
+        const cls = precomputedCls !== undefined ? precomputedCls : getClassStr(el);
+        if (cls && (cls.includes('mdc-button') || cls.includes('mat-mdc-button-base'))) return true;
       }
       return false;
     }
@@ -477,7 +490,7 @@
       if (node.nodeType !== 1 && node.nodeType !== 11) return;
       if (node.nodeType === 1 && isIconOrHiddenElement(node)) return;
 
-      if (node.nodeType === 1 && (node.tagName || '').toUpperCase() === 'SLOT') {
+      if (node.nodeType === 1 && getUpperTag(node) === 'SLOT') {
         if (typeof node.assignedNodes === 'function') {
           const assigned = node.assignedNodes({ flatten: true });
           if (assigned && assigned.length > 0) {
@@ -511,6 +524,28 @@
 
     function extractCleanButtonLabel(btn) {
       if (!btn) return '';
+
+      // Fast Path 1: Empty icon/toolbar button without children or shadowRoot (e.g. 600+ historical Copy/Share buttons)
+      const childNodes = btn.childNodes;
+      if ((!childNodes || childNodes.length === 0) && !btn.shadowRoot) {
+        if (typeof btn.getAttribute === 'function') {
+          const aria = btn.getAttribute('aria-label');
+          return aria ? aria.replace(/\s+/g, ' ').trim() : '';
+        }
+        return '';
+      }
+
+      // Fast Path 2: Single plain text child without shadowRoot
+      if (childNodes && childNodes.length === 1 && childNodes[0]?.nodeType === 3 && !btn.shadowRoot) {
+        const text = (childNodes[0].nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (text) return text;
+        if (typeof btn.getAttribute === 'function') {
+          const aria = btn.getAttribute('aria-label');
+          return aria ? aria.replace(/\s+/g, ' ').trim() : '';
+        }
+        return '';
+      }
+
       let labelRoot = btn;
       if (typeof btn.querySelector === 'function') {
         const innerLabel = btn.querySelector('.mdc-button__label, .mat-mdc-menu-item-text');
@@ -532,7 +567,7 @@
 
     function resolveClickableTarget(btn) {
       if (!btn) return null;
-      if ((btn.tagName || '').toUpperCase() === 'BUTTON') return btn;
+      if (getUpperTag(btn) === 'BUTTON') return btn;
       if (!btn.shadowRoot) return btn;
 
       let nativeButton = null;
@@ -542,7 +577,7 @@
         btn.shadowRoot,
         (node) => {
           if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-          const tag = (node.tagName || '').toUpperCase();
+          const tag = getUpperTag(node);
           if (tag === 'BUTTON') {
             nativeButton = node;
             return WALK_ACTIONS.STOP;
@@ -632,16 +667,9 @@
 
     function hasPositiveCssDuration(durationStr) {
       if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
-      return durationStr
-        .split(',')
-        .some((part) => Number.parseFloat(part.trim()) > 0);
+      return durationStr.split(',').some((part) => Number.parseFloat(part.trim()) > 0);
     }
 
-    /**
-     * Distinguishes a genuinely frozen background CSS enter transition/animation from a statically hidden
-     * `opacity: 0; pointer-events: none` trap when the browser provides Web Animations (`getAnimations`)
-     * or explicit computed transition/animation metadata.
-     */
     function canTolerateHiddenZeroOpacity(btn, win) {
       let sawAnimationApi = false;
       let cur = btn;
@@ -679,9 +707,6 @@
         depth += 1;
       }
 
-      // In real Chromium (`getAnimations` exists on Element.prototype), an element with 0 running animations
-      // and 0s transition/animation duration is statically invisible, NOT frozen at frame 0!
-      // In lightweight Node DOM mocks without `getAnimations`, preserve frame-0 tolerance by default.
       return !sawAnimationApi;
     }
 
@@ -708,13 +733,13 @@
           if (el.getAttribute('hidden') !== null) return true;
           if (el.getAttribute('inert') !== null) return true;
           if (el.getAttribute('aria-hidden') === 'true') return true;
-          if ((el.tagName || '').toUpperCase() === 'FIELDSET' && el.getAttribute('disabled') !== null) {
+          if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
             return true;
           }
         } else if (typeof el.hasAttribute === 'function') {
           if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
         }
-        if (el.tagName && el.tagName.toUpperCase() === 'FIELDSET' && el.disabled === true) {
+        if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
           return true;
         }
         if (isExitingElement(el)) return true;
@@ -769,7 +794,7 @@
 
       walkShadowTree(container, (node) => {
         if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = (node.tagName || '').toUpperCase();
+        const tag = getUpperTag(node);
         let isTextControl = false;
 
         if (tag === 'TEXTAREA') {
@@ -804,8 +829,7 @@
       return found;
     }
 
-    function isMarkdownProsePanel(el) {
-      const tag = (el.tagName || '').toUpperCase();
+    function isMarkdownProsePanel(el, tag) {
       if (tag === 'MESSAGE-CONTENT') return true;
       const cls = getClassStr(el);
       if (!cls) return false;
@@ -821,64 +845,78 @@
     ) {
       if (!container) return '';
       const parts = [];
-      const visited = new Set();
+      const stack = [container];
 
-      walkShadowTree(
-        container,
-        (node) => {
-          if (visited.has(node)) return WALK_ACTIONS.SKIP_SUBTREE;
-          visited.add(node);
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node) continue;
 
-          if (node.nodeType === 3) {
-            if (node.nodeValue) parts.push(node.nodeValue);
-            return WALK_ACTIONS.CONTINUE;
+        if (node.nodeType === 3) {
+          if (node.nodeValue) parts.push(node.nodeValue);
+          continue;
+        }
+        if (node.nodeType === 1) {
+          if (skipNode && node === skipNode) continue;
+          const tag = getUpperTag(node);
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+          if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
+          if (excludeBlockquotes && tag === 'BLOCKQUOTE') continue;
+          if (excludeMarkdownProse && isMarkdownProsePanel(node, tag)) continue;
+          if (node.shadowRoot) {
+            stack.push(node.shadowRoot);
           }
-          if (node.nodeType === 1) {
-            if (skipNode && node === skipNode) return WALK_ACTIONS.SKIP_SUBTREE;
-            const tag = (node.tagName || '').toUpperCase();
-            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
-              return WALK_ACTIONS.SKIP_SUBTREE;
-            }
-            if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) {
-              return WALK_ACTIONS.SKIP_SUBTREE;
-            }
-            if (excludeBlockquotes && tag === 'BLOCKQUOTE') {
-              return WALK_ACTIONS.SKIP_SUBTREE;
-            }
-            if (excludeMarkdownProse && isMarkdownProsePanel(node)) {
-              return WALK_ACTIONS.SKIP_SUBTREE;
-            }
+        }
+
+        const children = node.childNodes;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            stack.push(children[i]);
           }
-          return WALK_ACTIONS.CONTINUE;
-        },
-        { includeTextNodes: true },
-      );
+        }
+      }
 
       return parts.join(' ').replace(/\s+/g, ' ').trim();
     }
 
     function collectCandidateButtonsFast(root, out = []) {
       if (!root) return out;
+      const stack = [root];
 
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        if (isExcludedSubtreeNode(node)) {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (isButtonCandidateElement(node)) {
-          out.push(node);
-          const tag = (node.tagName || '').toUpperCase();
-          if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-            return WALK_ACTIONS.SKIP_SUBTREE;
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node) continue;
+
+        if (node.nodeType === 1) {
+          const tag = getUpperTag(node);
+          if (isExcludedSubtreeNode(node, tag)) {
+            continue;
+          }
+          if (isButtonCandidateElement(node, tag)) {
+            out.push(node);
+            if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+              continue;
+            }
+          }
+          if (node.shadowRoot) {
+            stack.push(node.shadowRoot);
           }
         }
-        return WALK_ACTIONS.CONTINUE;
-      });
+
+        const children = node.childNodes || node.children;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
+            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+              stack.push(child);
+            }
+          }
+        }
+      }
 
       return out;
     }
 
-    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
+    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getUpperTag, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
   })();
 
   // --- src/shared/rules.mjs ---
@@ -1108,7 +1146,7 @@
   const __gwap_m4_matcher = (() => {
     const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
     const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __gwap_m3_rules;
-    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
+    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
 
     const NON_ACTION_OVERLAY_CLASS_TOKENS = [
       'mat-mdc-snack-bar',
@@ -1119,9 +1157,9 @@
       'mat-autocomplete-panel',
     ];
 
-    function isBlockingModalElement(el) {
+    function isBlockingModalElement(el, precomputedTag, precomputedRole) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
       if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
       if (
         (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
@@ -1130,23 +1168,33 @@
       ) {
         return true;
       }
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+      const role =
+        precomputedRole !== undefined
+          ? precomputedRole
+          : typeof el.getAttribute === 'function'
+            ? el.getAttribute('role')
+            : null;
       if (role === 'alertdialog') return true;
       return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
     }
 
-    function isAnyDialogElement(el) {
+    function isAnyDialogElement(el, precomputedTag, precomputedRole) {
       if (!el || el.nodeType !== 1) return false;
-      if (isBlockingModalElement(el)) return true;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
+      const role =
+        precomputedRole !== undefined
+          ? precomputedRole
+          : typeof el.getAttribute === 'function'
+            ? el.getAttribute('role')
+            : null;
+      if (isBlockingModalElement(el, tag, role)) return true;
       if (tag === 'MD-DIALOG' || tag === 'DIALOG') return true;
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       return role === 'dialog' || role === 'alertdialog';
     }
 
     function isNonActionOverlayElement(el) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = getUpperTag(el);
       if (tag === 'MAT-MDC-SNACK-BAR-CONTAINER' || tag === 'SIMPLE-SNACK-BAR') return true;
       const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       if (role === 'listbox' || role === 'tooltip' || role === 'status') return true;
@@ -1160,7 +1208,7 @@
 
     function isDedicatedConfirmationCard(el) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = getUpperTag(el);
       if (tag === 'MAT-CARD') return true;
       const cls = getClassStr(el);
       return (
@@ -1172,13 +1220,12 @@
 
     function isResponseTurnContainer(el) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || '').toUpperCase();
-      if (tag === 'MODEL-RESPONSE') return true;
+      if (getUpperTag(el) === 'MODEL-RESPONSE') return true;
       return typeof el.getAttribute === 'function' && Boolean(el.getAttribute('data-message-id'));
     }
 
     function isMainChatWorkspace(el) {
-      const tag = (el.tagName || '').toUpperCase();
+      const tag = getUpperTag(el);
       if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
       const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       if (role === 'main') return true;
@@ -1193,19 +1240,24 @@
 
       walkShadowTree(root, (node) => {
         if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+        const tag = getUpperTag(node);
+        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
         const cls = getClassStr(node);
+        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+
         if (
+          cls &&
           cls.includes('cdk-overlay-backdrop') &&
           (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
         ) {
           hasOverlayBackdrop = true;
         }
-        if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
+        if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
           topmost = node;
         } else if (
+          cls &&
           cls.includes('cdk-overlay-pane') &&
-          isAnyDialogElement(node) &&
+          isAnyDialogElement(node, tag, role) &&
           isElementVisibleAndEnabled(node)
         ) {
           lastOverlayDialog = node;
@@ -1231,14 +1283,12 @@
       if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
       if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
-      // 1. Dialog container: block CONTINUE_STREAM unconditionally and enforce destructive + editable-form guards
       const dialog = findAncestorAcrossShadow(btn, isAnyDialogElement);
       if (dialog) {
         if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
         return isSafeControlSurface(dialog);
       }
 
-      // 2. Dropdown menu (role="menu"): only permit genuine permission split-button menus
       const menu = findAncestorAcrossShadow(
         btn,
         (el) => typeof el.getAttribute === 'function' && el.getAttribute('role') === 'menu',
@@ -1255,7 +1305,6 @@
         return PERMISSION_MENU_CONTEXT_REGEX.test(menuText);
       }
 
-      // 3. CDK connected overlay pane outside <main>: only allow dedicated confirmation cards
       const overlayPane = findAncestorAcrossShadow(btn, (el) =>
         getClassStr(el).includes('cdk-overlay-pane'),
       );
@@ -1265,20 +1314,13 @@
         return isSafeControlSurface(overlayCard);
       }
 
-      // 4. Main chat workspace required outside dialogs/overlays
       if (!findAncestorAcrossShadow(btn, isMainChatWorkspace)) return false;
 
-      // 5. Dedicated confirmation card isolates control text cleanly from surrounding model-response prose
       const dedicatedCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
       if (dedicatedCard) {
         return isSafeControlSurface(dedicatedCard);
       }
 
-      // 6. Uncarded button inside <model-response>:
-      //    - CONTINUE_STREAM ("Continue generating") only continues LLM token output and must NOT be blocked by
-      //      technical essays discussing SQL DROP / file deletion inside `.markdown-main-panel` / `<message-content>`!
-      //    - PERMISSION_ALLOW / TASK_ADVANCE / CUSTOM_ALLOW still validate the enclosing turn container (excluding
-      //      explicit `.markdown-main-panel` / `<message-content>` prose wrappers when separate from action bars).
       const responseTurn = findAncestorAcrossShadow(btn, isResponseTurnContainer);
       if (responseTurn) {
         if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) {
@@ -1292,7 +1334,7 @@
 
     function resolveActionGroupContainer(btn) {
       const group = findAncestorAcrossShadow(btn, (el) => {
-        const tag = (el.tagName || '').toUpperCase();
+        const tag = getUpperTag(el);
         if (
           tag === 'MAT-DIALOG-ACTIONS' ||
           tag === 'MAT-MDC-DIALOG-CONTAINER' ||
@@ -1321,8 +1363,7 @@
       policyConfig,
       tabState = null,
       nowMs = Date.now(),
-      precomputedCandidates = null,
-      precomputedBlockingModal = undefined,
+      pageSnapshot = null,
     ) {
       const cfg =
         policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
@@ -1338,16 +1379,15 @@
       const pathname = tabState?.routePath ?? '/app';
       if (!isEligibleChatRoute(pathname)) return [];
 
-      const blockingModal =
-        precomputedBlockingModal !== undefined
-          ? precomputedBlockingModal
-          : findTopmostBlockingModal(root);
-      const scanRoot = blockingModal || root;
+      let candidates;
+      if (pageSnapshot && Array.isArray(pageSnapshot.candidates)) {
+        candidates = pageSnapshot.candidates;
+      } else {
+        const blockingModal = findTopmostBlockingModal(root);
+        const scanRoot = blockingModal || root;
+        candidates = collectCandidateButtonsFast(scanRoot);
+      }
 
-      const candidates =
-        precomputedCandidates && scanRoot === root
-          ? precomputedCandidates
-          : collectCandidateButtonsFast(scanRoot);
       const bestByGroup = new Map();
 
       for (let i = 0; i < candidates.length; i++) {
@@ -1417,12 +1457,11 @@
   // --- src/content/circuit-breaker.mjs ---
   const __gwap_m5_circuit_breaker = (() => {
     const { ACTION_TIERS, BREAKER_STATES } = __gwap_m0_contracts;
-    const { WALK_ACTIONS, extractFullTextDeep, getClassStr, isElementVisibleAndEnabled, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
+    const { WALK_ACTIONS, extractFullTextDeep, getClassStr, getUpperTag, isElementVisibleAndEnabled, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
     const { detectQuotaOrFatalError } = __gwap_m3_rules;
 
     const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
 
-    // Crucially does NOT skip INPUT-AREA or .input-area-container because Gemini's Stop button lives inside it!
     const STREAMING_SCAN_SKIP_TAGS = new Set([
       'MAT-SIDENAV',
       'BARD-SIDENAV',
@@ -1467,11 +1506,11 @@
     function isStopOrStreamingElement(el) {
       if (!el || el.nodeType !== 1) return false;
       if (typeof el.getAttribute === 'function') {
-        const aria = (el.getAttribute('aria-label') || '').trim();
-        if (aria && STOP_ARIA_LABEL_REGEX.test(aria)) return true;
+        const testId = el.getAttribute('data-test-id');
+        if (testId && testId.trim() === 'stop-button') return true;
 
-        const testId = (el.getAttribute('data-test-id') || '').trim();
-        if (testId === 'stop-button') return true;
+        const aria = el.getAttribute('aria-label');
+        if (aria && STOP_ARIA_LABEL_REGEX.test(aria.trim())) return true;
 
         const cls = getClassStr(el);
         if (cls && cls.includes('streaming-cursor') && el.getAttribute('hidden') === null) {
@@ -1487,7 +1526,7 @@
 
       walkShadowTree(root, (node) => {
         if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = (node.tagName || '').toUpperCase();
+        const tag = getUpperTag(node);
         if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
           return WALK_ACTIONS.SKIP_SUBTREE;
         }
@@ -1508,9 +1547,8 @@
 
       walkShadowTree(root, (node) => {
         if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
-
-        const tag = (node.tagName || '').toUpperCase();
+        const tag = getUpperTag(node);
+        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
         if (tag === 'USER-QUERY') return WALK_ACTIONS.SKIP_SUBTREE;
         if (tag === 'MODEL-RESPONSE') {
           lastModelResponse = node;
@@ -1530,7 +1568,7 @@
       let found = false;
       walkShadowTree(container, (node) => {
         if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = (node.tagName || '').toUpperCase();
+        const tag = getUpperTag(node);
         if (tag === 'CODE-BLOCK' || tag === 'PRE' || tag === 'CODE' || tag === 'BLOCKQUOTE') {
           found = true;
           return WALK_ACTIONS.STOP;
@@ -1540,7 +1578,10 @@
       return found;
     }
 
-    function extractLatestResponseSnapshot(root, { excludeCode = false, latestResponseEl = undefined } = {}) {
+    function extractLatestResponseSnapshot(
+      root,
+      { excludeCode = false, latestResponseEl = undefined } = {},
+    ) {
       const targetEl =
         latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
       if (!targetEl) return { tail: '', fullLength: 0 };
@@ -1555,36 +1596,14 @@
       return extractLatestResponseSnapshot(root, { excludeCode }).tail;
     }
 
-    function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
-      if (!root) return '';
+    function buildQuotaCandidateTextFromSnapshot(pageSnapshot) {
       const segments = [];
-
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
-        const tag = (node.tagName || '').toUpperCase();
-        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-        const cls = getClassStr(node);
-
-        if (
-          role === 'alert' ||
-          tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-          cls.includes('error-banner') ||
-          cls.includes('quota-banner') ||
-          cls.includes('rate-limit')
-        ) {
-          if (isElementVisibleAndEnabled(node)) {
-            segments.push(extractFullTextDeep(node, { excludeCode: true }));
-          }
-          return WALK_ACTIONS.SKIP_SUBTREE;
+      if (Array.isArray(pageSnapshot?.alertNodes)) {
+        for (let i = 0; i < pageSnapshot.alertNodes.length; i++) {
+          segments.push(extractFullTextDeep(pageSnapshot.alertNodes[i], { excludeCode: true }));
         }
-        return WALK_ACTIONS.CONTINUE;
-      });
-
-      // Fallback for inline Gemini system quota responses rendered without role="alert":
-      // Excludes code blocks, blockquotes, and pure quoted translation literals ("...") so user translation tasks never false-trip!
-      const lastResp =
-        latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+      }
+      const lastResp = pageSnapshot?.latestResponseEl;
       if (lastResp && !hasCodeOrBlockquoteDeep(lastResp)) {
         const prose = extractFullTextDeep(lastResp, { excludeCode: true, excludeBlockquotes: true });
         if (
@@ -1595,8 +1614,39 @@
           segments.push(prose);
         }
       }
-
       return segments.join(' ').trim();
+    }
+
+    function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
+      if (!root) return '';
+      const alertNodes = [];
+
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        const tag = getUpperTag(node);
+        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
+        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+        const cls = getClassStr(node);
+
+        if (
+          role === 'alert' ||
+          tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+          (cls &&
+            (cls.includes('error-banner') ||
+              cls.includes('quota-banner') ||
+              cls.includes('rate-limit')))
+        ) {
+          if (isElementVisibleAndEnabled(node)) {
+            alertNodes.push(node);
+          }
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
+        return WALK_ACTIONS.CONTINUE;
+      });
+
+      const lastResp =
+        latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+      return buildQuotaCandidateTextFromSnapshot({ alertNodes, latestResponseEl: lastResp });
     }
 
     function recordResponseFingerprint(tabState, fp, responseLength = 0) {
@@ -1622,16 +1672,22 @@
       policyConfig,
       tabState,
       nowMs = Date.now(),
-      scanSnapshot = null,
+      pageSnapshot = null,
     }) {
       if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
         return { decision: 'BLOCKED_BREAKER', reason: tabState.breakerReason };
       }
 
-      const quotaCandidateText =
-        scanSnapshot && typeof scanSnapshot.quotaCandidateText === 'string'
-          ? scanSnapshot.quotaCandidateText
-          : extractSystemQuotaCandidateText(root);
+      let quotaCandidateText;
+      if (pageSnapshot) {
+        if (pageSnapshot._quotaText === undefined) {
+          pageSnapshot._quotaText = buildQuotaCandidateTextFromSnapshot(pageSnapshot);
+        }
+        quotaCandidateText = pageSnapshot._quotaText;
+      } else {
+        quotaCandidateText = extractSystemQuotaCandidateText(root);
+      }
+
       const matchedQuotaPhrase = detectQuotaOrFatalError(quotaCandidateText);
       if (matchedQuotaPhrase) {
         tabState.breakerState = BREAKER_STATES.TRIPPED_QUOTA;
@@ -1652,10 +1708,9 @@
       }
 
       if (candidate?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-        const streamingActive =
-          scanSnapshot && typeof scanSnapshot.isStreaming === 'boolean'
-            ? scanSnapshot.isStreaming
-            : isStreamingIndicatorPresent(root);
+        const streamingActive = pageSnapshot
+          ? pageSnapshot.isStreaming
+          : isStreamingIndicatorPresent(root);
 
         if (streamingActive) {
           return {
@@ -1684,11 +1739,13 @@
           };
         }
 
-        const snap =
-          scanSnapshot?.latestResponseSnapshot ??
-          extractLatestResponseSnapshot(root, {
-            latestResponseEl: scanSnapshot?.latestResponseEl,
+        if (pageSnapshot && pageSnapshot._latestSnap === undefined) {
+          pageSnapshot._latestSnap = extractLatestResponseSnapshot(root, {
+            latestResponseEl: pageSnapshot.latestResponseEl,
           });
+        }
+        const snap = pageSnapshot ? pageSnapshot._latestSnap : extractLatestResponseSnapshot(root);
+
         const latestProse = snap.tail;
         const exactFp = computeTextFingerprint(latestProse);
         const canonicalFp = computeCanonicalFingerprint(latestProse);
@@ -1742,11 +1799,203 @@
       return tabState;
     }
 
-    return Object.freeze({ computeTextFingerprint, computeCanonicalFingerprint, isStopOrStreamingElement, isStreamingIndicatorPresent, findLatestResponseElement, extractLatestResponseSnapshot, extractLatestResponseText, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker });
+    return Object.freeze({ computeTextFingerprint, computeCanonicalFingerprint, isStopOrStreamingElement, isStreamingIndicatorPresent, findLatestResponseElement, extractLatestResponseSnapshot, extractLatestResponseText, buildQuotaCandidateTextFromSnapshot, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker });
+  })();
+
+  // --- src/shared/scan-context.mjs ---
+  const __gwap_m6_scan_context = (() => {
+    const { CANDIDATE_BUTTON_TAG_NAMES, getClassStr, getUpperTag, isButtonCandidateElement, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { isAnyDialogElement, isBlockingModalElement } = __gwap_m4_matcher;
+    const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
+
+    const STREAMING_PRUNE_TAGS = new Set([
+      'MAT-SIDENAV',
+      'BARD-SIDENAV',
+      'CONVERSATIONS-LIST',
+      'SIDE-NAVIGATION',
+      'NAV',
+      'CODE-BLOCK',
+      'PRE',
+      'CODE',
+      'SCRIPT',
+      'STYLE',
+      'NOSCRIPT',
+      'SVG',
+    ]);
+
+    function isDescendantAcrossShadow(node, ancestor) {
+      let cur = node;
+      let depth = 0;
+      while (cur && depth < 64) {
+        if (cur === ancestor) return true;
+        cur =
+          cur.parentElement ||
+          (cur.parentNode
+            ? cur.parentNode.nodeType === 1
+              ? cur.parentNode
+              : cur.parentNode.host || null
+            : null) ||
+          (typeof cur.getRootNode === 'function' ? cur.getRootNode()?.host || null : null);
+        depth += 1;
+      }
+      return false;
+    }
+
+    /**
+     * Single-pass flat-tree DOM snapshot collector.
+     * Replaces 6 separate full-document DFS walks (`isStreamingIndicatorPresent` x2,
+     * `findTopmostBlockingModal` x2, `collectCandidateButtonsFast`, `extractSystemQuotaCandidateText`,
+     * and `findLatestResponseElement` x2) with ONE iterative zero-closure pass.
+     */
+    function collectPageScanSnapshot(root) {
+      const snapshot = {
+        isStreaming: false,
+        blockingModal: null,
+        candidates: [],
+        alertNodes: [],
+        latestResponseEl: null,
+      };
+      if (!root) return snapshot;
+
+      let topmostModal = null;
+      let hasOverlayBackdrop = false;
+      let lastOverlayDialog = null;
+      let lastModelResponse = null;
+      let lastFallbackMsg = null;
+      const allCandidates = [];
+
+      // Bitmask flags per stack item: 1 = insideExcludedForButtons (e.g., <input-area> where Stop button lives)
+      const stackNodes = [root];
+      const stackFlags = [0];
+
+      while (stackNodes.length > 0) {
+        const node = stackNodes.pop();
+        const flags = stackFlags.pop();
+        if (!node) continue;
+
+        let nextFlags = flags;
+
+        if (node.nodeType === 1) {
+          const tag = getUpperTag(node);
+          if (STREAMING_PRUNE_TAGS.has(tag) || node.id === 'gwap-hud-host') {
+            continue;
+          }
+
+          // 1. Streaming indicator check (runs even inside <input-area>!)
+          if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
+            snapshot.isStreaming = true;
+          }
+
+          // 2. Determine whether subtree is excluded from action button / modal / response collection
+          if ((nextFlags & 1) === 0 && isExcludedSubtreeNode(node, tag)) {
+            // Only descend into <input-area> / .input-area-container if we haven't found a streaming indicator yet
+            if (
+              !snapshot.isStreaming &&
+              (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))
+            ) {
+              nextFlags |= 1;
+            } else {
+              continue;
+            }
+          }
+
+          if ((nextFlags & 1) === 0) {
+            const cls = getClassStr(node);
+            const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+
+            // 3. Blocking modal & CDK backdrop tracking
+            if (
+              cls &&
+              cls.includes('cdk-overlay-backdrop') &&
+              (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
+            ) {
+              hasOverlayBackdrop = true;
+            }
+            if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
+              topmostModal = node;
+            } else if (
+              cls &&
+              cls.includes('cdk-overlay-pane') &&
+              isAnyDialogElement(node, tag, role) &&
+              isElementVisibleAndEnabled(node)
+            ) {
+              lastOverlayDialog = node;
+            }
+
+            // 4. System alert / quota banner tracking
+            if (
+              role === 'alert' ||
+              tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+              (cls &&
+                (cls.includes('error-banner') ||
+                  cls.includes('quota-banner') ||
+                  cls.includes('rate-limit')))
+            ) {
+              if (isElementVisibleAndEnabled(node)) {
+                snapshot.alertNodes.push(node);
+              }
+            }
+
+            // 5. Latest response element tracking
+            if (tag === 'MODEL-RESPONSE') {
+              lastModelResponse = node;
+            } else if (
+              tag !== 'USER-QUERY' &&
+              typeof node.getAttribute === 'function' &&
+              node.getAttribute('data-message-id')
+            ) {
+              lastFallbackMsg = node;
+            }
+
+            // 6. Action button candidate collection
+            if (isButtonCandidateElement(node, tag, role, cls)) {
+              allCandidates.push(node);
+              if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+                continue;
+              }
+            }
+          }
+
+          if (node.shadowRoot) {
+            stackNodes.push(node.shadowRoot);
+            stackFlags.push(nextFlags);
+          }
+        }
+
+        const children = node.childNodes || node.children;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
+            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+              stackNodes.push(child);
+              stackFlags.push(nextFlags);
+            }
+          }
+        }
+      }
+
+      const blockingModal = topmostModal || (hasOverlayBackdrop ? lastOverlayDialog : null);
+      snapshot.blockingModal = blockingModal;
+      snapshot.latestResponseEl = lastModelResponse || lastFallbackMsg;
+
+      if (blockingModal) {
+        for (let i = 0; i < allCandidates.length; i++) {
+          if (isDescendantAcrossShadow(allCandidates[i], blockingModal)) {
+            snapshot.candidates.push(allCandidates[i]);
+          }
+        }
+      } else {
+        snapshot.candidates = allCandidates;
+      }
+
+      return snapshot;
+    }
+
+    return Object.freeze({ collectPageScanSnapshot });
   })();
 
   // --- src/content/click-dispatcher.mjs ---
-  const __gwap_m6_click_dispatcher = (() => {
+  const __gwap_m7_click_dispatcher = (() => {
     const { isDisabledElement } = __gwap_m2_dom_walker;
 
     const POINTER_MOUSE_SEQUENCE = Object.freeze([
@@ -1885,8 +2134,9 @@
   })();
 
   // --- src/content/dom-observer.mjs ---
-  const __gwap_m7_dom_observer = (() => {
-    const { WALK_ACTIONS, findAncestorAcrossShadow, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
+  const __gwap_m8_dom_observer = (() => {
+    const { findAncestorAcrossShadow, getUpperTag, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
 
     const OBSERVER_OPTIONS = {
       childList: true,
@@ -1894,6 +2144,20 @@
       attributes: true,
       attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class'],
     };
+
+    const PURE_PROSE_LEAF_TAGS = new Set([
+      'P',
+      'SPAN',
+      'STRONG',
+      'EM',
+      'B',
+      'I',
+      'CODE',
+      'PRE',
+      'BR',
+      'HR',
+      'LI',
+    ]);
 
     function isExcludedOrHudTarget(node) {
       if (!node) return true;
@@ -1904,7 +2168,7 @@
 
     function containsUserQueryElement(node) {
       if (!node || node.nodeType !== 1) return false;
-      if ((node.tagName || '').toUpperCase() === 'USER-QUERY') return true;
+      if (getUpperTag(node) === 'USER-QUERY') return true;
       if (typeof node.querySelector === 'function') {
         try {
           return Boolean(node.querySelector('user-query'));
@@ -1915,11 +2179,37 @@
       return false;
     }
 
+    function isPureProseElementAddition(el) {
+      const tag = getUpperTag(el);
+      if (!PURE_PROSE_LEAF_TAGS.has(tag) || el.shadowRoot) return false;
+      if (typeof el.getAttribute === 'function' && el.getAttribute('role') !== null) {
+        return false;
+      }
+      const children = el.childNodes;
+      if (!children || children.length === 0) return true;
+      for (let i = 0; i < children.length; i++) {
+        if (children[i] && children[i].nodeType !== 3) return false;
+      }
+      return true;
+    }
+
+    function containsStopElement(node) {
+      if (!node || node.nodeType !== 1) return false;
+      if (isStopOrStreamingElement(node)) return true;
+      const children = node.childNodes;
+      if (!children) return false;
+      for (let i = 0; i < children.length; i++) {
+        if (containsStopElement(children[i])) return true;
+      }
+      return false;
+    }
+
     function createDomMutationMonitor({
       window: win,
       observedShadowRoots,
       onContentMutation,
       onUserPromptSubmitted,
+      onStopIndicatorRemoved,
     }) {
       let sharedObserver = null;
       let active = false;
@@ -1945,47 +2235,91 @@
 
       function attachShadowObservers(root) {
         if (!root) return;
-        walkShadowTree(root, (node) => {
-          if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-          if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
-          if (node.shadowRoot && !observedShadowRoots.has(node.shadowRoot)) {
-            observedShadowRoots.add(node.shadowRoot);
-            observeTarget(node.shadowRoot);
+        const stack = [root];
+        while (stack.length > 0) {
+          const node = stack.pop();
+          if (!node) continue;
+
+          if (node.nodeType === 1) {
+            const tag = getUpperTag(node);
+            if (isExcludedSubtreeNode(node, tag)) continue;
+            if (node.shadowRoot && !observedShadowRoots.has(node.shadowRoot)) {
+              observedShadowRoots.add(node.shadowRoot);
+              observeTarget(node.shadowRoot);
+            }
+            if (node.shadowRoot) {
+              stack.push(node.shadowRoot);
+            }
           }
-          return WALK_ACTIONS.CONTINUE;
-        });
+
+          const children = node.childNodes || node.children;
+          if (children && children.length > 0) {
+            for (let i = children.length - 1; i >= 0; i--) {
+              const child = children[i];
+              if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+                stack.push(child);
+              }
+            }
+          }
+        }
       }
 
       function handleMutations(mutations) {
         if (!active) return;
         let hasContentMutation = false;
+        let hasStructuralOrControlMutation = false;
         let userSubmittedPrompt = false;
+        let stopRemoved = false;
 
         if (Array.isArray(mutations)) {
           for (let i = 0; i < mutations.length; i++) {
             const m = mutations[i];
             if (!m) continue;
 
+            const isAttrMutation = m.type === 'attributes';
+            if (m.removedNodes && m.removedNodes.length > 0) {
+              for (let r = 0; r < m.removedNodes.length; r++) {
+                const rem = m.removedNodes[r];
+                if (rem && rem.nodeType === 1) {
+                  if (containsStopElement(rem)) {
+                    stopRemoved = true;
+                  } else if (!isExcludedOrHudTarget(m.target)) {
+                    hasStructuralOrControlMutation = true;
+                  }
+                }
+              }
+            }
+
             if (m.addedNodes && m.addedNodes.length > 0) {
+              let sawOnlyTextOrPureProse = true;
               for (let j = 0; j < m.addedNodes.length; j++) {
                 const added = m.addedNodes[j];
                 if (!added) continue;
                 if (added.nodeType === 1) {
                   if (containsUserQueryElement(added)) {
                     userSubmittedPrompt = true;
+                    sawOnlyTextOrPureProse = false;
                   }
                   if (!isExcludedOrHudTarget(added)) {
                     hasContentMutation = true;
-                    attachShadowObservers(added);
+                    if (!isPureProseElementAddition(added)) {
+                      sawOnlyTextOrPureProse = false;
+                      hasStructuralOrControlMutation = true;
+                      attachShadowObservers(added);
+                    }
                   }
                 } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
                   hasContentMutation = true;
                 }
               }
-            }
-
-            if (m.target && !isExcludedOrHudTarget(m.target)) {
+              if (!sawOnlyTextOrPureProse && !isExcludedOrHudTarget(m.target)) {
+                hasStructuralOrControlMutation = true;
+              }
+            } else if (m.target && !isExcludedOrHudTarget(m.target)) {
               hasContentMutation = true;
+              if (isAttrMutation || !m.addedNodes || m.addedNodes.length === 0) {
+                hasStructuralOrControlMutation = true;
+              }
               if (m.target.nodeType === 1 && m.target.shadowRoot) {
                 attachShadowObservers(m.target);
               }
@@ -1993,13 +2327,18 @@
           }
         } else {
           hasContentMutation = true;
+          hasStructuralOrControlMutation = true;
         }
 
         if (userSubmittedPrompt) {
           onUserPromptSubmitted?.();
         }
         if (hasContentMutation || userSubmittedPrompt) {
-          onContentMutation?.();
+          onContentMutation?.({
+            isStructural: hasStructuralOrControlMutation || userSubmittedPrompt,
+          });
+        } else if (stopRemoved) {
+          onStopIndicatorRemoved?.();
         }
       }
 
@@ -2034,7 +2373,7 @@
   })();
 
   // --- src/content/keepalive-port.mjs ---
-  const __gwap_m8_keepalive_port = (() => {
+  const __gwap_m9_keepalive_port = (() => {
     const { MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS } = __gwap_m0_contracts;
 
     const PORT_RECONNECT_DELAY_MS = 60;
@@ -2323,14 +2662,15 @@
   })();
 
   // --- src/content/engine.mjs ---
-  const __gwap_m9_engine = (() => {
+  const __gwap_m10_engine = (() => {
     const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
     const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
     const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
-    const { evaluateCandidateWithBreaker, isStreamingIndicatorPresent, recordResponseFingerprint, resetTabBreaker } = __gwap_m5_circuit_breaker;
-    const { dispatchHumanClickSequence } = __gwap_m6_click_dispatcher;
-    const { createDomMutationMonitor } = __gwap_m7_dom_observer;
-    const { createKeepaliveTransport } = __gwap_m8_keepalive_port;
+    const { collectPageScanSnapshot } = __gwap_m6_scan_context;
+    const { evaluateCandidateWithBreaker, recordResponseFingerprint, resetTabBreaker } = __gwap_m5_circuit_breaker;
+    const { dispatchHumanClickSequence } = __gwap_m7_click_dispatcher;
+    const { createDomMutationMonitor } = __gwap_m8_dom_observer;
+    const { createKeepaliveTransport } = __gwap_m9_keepalive_port;
 
     const DEBOUNCE_MS = 120;
     const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
@@ -2368,9 +2708,17 @@
       let contextInvalidated = false;
       let debounceTimer = null;
       let deferTimer = null;
+      let hasPendingDeferredScan = false;
+      let needsHistoricalCapture = false;
+      let domGeneration = 1;
+      let lastScannedGeneration = 0;
       let lastHiddenScheduleSentAt = -Infinity;
       let lastEmittedSignature = '';
       const pendingClickTimers = new Set();
+
+      function markDirty() {
+        domGeneration += 1;
+      }
 
       function isEffectiveEnabled() {
         return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
@@ -2391,6 +2739,7 @@
         debounceTimer = null;
         clearTimer(deferTimer);
         deferTimer = null;
+        hasPendingDeferredScan = false;
         for (const handle of pendingClickTimers) {
           clearTimer(handle);
         }
@@ -2430,6 +2779,14 @@
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
           if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+            if (
+              !hasPendingDeferredScan &&
+              !tabState.isStreamingActive &&
+              domGeneration === lastScannedGeneration &&
+              (location?.pathname || tabState.routePath) === tabState.routePath
+            ) {
+              return;
+            }
             scanNow();
           } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
             resetBreaker();
@@ -2449,11 +2806,21 @@
         window: win,
         observedShadowRoots: tabState.observedShadowRoots,
         onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
-        onContentMutation: () => {
+        onStopIndicatorRemoved: () => {
+          markDirty();
+          scheduleDebouncedScan();
+        },
+        onContentMutation: ({ isStructural = true } = {}) => {
           tabState.lastDomMutationAt = getNow();
           tabState.hasLiveSessionActivity = true;
+          markDirty();
+
           if (location?.pathname && location.pathname !== tabState.routePath) {
             handleRouteTransition(location.pathname);
+          }
+
+          if (!isStructural && !hasPendingDeferredScan) {
+            return;
           }
           scheduleDebouncedScan();
         },
@@ -2489,10 +2856,7 @@
         transport.setKeepaliveDesired(shouldHoldKeepalive(), tabState.sessionId);
       }
 
-      function captureInitialHistoricalChips() {
-        const root = doc?.body;
-        if (!root) return;
-        const candidates = collectCandidateButtonsFast(root);
+      function markHistoricalContinueChips(candidates) {
         for (let i = 0; i < candidates.length; i++) {
           const btn = candidates[i];
           const label = extractCleanButtonLabel(btn);
@@ -2509,6 +2873,7 @@
         if (cleanNext === tabState.routePath) return;
 
         cancelPendingActionTimers();
+        markDirty();
         tabState.routePath = cleanNext;
         tabState.consecutiveContinues = 0;
         tabState.lastResponseFingerprint = '';
@@ -2520,7 +2885,12 @@
           tabState.breakerState = BREAKER_STATES.CLOSED;
           tabState.breakerReason = '';
         }
-        captureInitialHistoricalChips();
+        if (!isEffectiveEnabled() && doc?.body) {
+          markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
+          needsHistoricalCapture = false;
+        } else {
+          needsHistoricalCapture = true;
+        }
         syncKeepaliveState();
         emitState({ force: true });
       }
@@ -2547,6 +2917,7 @@
       }
 
       function scheduleDeferTick(delayMs, reason) {
+        hasPendingDeferredScan = true;
         const safeDelay =
           Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
         transport.send({
@@ -2566,6 +2937,7 @@
       function scanNow() {
         clearTimer(deferTimer);
         deferTimer = null;
+        hasPendingDeferredScan = false;
 
         if (!transport.ensureConnected() && contextInvalidated) {
           return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
@@ -2584,21 +2956,32 @@
           return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
         }
 
-        const streamingPresent = isStreamingIndicatorPresent(root);
-        if (streamingPresent) {
-          tabState.isStreamingActive = true;
+        const scanStartGen = domGeneration;
+        const pageSnapshot = collectPageScanSnapshot(root);
+
+        if (needsHistoricalCapture) {
+          needsHistoricalCapture = false;
+          // When a modal is open on boot, collect all historical chips from root; otherwise reuse pageSnapshot.candidates!
+          const bootCandidates = pageSnapshot.blockingModal
+            ? collectCandidateButtonsFast(root)
+            : pageSnapshot.candidates;
+          markHistoricalContinueChips(bootCandidates);
+        }
+
+        tabState.isStreamingActive = pageSnapshot.isStreaming;
+        if (pageSnapshot.isStreaming) {
           tabState.hasLiveSessionActivity = true;
         }
 
         const nowMs = getNow();
-        const initialBlockingModal = findTopmostBlockingModal(root);
-        const actions = selectBestActions(root, policy, tabState, nowMs, null, initialBlockingModal);
+        const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
         if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
           scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
+          lastScannedGeneration = scanStartGen;
           return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
         }
 
-        const hadBlockingModalAtStart = Boolean(initialBlockingModal);
+        const hadBlockingModalAtStart = Boolean(pageSnapshot.blockingModal);
         let executed = 0;
         let deferred = 0;
         let tripped = false;
@@ -2615,6 +2998,7 @@
             policyConfig: policy,
             tabState,
             nowMs: getNow(),
+            pageSnapshot: executed === 0 ? pageSnapshot : null,
           });
 
           if (evalResult.decision === 'BLOCKED_BREAKER') break;
@@ -2637,6 +3021,7 @@
             tabState.isStreamingActive = false;
             tabState.hasLiveSessionActivity = true;
             tabState.clickedCooldownMap.set(candidate.button, getNow());
+            markDirty();
             executed += 1;
 
             const isHiddenTab = doc?.hidden === true;
@@ -2687,6 +3072,10 @@
           }
         }
 
+        if (executed === 0 && deferred === 0) {
+          lastScannedGeneration = scanStartGen;
+        }
+
         return { executed, deferred, tripped, blocked: false, actionsCount: actions.length };
       }
 
@@ -2694,8 +3083,16 @@
         if (started || contextInvalidated) return;
         started = true;
         tabState.routePath = location?.pathname || tabState.routePath;
+        markDirty();
 
-        captureInitialHistoricalChips();
+        if (!isEffectiveEnabled() && doc?.body) {
+          markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
+          needsHistoricalCapture = false;
+        } else {
+          // Reuse the initial scanNow() snapshot so start() does NOT walk a 30k-node DOM twice!
+          needsHistoricalCapture = true;
+        }
+
         transport.start(tabState.sessionId, shouldHoldKeepalive());
         domMonitor.start(doc?.body);
         emitState({ force: true });
@@ -2713,6 +3110,7 @@
 
       function updatePolicy(nextPolicy) {
         policy = normalizePolicyConfig(nextPolicy);
+        markDirty();
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
@@ -2723,6 +3121,7 @@
 
       function setTabOverride(enabledOrNull) {
         tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
+        markDirty();
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
@@ -2735,18 +3134,21 @@
         const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
         const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
         policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
+        markDirty();
         emitState({ force: true });
         return nextTier;
       }
 
       function resetBreaker() {
         resetTabBreaker(tabState);
+        markDirty();
         syncKeepaliveState();
         emitState({ force: true });
         if (started && isEffectiveEnabled()) scanNow();
       }
 
       function notifyUserPromptSubmitted() {
+        markDirty();
         tabState.consecutiveContinues = 0;
         tabState.lastResponseFingerprint = '';
         tabState.recentResponseFingerprints = [];
@@ -2797,7 +3199,7 @@
   })();
 
   // --- src/content/hud.mjs ---
-  const __gwap_m10_hud = (() => {
+  const __gwap_m11_hud = (() => {
     const { BREAKER_STATES } = __gwap_m0_contracts;
 
     const HUD_HOST_ID = 'gwap-hud-host';
@@ -3260,8 +3662,8 @@
   (() => {
     const { MSG_TYPES, STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
     const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
-    const { createContentAutoPilot } = __gwap_m9_engine;
-    const { createInPageHud } = __gwap_m10_hud;
+    const { createContentAutoPilot } = __gwap_m10_engine;
+    const { createInPageHud } = __gwap_m11_hud;
 
     function bootContentScript(globalEnv = globalThis) {
       const { window: win, document: doc, chrome, navigator: nav, location } = globalEnv;

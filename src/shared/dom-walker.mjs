@@ -20,10 +20,7 @@ const EXCLUDED_TAG_NAMES = new Set([
 
 const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
-const PROSE_MARKDOWN_CLASS_TOKENS = [
-  'markdown-main-panel',
-  'response-content-markdown',
-];
+const PROSE_MARKDOWN_CLASS_TOKENS = ['markdown-main-panel', 'response-content-markdown'];
 
 const EXCLUDED_IDS = new Set(['gwap-hud-host', 'gemini-auto-allow-widget']);
 
@@ -85,6 +82,17 @@ export const WALK_ACTIONS = Object.freeze({
   STOP: 2,
 });
 
+export function getUpperTag(el) {
+  const raw = el?.tagName;
+  if (!raw) return '';
+  // Fast path: HTML element tagNames are already uppercase ASCII
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 97 && code <= 122) return raw.toUpperCase();
+  }
+  return raw;
+}
+
 export function getClassStr(el) {
   if (!el) return '';
   const cn = el.className;
@@ -93,10 +101,6 @@ export function getClassStr(el) {
   return typeof el.getAttribute === 'function' ? el.getAttribute('class') || '' : '';
 }
 
-/**
- * Unified iterative Shadow-DOM tree walker so modules never duplicate DFS stack boilerplate.
- * Visitor returns WALK_ACTIONS.CONTINUE (0), WALK_ACTIONS.SKIP_SUBTREE (1), or WALK_ACTIONS.STOP (2).
- */
 export function walkShadowTree(root, visitor, { includeTextNodes = false, maxDepth = Infinity } = {}) {
   if (!root || typeof visitor !== 'function') return;
   const useDepth = Number.isFinite(maxDepth);
@@ -116,7 +120,8 @@ export function walkShadowTree(root, visitor, { includeTextNodes = false, maxDep
       stack.push(useDepth ? { node: node.shadowRoot, depth: depth + 1 } : node.shadowRoot);
     }
 
-    const children = includeTextNodes ? node.childNodes : node.children || node.childNodes;
+    // Prefer childNodes over children to avoid HTMLCollection/getter array allocations in hot loops
+    const children = node.childNodes || node.children;
     if (children && children.length > 0) {
       for (let i = children.length - 1; i >= 0; i--) {
         const child = children[i];
@@ -129,24 +134,27 @@ export function walkShadowTree(root, visitor, { includeTextNodes = false, maxDep
   }
 }
 
-export function isExcludedSubtreeNode(el) {
+export function isExcludedSubtreeNode(el, precomputedTag) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
   if (EXCLUDED_TAG_NAMES.has(tag)) return true;
 
   const id = el.id || (typeof el.getAttribute === 'function' ? el.getAttribute('id') : '');
   if (id && EXCLUDED_IDS.has(id)) return true;
 
-  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
-  if (role === 'navigation') return true;
-
-  const testId =
-    typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
-  if (
-    testId &&
-    (EXCLUDED_TEST_IDS.has(testId) || testId.includes('sidenav') || testId.includes('suggestion'))
-  ) {
-    return true;
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('role') === 'navigation') return true;
+    const rawTestId = el.getAttribute('data-test-id');
+    if (rawTestId) {
+      const testId = rawTestId.toLowerCase();
+      if (
+        EXCLUDED_TEST_IDS.has(testId) ||
+        testId.includes('sidenav') ||
+        testId.includes('suggestion')
+      ) {
+        return true;
+      }
+    }
   }
 
   const cls = getClassStr(el);
@@ -160,7 +168,7 @@ export function isExcludedSubtreeNode(el) {
 
 export function isIconOrHiddenElement(el) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = getUpperTag(el);
   if (ICON_TAG_NAMES.has(tag)) return true;
   if (typeof el.getAttribute === 'function') {
     if (el.getAttribute('aria-hidden') === 'true') return true;
@@ -174,17 +182,22 @@ export function isIconOrHiddenElement(el) {
   return false;
 }
 
-export function isButtonCandidateElement(el) {
+export function isButtonCandidateElement(el, precomputedTag, precomputedRole, precomputedCls) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
   if (CANDIDATE_BUTTON_TAG_NAMES.has(tag)) return true;
 
-  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+  const role =
+    precomputedRole !== undefined
+      ? precomputedRole
+      : typeof el.getAttribute === 'function'
+        ? el.getAttribute('role')
+        : null;
   if (role && CANDIDATE_ROLES.has(role.toLowerCase())) return true;
 
   if (tag === 'A') {
-    const cls = getClassStr(el);
-    if (cls.includes('mdc-button') || cls.includes('mat-mdc-button-base')) return true;
+    const cls = precomputedCls !== undefined ? precomputedCls : getClassStr(el);
+    if (cls && (cls.includes('mdc-button') || cls.includes('mat-mdc-button-base'))) return true;
   }
   return false;
 }
@@ -201,7 +214,7 @@ function collectCleanTextSegments(node, parts, visited) {
   if (node.nodeType !== 1 && node.nodeType !== 11) return;
   if (node.nodeType === 1 && isIconOrHiddenElement(node)) return;
 
-  if (node.nodeType === 1 && (node.tagName || '').toUpperCase() === 'SLOT') {
+  if (node.nodeType === 1 && getUpperTag(node) === 'SLOT') {
     if (typeof node.assignedNodes === 'function') {
       const assigned = node.assignedNodes({ flatten: true });
       if (assigned && assigned.length > 0) {
@@ -235,6 +248,28 @@ function collectCleanTextSegments(node, parts, visited) {
 
 export function extractCleanButtonLabel(btn) {
   if (!btn) return '';
+
+  // Fast Path 1: Empty icon/toolbar button without children or shadowRoot (e.g. 600+ historical Copy/Share buttons)
+  const childNodes = btn.childNodes;
+  if ((!childNodes || childNodes.length === 0) && !btn.shadowRoot) {
+    if (typeof btn.getAttribute === 'function') {
+      const aria = btn.getAttribute('aria-label');
+      return aria ? aria.replace(/\s+/g, ' ').trim() : '';
+    }
+    return '';
+  }
+
+  // Fast Path 2: Single plain text child without shadowRoot
+  if (childNodes && childNodes.length === 1 && childNodes[0]?.nodeType === 3 && !btn.shadowRoot) {
+    const text = (childNodes[0].nodeValue || '').replace(/\s+/g, ' ').trim();
+    if (text) return text;
+    if (typeof btn.getAttribute === 'function') {
+      const aria = btn.getAttribute('aria-label');
+      return aria ? aria.replace(/\s+/g, ' ').trim() : '';
+    }
+    return '';
+  }
+
   let labelRoot = btn;
   if (typeof btn.querySelector === 'function') {
     const innerLabel = btn.querySelector('.mdc-button__label, .mat-mdc-menu-item-text');
@@ -256,7 +291,7 @@ export function extractCleanButtonLabel(btn) {
 
 export function resolveClickableTarget(btn) {
   if (!btn) return null;
-  if ((btn.tagName || '').toUpperCase() === 'BUTTON') return btn;
+  if (getUpperTag(btn) === 'BUTTON') return btn;
   if (!btn.shadowRoot) return btn;
 
   let nativeButton = null;
@@ -266,7 +301,7 @@ export function resolveClickableTarget(btn) {
     btn.shadowRoot,
     (node) => {
       if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-      const tag = (node.tagName || '').toUpperCase();
+      const tag = getUpperTag(node);
       if (tag === 'BUTTON') {
         nativeButton = node;
         return WALK_ACTIONS.STOP;
@@ -356,16 +391,9 @@ export function findAncestorAcrossShadow(startEl, predicate) {
 
 function hasPositiveCssDuration(durationStr) {
   if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
-  return durationStr
-    .split(',')
-    .some((part) => Number.parseFloat(part.trim()) > 0);
+  return durationStr.split(',').some((part) => Number.parseFloat(part.trim()) > 0);
 }
 
-/**
- * Distinguishes a genuinely frozen background CSS enter transition/animation from a statically hidden
- * `opacity: 0; pointer-events: none` trap when the browser provides Web Animations (`getAnimations`)
- * or explicit computed transition/animation metadata.
- */
 function canTolerateHiddenZeroOpacity(btn, win) {
   let sawAnimationApi = false;
   let cur = btn;
@@ -403,9 +431,6 @@ function canTolerateHiddenZeroOpacity(btn, win) {
     depth += 1;
   }
 
-  // In real Chromium (`getAnimations` exists on Element.prototype), an element with 0 running animations
-  // and 0s transition/animation duration is statically invisible, NOT frozen at frame 0!
-  // In lightweight Node DOM mocks without `getAnimations`, preserve frame-0 tolerance by default.
   return !sawAnimationApi;
 }
 
@@ -432,13 +457,13 @@ export function isElementVisibleAndEnabled(btn) {
       if (el.getAttribute('hidden') !== null) return true;
       if (el.getAttribute('inert') !== null) return true;
       if (el.getAttribute('aria-hidden') === 'true') return true;
-      if ((el.tagName || '').toUpperCase() === 'FIELDSET' && el.getAttribute('disabled') !== null) {
+      if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
         return true;
       }
     } else if (typeof el.hasAttribute === 'function') {
       if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
     }
-    if (el.tagName && el.tagName.toUpperCase() === 'FIELDSET' && el.disabled === true) {
+    if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
       return true;
     }
     if (isExitingElement(el)) return true;
@@ -493,7 +518,7 @@ export function hasEditableTextInputsDeep(container) {
 
   walkShadowTree(container, (node) => {
     if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    const tag = (node.tagName || '').toUpperCase();
+    const tag = getUpperTag(node);
     let isTextControl = false;
 
     if (tag === 'TEXTAREA') {
@@ -528,8 +553,7 @@ export function hasEditableTextInputsDeep(container) {
   return found;
 }
 
-function isMarkdownProsePanel(el) {
-  const tag = (el.tagName || '').toUpperCase();
+function isMarkdownProsePanel(el, tag) {
   if (tag === 'MESSAGE-CONTENT') return true;
   const cls = getClassStr(el);
   if (!cls) return false;
@@ -545,59 +569,73 @@ export function extractFullTextDeep(
 ) {
   if (!container) return '';
   const parts = [];
-  const visited = new Set();
+  const stack = [container];
 
-  walkShadowTree(
-    container,
-    (node) => {
-      if (visited.has(node)) return WALK_ACTIONS.SKIP_SUBTREE;
-      visited.add(node);
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
 
-      if (node.nodeType === 3) {
-        if (node.nodeValue) parts.push(node.nodeValue);
-        return WALK_ACTIONS.CONTINUE;
+    if (node.nodeType === 3) {
+      if (node.nodeValue) parts.push(node.nodeValue);
+      continue;
+    }
+    if (node.nodeType === 1) {
+      if (skipNode && node === skipNode) continue;
+      const tag = getUpperTag(node);
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+      if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
+      if (excludeBlockquotes && tag === 'BLOCKQUOTE') continue;
+      if (excludeMarkdownProse && isMarkdownProsePanel(node, tag)) continue;
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
       }
-      if (node.nodeType === 1) {
-        if (skipNode && node === skipNode) return WALK_ACTIONS.SKIP_SUBTREE;
-        const tag = (node.tagName || '').toUpperCase();
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (excludeBlockquotes && tag === 'BLOCKQUOTE') {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (excludeMarkdownProse && isMarkdownProsePanel(node)) {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
+    }
+
+    const children = node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        stack.push(children[i]);
       }
-      return WALK_ACTIONS.CONTINUE;
-    },
-    { includeTextNodes: true },
-  );
+    }
+  }
 
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
 
 export function collectCandidateButtonsFast(root, out = []) {
   if (!root) return out;
+  const stack = [root];
 
-  walkShadowTree(root, (node) => {
-    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    if (isExcludedSubtreeNode(node)) {
-      return WALK_ACTIONS.SKIP_SUBTREE;
-    }
-    if (isButtonCandidateElement(node)) {
-      out.push(node);
-      const tag = (node.tagName || '').toUpperCase();
-      if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-        return WALK_ACTIONS.SKIP_SUBTREE;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+
+    if (node.nodeType === 1) {
+      const tag = getUpperTag(node);
+      if (isExcludedSubtreeNode(node, tag)) {
+        continue;
+      }
+      if (isButtonCandidateElement(node, tag)) {
+        out.push(node);
+        if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+          continue;
+        }
+      }
+      if (node.shadowRoot) {
+        stack.push(node.shadowRoot);
       }
     }
-    return WALK_ACTIONS.CONTINUE;
-  });
+
+    const children = node.childNodes || node.children;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+          stack.push(child);
+        }
+      }
+    }
+  }
 
   return out;
 }

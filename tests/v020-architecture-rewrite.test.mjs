@@ -16,6 +16,8 @@ import {
 } from '../src/shared/contracts.mjs';
 import { isElementVisibleAndEnabled } from '../src/shared/dom-walker.mjs';
 import { selectBestActions } from '../src/shared/matcher.mjs';
+import { collectPageScanSnapshot } from '../src/shared/scan-context.mjs';
+import { createContentAutoPilot } from '../src/content/engine.mjs';
 import { evaluateCandidateWithBreaker } from '../src/content/circuit-breaker.mjs';
 import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
 import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
@@ -342,4 +344,130 @@ test('v0.2.0 [Arch-5]: MAIN-world rAF fast-paths straight to native rAF when ext
   mockDoc.documentElement.dataset.gwapActive = '1';
   const handleWhenActive = mockWin.requestAnimationFrame(() => {});
   assert.ok(handleWhenActive >= 0x40000000);
+});
+
+test('v0.2.0 [Perf-6]: Single-pass collectPageScanSnapshot, streaming pure-text bypass, and idle WAKE_TICK O(1) short-circuit eliminate redundant DOM walks', () => {
+  const { doc, win, body, main, observerInstances } = createMockDocument('/app/perf-gate', true);
+  const inputArea = el(doc, 'input-area', { class: 'input-area-container' }, [
+    el(doc, 'button', { 'data-test-id': 'stop-button', 'aria-label': 'Stop generating' }),
+  ]);
+  const alertEl = el(doc, 'div', { role: 'alert' }, ['System warning notice']);
+  const resp = el(doc, 'model-response', { 'data-message-id': 'turn-1' }, [
+    el(doc, 'p', {}, ['Streaming chunk']),
+  ]);
+  const cardBtn = el(doc, 'button', {}, ['Always allow']);
+  resp.appendChild(cardBtn);
+  body.appendChild(inputArea);
+  body.appendChild(alertEl);
+  main.appendChild(resp);
+
+  // 1. Single-pass snapshot captures streaming, alerts, latestResponseEl, and candidates simultaneously
+  const snap = collectPageScanSnapshot(body);
+  assert.equal(snap.isStreaming, true);
+  assert.equal(snap.alertNodes.length, 1);
+  assert.equal(snap.latestResponseEl, resp);
+  assert.ok(snap.candidates.includes(cardBtn));
+  assert.equal(
+    snap.candidates.some((b) => b.getAttribute('data-test-id') === 'stop-button'),
+    false,
+    'Stop button inside <input-area> must be detected for streaming without entering action candidates',
+  );
+
+  // 2. Idle WAKE_TICKs and pure text-token appends do NOT trigger redundant full-DOM scans
+  inputArea.remove();
+  alertEl.remove();
+  cardBtn.remove();
+
+  let portListener = null;
+  const timers = new Map();
+  let tid = 1;
+  let nowMs = 10_000;
+  const timerApi = {
+    now: () => nowMs,
+    setTimeout: (fn, ms) => {
+      const id = tid++;
+      timers.set(id, { fn, runAt: nowMs + ms });
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+  };
+
+  const engine = createContentAutoPilot({
+    document: doc,
+    window: win,
+    chrome: {
+      runtime: {
+        id: 'perf-ext',
+        connect: () => ({
+          postMessage() {},
+          disconnect() {},
+          onMessage: {
+            addListener(fn) {
+              portListener = fn;
+            },
+          },
+          onDisconnect: { addListener() {} },
+        }),
+      },
+    },
+    navigator: {},
+    location: win.location,
+    timerApi,
+  });
+
+  engine.start();
+
+  let bodyReads = 0;
+  const realBody = doc.body;
+  Object.defineProperty(doc, 'body', {
+    configurable: true,
+    get() {
+      bodyReads += 1;
+      return realBody;
+    },
+  });
+
+  // 10 idle WAKE_TICKs when DOM is clean -> 0 DOM scans!
+  for (let i = 0; i < 10; i++) {
+    nowMs += 1500;
+    portListener({ type: MSG_TYPES.WAKE_TICK });
+  }
+  assert.equal(bodyReads, 0, 'Clean idle WAKE_TICKs must short-circuit in O(1) without reading DOM');
+
+  // 20 pure text-token streaming mutations -> updates lastDomMutationAt with 0 debounced full-DOM scans!
+  const streamPara = resp.children[0];
+  for (let i = 0; i < 20; i++) {
+    nowMs += 30;
+    const tn = doc.createTextNode(` tok_${i}`);
+    streamPara.appendChild(tn);
+    for (const obs of observerInstances) {
+      obs.trigger([{ type: 'childList', target: streamPara, addedNodes: [tn] }]);
+    }
+  }
+  for (const [, task] of Array.from(timers.entries())) {
+    if (task.runAt <= nowMs + 500) task.fn();
+  }
+  assert.equal(bodyReads, 0, 'Pure text-token streaming mutations must bypass redundant full-DOM scans');
+
+  // Dynamic <span role="button">Allow</span> structural addition IS scanned and clicked!
+  let roleBtnClicks = 0;
+  const roleBtn = el(doc, 'span', { role: 'button' }, ['Always allow']);
+  roleBtn.addEventListener('click', () => {
+    roleBtnClicks += 1;
+  });
+  resp.appendChild(roleBtn);
+  for (const obs of observerInstances) {
+    obs.trigger([{ type: 'childList', target: resp, addedNodes: [roleBtn] }]);
+  }
+  nowMs += 150;
+  for (const [id, task] of Array.from(timers.entries())) {
+    if (task.runAt <= nowMs) {
+      timers.delete(id);
+      task.fn();
+    }
+  }
+  assert.ok(bodyReads >= 1, 'Interactive element addition must trigger DOM scan');
+  assert.equal(roleBtnClicks, 1);
+
+  engine.stop();
 });

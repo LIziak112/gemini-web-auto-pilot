@@ -18,6 +18,7 @@ import {
   extractFullTextDeep,
   findAncestorAcrossShadow,
   getClassStr,
+  getUpperTag,
   hasEditableTextInputsDeep,
   isDisabledElement,
   isElementVisibleAndEnabled,
@@ -42,9 +43,9 @@ const NON_ACTION_OVERLAY_CLASS_TOKENS = [
   'mat-autocomplete-panel',
 ];
 
-export function isBlockingModalElement(el) {
+export function isBlockingModalElement(el, precomputedTag, precomputedRole) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
   if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
   if (
     (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
@@ -53,23 +54,33 @@ export function isBlockingModalElement(el) {
   ) {
     return true;
   }
-  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
+  const role =
+    precomputedRole !== undefined
+      ? precomputedRole
+      : typeof el.getAttribute === 'function'
+        ? el.getAttribute('role')
+        : null;
   if (role === 'alertdialog') return true;
   return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
 }
 
-export function isAnyDialogElement(el) {
+export function isAnyDialogElement(el, precomputedTag, precomputedRole) {
   if (!el || el.nodeType !== 1) return false;
-  if (isBlockingModalElement(el)) return true;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
+  const role =
+    precomputedRole !== undefined
+      ? precomputedRole
+      : typeof el.getAttribute === 'function'
+        ? el.getAttribute('role')
+        : null;
+  if (isBlockingModalElement(el, tag, role)) return true;
   if (tag === 'MD-DIALOG' || tag === 'DIALOG') return true;
-  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   return role === 'dialog' || role === 'alertdialog';
 }
 
 function isNonActionOverlayElement(el) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = getUpperTag(el);
   if (tag === 'MAT-MDC-SNACK-BAR-CONTAINER' || tag === 'SIMPLE-SNACK-BAR') return true;
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'listbox' || role === 'tooltip' || role === 'status') return true;
@@ -83,7 +94,7 @@ function isNonActionOverlayElement(el) {
 
 function isDedicatedConfirmationCard(el) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = getUpperTag(el);
   if (tag === 'MAT-CARD') return true;
   const cls = getClassStr(el);
   return (
@@ -95,13 +106,12 @@ function isDedicatedConfirmationCard(el) {
 
 function isResponseTurnContainer(el) {
   if (!el || el.nodeType !== 1) return false;
-  const tag = (el.tagName || '').toUpperCase();
-  if (tag === 'MODEL-RESPONSE') return true;
+  if (getUpperTag(el) === 'MODEL-RESPONSE') return true;
   return typeof el.getAttribute === 'function' && Boolean(el.getAttribute('data-message-id'));
 }
 
 function isMainChatWorkspace(el) {
-  const tag = (el.tagName || '').toUpperCase();
+  const tag = getUpperTag(el);
   if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'main') return true;
@@ -116,19 +126,24 @@ export function findTopmostBlockingModal(root) {
 
   walkShadowTree(root, (node) => {
     if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+    const tag = getUpperTag(node);
+    if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
     const cls = getClassStr(node);
+    const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+
     if (
+      cls &&
       cls.includes('cdk-overlay-backdrop') &&
       (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
     ) {
       hasOverlayBackdrop = true;
     }
-    if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
+    if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
       topmost = node;
     } else if (
+      cls &&
       cls.includes('cdk-overlay-pane') &&
-      isAnyDialogElement(node) &&
+      isAnyDialogElement(node, tag, role) &&
       isElementVisibleAndEnabled(node)
     ) {
       lastOverlayDialog = node;
@@ -154,14 +169,12 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
   if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
-  // 1. Dialog container: block CONTINUE_STREAM unconditionally and enforce destructive + editable-form guards
   const dialog = findAncestorAcrossShadow(btn, isAnyDialogElement);
   if (dialog) {
     if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
     return isSafeControlSurface(dialog);
   }
 
-  // 2. Dropdown menu (role="menu"): only permit genuine permission split-button menus
   const menu = findAncestorAcrossShadow(
     btn,
     (el) => typeof el.getAttribute === 'function' && el.getAttribute('role') === 'menu',
@@ -178,7 +191,6 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
     return PERMISSION_MENU_CONTEXT_REGEX.test(menuText);
   }
 
-  // 3. CDK connected overlay pane outside <main>: only allow dedicated confirmation cards
   const overlayPane = findAncestorAcrossShadow(btn, (el) =>
     getClassStr(el).includes('cdk-overlay-pane'),
   );
@@ -188,20 +200,13 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
     return isSafeControlSurface(overlayCard);
   }
 
-  // 4. Main chat workspace required outside dialogs/overlays
   if (!findAncestorAcrossShadow(btn, isMainChatWorkspace)) return false;
 
-  // 5. Dedicated confirmation card isolates control text cleanly from surrounding model-response prose
   const dedicatedCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
   if (dedicatedCard) {
     return isSafeControlSurface(dedicatedCard);
   }
 
-  // 6. Uncarded button inside <model-response>:
-  //    - CONTINUE_STREAM ("Continue generating") only continues LLM token output and must NOT be blocked by
-  //      technical essays discussing SQL DROP / file deletion inside `.markdown-main-panel` / `<message-content>`!
-  //    - PERMISSION_ALLOW / TASK_ADVANCE / CUSTOM_ALLOW still validate the enclosing turn container (excluding
-  //      explicit `.markdown-main-panel` / `<message-content>` prose wrappers when separate from action bars).
   const responseTurn = findAncestorAcrossShadow(btn, isResponseTurnContainer);
   if (responseTurn) {
     if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) {
@@ -215,7 +220,7 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
 
 export function resolveActionGroupContainer(btn) {
   const group = findAncestorAcrossShadow(btn, (el) => {
-    const tag = (el.tagName || '').toUpperCase();
+    const tag = getUpperTag(el);
     if (
       tag === 'MAT-DIALOG-ACTIONS' ||
       tag === 'MAT-MDC-DIALOG-CONTAINER' ||
@@ -244,8 +249,7 @@ export function selectBestActions(
   policyConfig,
   tabState = null,
   nowMs = Date.now(),
-  precomputedCandidates = null,
-  precomputedBlockingModal = undefined,
+  pageSnapshot = null,
 ) {
   const cfg =
     policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
@@ -261,16 +265,15 @@ export function selectBestActions(
   const pathname = tabState?.routePath ?? '/app';
   if (!isEligibleChatRoute(pathname)) return [];
 
-  const blockingModal =
-    precomputedBlockingModal !== undefined
-      ? precomputedBlockingModal
-      : findTopmostBlockingModal(root);
-  const scanRoot = blockingModal || root;
+  let candidates;
+  if (pageSnapshot && Array.isArray(pageSnapshot.candidates)) {
+    candidates = pageSnapshot.candidates;
+  } else {
+    const blockingModal = findTopmostBlockingModal(root);
+    const scanRoot = blockingModal || root;
+    candidates = collectCandidateButtonsFast(scanRoot);
+  }
 
-  const candidates =
-    precomputedCandidates && scanRoot === root
-      ? precomputedCandidates
-      : collectCandidateButtonsFast(scanRoot);
   const bestByGroup = new Map();
 
   for (let i = 0; i < candidates.length; i++) {
