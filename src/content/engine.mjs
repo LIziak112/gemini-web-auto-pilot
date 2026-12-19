@@ -133,7 +133,7 @@ export function createContentAutoPilot(env = {}) {
 
   function handlePortMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === MSG_TYPES.WAKE_TICK) {
+    if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
       scanNow();
     } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
       resetBreaker();

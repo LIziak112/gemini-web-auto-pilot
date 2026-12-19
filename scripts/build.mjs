@@ -10,22 +10,18 @@ const DIST_DIR = path.join(ROOT_DIR, 'dist');
 function transformModuleSource(source) {
   let out = source;
 
-  // Replace Node-only crypto import with browser-native Web Crypto API.
   out = out.replace(
     /^\s*import\s+crypto\s+from\s+['"]node:crypto['"];\s*$/gm,
     'const crypto = globalThis.crypto;',
   );
 
-  // Strip relative ES imports (single-line and multi-line).
   out = out.replace(
     /^\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]\.\.?\/[^'"]+['"];\s*$/gm,
     '',
   );
 
-  // Strip `export { ... };` re-export blocks.
   out = out.replace(/^\s*export\s+\{[\s\S]*?\}(?:\s+from\s+['"][^'"]+['"])?;\s*$/gm, '');
 
-  // Strip leading `export ` keywords on declarations.
   out = out.replace(/^export\s+(default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, '');
 
   return out.trim();
@@ -82,7 +78,14 @@ export function build() {
   );
   fs.writeFileSync(path.join(DIST_DIR, 'service-worker.js'), swBundle, 'utf8');
 
-  // 2. Content script (classic IIFE — no import/export allowed)
+  // 2. MAIN-world background requestAnimationFrame keepalive (classic IIFE)
+  const rafBundle = bundleModules(
+    ['src/content/raf-keepalive-main.mjs'],
+    { wrapIife: true, bundleLabel: 'dist/raf-keepalive-main.js' },
+  );
+  fs.writeFileSync(path.join(DIST_DIR, 'raf-keepalive-main.js'), rafBundle, 'utf8');
+
+  // 3. ISOLATED-world content script (classic IIFE)
   const contentBundle = bundleModules(
     [
       'src/shared/contracts.mjs',
@@ -98,7 +101,7 @@ export function build() {
   );
   fs.writeFileSync(path.join(DIST_DIR, 'content.js'), contentBundle, 'utf8');
 
-  // 3. Popup JS (ES module)
+  // 4. Popup JS (ES module)
   const popupBundle = bundleModules(
     [
       'src/shared/contracts.mjs',
@@ -108,7 +111,7 @@ export function build() {
   );
   fs.writeFileSync(path.join(DIST_DIR, 'popup.js'), popupBundle, 'utf8');
 
-  // 4. Popup HTML & CSS
+  // 5. Popup HTML & CSS
   fs.copyFileSync(
     path.join(ROOT_DIR, 'src/popup/popup.html'),
     path.join(DIST_DIR, 'popup.html'),

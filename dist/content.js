@@ -510,22 +510,31 @@ function isElementVisibleAndEnabled(btn) {
     if (btn.getAttribute('hidden') !== null) return false;
   }
 
-  const win = btn.ownerDocument?.defaultView || globalThis.window;
+  const doc = btn.ownerDocument || globalThis.document;
+  const isHiddenTab = doc?.hidden === true;
+  const win = doc?.defaultView || globalThis.window;
+
   if (win && typeof win.getComputedStyle === 'function') {
     const style = win.getComputedStyle(btn);
     if (style) {
-      if (
-        style.display === 'none' ||
-        style.visibility === 'hidden' ||
-        style.pointerEvents === 'none' ||
-        Number.parseFloat(style.opacity ?? '1') === 0
-      ) {
+      if (style.display === 'none' || style.visibility === 'hidden') {
         return false;
+      }
+      // In foreground tabs, respect pointer-events:none and opacity:0 during enter/exit animations.
+      // In hidden background tabs, Chromium freezes CSS enter-transitions at frame 0 (opacity:0),
+      // so do NOT reject opacity:0 when the tab is hidden!
+      if (!isHiddenTab) {
+        if (
+          style.pointerEvents === 'none' ||
+          Number.parseFloat(style.opacity ?? '1') === 0
+        ) {
+          return false;
+        }
       }
     }
   }
 
-  if (typeof btn.getBoundingClientRect === 'function') {
+  if (!isHiddenTab && typeof btn.getBoundingClientRect === 'function') {
     const rect = btn.getBoundingClientRect();
     if (rect && (rect.width < 6 || rect.height < 6)) {
       return false;
@@ -1164,6 +1173,7 @@ function dispatchHumanClickSequence(
       return;
     }
 
+    try { clickTarget.focus?.({ preventScroll: true }); } catch {}
     const { clientX, clientY } = computeClickCenter(clickTarget);
 
     if (typeof clickTarget.dispatchEvent === 'function') {
@@ -1321,7 +1331,7 @@ function createContentAutoPilot(env = {}) {
 
   function handlePortMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === MSG_TYPES.WAKE_TICK) {
+    if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
       scanNow();
     } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
       resetBreaker();

@@ -79,6 +79,7 @@ export function dispatchHumanClickSequence(
       return;
     }
 
+    try { clickTarget.focus?.({ preventScroll: true }); } catch {}
     const { clientX, clientY } = computeClickCenter(clickTarget);
 
     if (typeof clickTarget.dispatchEvent === 'function') {

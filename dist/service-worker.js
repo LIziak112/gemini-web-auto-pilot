@@ -331,6 +331,8 @@ class TabRegistry {
 }
 
 // --- src/background/service-worker.mjs ---
+const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
+
 async function safeInvokeAsync(fn) {
   try {
     await fn();
@@ -384,6 +386,52 @@ function initBackgroundServiceWorker({
   const registry = new TabRegistry({ timerApi });
   let policy = normalizePolicyConfig();
   let disposed = false;
+  let activePollHandle = null;
+
+  const hasConnectedPort = () => {
+    for (const entry of registry.tabs.values()) {
+      if (entry.port) return true;
+    }
+    return false;
+  };
+
+  const stopActivePoll = () => {
+    if (activePollHandle !== null) {
+      if (typeof timerApi?.clearInterval === 'function') {
+        timerApi.clearInterval(activePollHandle);
+      }
+      activePollHandle = null;
+    }
+  };
+
+  const ensureActivePoll = () => {
+    if (disposed || typeof timerApi?.setInterval !== 'function') return;
+    if (!hasConnectedPort()) {
+      stopActivePoll();
+      return;
+    }
+    if (activePollHandle !== null) return;
+
+    activePollHandle = timerApi.setInterval(() => {
+      if (disposed || !hasConnectedPort()) {
+        stopActivePoll();
+        return;
+      }
+      const sentAt = Date.now();
+      for (const entry of registry.tabs.values()) {
+        if (entry.port) {
+          safePostMessage(entry.port, {
+            type: MSG_TYPES.WAKE_TICK,
+            reason: 'sw_active_poll',
+            sentAt,
+          });
+        }
+      }
+    }, SW_ACTIVE_POLL_INTERVAL_MS);
+    if (activePollHandle && typeof activePollHandle.unref === 'function') {
+      activePollHandle.unref();
+    }
+  };
 
   const persistSessionSnapshots = async () => {
     if (disposed || !chromeApi?.storage?.session?.set) return;
@@ -438,6 +486,13 @@ function initBackgroundServiceWorker({
         await safeInvokeAsync(async () => {
           await chromeApi.scripting.executeScript({
             target: { tabId: tab.id },
+            files: ['dist/raf-keepalive-main.js'],
+            world: 'MAIN',
+          });
+        });
+        await safeInvokeAsync(async () => {
+          await chromeApi.scripting.executeScript({
+            target: { tabId: tab.id },
             files: ['dist/content.js'],
           });
         });
@@ -467,6 +522,7 @@ function initBackgroundServiceWorker({
     });
     setAutoDiscardableFalse(chromeApi, tabId);
     updateTabBadge(chromeApi, tabId, entry, policy.globalEnabled);
+    ensureActivePoll();
     void persistSessionSnapshots();
 
     const onPortMessage = (msg) => {
@@ -514,6 +570,7 @@ function initBackgroundServiceWorker({
 
     const onPortDisconnect = () => {
       if (registry.detachPort(tabId, port)) {
+        ensureActivePoll();
         void persistSessionSnapshots();
       }
     };
@@ -524,6 +581,7 @@ function initBackgroundServiceWorker({
 
   const onTabRemoved = (tabId) => {
     if (registry.removeTab(tabId)) {
+      ensureActivePoll();
       void persistSessionSnapshots();
     }
   };
@@ -594,6 +652,7 @@ function initBackgroundServiceWorker({
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    stopActivePoll();
     chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
     chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);

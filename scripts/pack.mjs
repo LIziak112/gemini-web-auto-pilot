@@ -20,6 +20,7 @@ export function packExtension() {
     'icons/icon-48.png',
     'icons/icon-128.png',
     'dist/service-worker.js',
+    'dist/raf-keepalive-main.js',
     'dist/content.js',
     'dist/popup.html',
     'dist/popup.css',
@@ -37,7 +38,6 @@ export function packExtension() {
     fs.rmSync(outPath, { force: true });
   }
 
-  // Build flat root-manifest ZIP via Python stdlib zipfile for cross-platform determinism
   const pyScript = [
     'import sys, zipfile',
     'out_zip = sys.argv[1]',

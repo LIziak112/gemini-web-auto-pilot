@@ -12,6 +12,8 @@ import {
 } from '../src/shared/contracts.mjs';
 import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
 import { bootContentScript } from '../src/content/index.mjs';
+import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
+import { isElementVisibleAndEnabled } from '../src/shared/dom-walker.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -147,12 +149,16 @@ test('Official Chrome Skill Rule #7 & Install Injection: storage.session survive
 
   chrome1.runtime.onInstalled.emit({ reason: 'install' });
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(executedScripts.length, 2);
-  assert.deepEqual(
-    executedScripts.map((s) => s.target.tabId),
-    [401, 402],
-  );
-  assert.deepEqual(executedScripts[0].files, ['dist/content.js']);
+  assert.equal(executedScripts.length, 4);
+  assert.deepEqual(executedScripts[0], {
+    target: { tabId: 401 },
+    files: ['dist/raf-keepalive-main.js'],
+    world: 'MAIN',
+  });
+  assert.deepEqual(executedScripts[1], {
+    target: { tabId: 401 },
+    files: ['dist/content.js'],
+  });
 
   // 2. Connect Tab 401 and report approvedCount = 6 -> persisted to chrome.storage.session
   const portMsg = createListener();
@@ -246,4 +252,57 @@ test('Official Chrome Skill Rule #7 & Install Injection: storage.session survive
   const firstBoot = bootContentScript(env);
   const secondBoot = bootContentScript(env);
   assert.equal(firstBoot, secondBoot, 'Second content script injection must return existing instance');
+});
+
+test('Background Freeze Breakers (v0.1.2): MAIN-world rAF fallback when hidden & frozen CSS enter-animation opacity:0 tolerance', async () => {
+  // 1. MAIN-world rAF fallback executes when doc.hidden === true even if native rAF is frozen
+  let nativeRafCalls = 0;
+  const mockDoc = { hidden: true };
+  const mockWin = {
+    performance: { now: () => 1234.5 },
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (id) => clearTimeout(id),
+    requestAnimationFrame: () => {
+      nativeRafCalls += 1;
+      return 1; // frozen: never invokes callback!
+    },
+    cancelAnimationFrame: () => {},
+  };
+  assert.equal(installMainWorldRafKeepalive(mockWin, mockDoc), true);
+
+  let hiddenFrameTs = null;
+  mockWin.requestAnimationFrame((ts) => {
+    hiddenFrameTs = ts;
+  });
+  await new Promise((r) => setTimeout(r, 55));
+  assert.equal(nativeRafCalls, 0, 'Hidden tab must bypass frozen native rAF');
+  assert.equal(hiddenFrameTs, 1234.5, 'Hidden tab rAF callback must fire via fallback timer');
+
+  // Foreground delegates back to native rAF untouched
+  mockDoc.hidden = false;
+  mockWin.requestAnimationFrame(() => {});
+  assert.equal(nativeRafCalls, 1);
+
+  // 2. Hidden tab button stuck at CSS enter-animation frame 0 (opacity: '0', 0x0 rect) is NOT rejected
+  const makeFrozenBtn = (hidden) => ({
+    nodeType: 1,
+    tagName: 'BUTTON',
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    ownerDocument: {
+      hidden,
+      defaultView: {
+        getComputedStyle: () => ({
+          display: 'inline-flex',
+          visibility: 'visible',
+          pointerEvents: 'none',
+          opacity: '0',
+        }),
+      },
+    },
+  });
+  assert.equal(isElementVisibleAndEnabled(makeFrozenBtn(false)), false, 'Foreground rejects opacity:0');
+  assert.equal(isElementVisibleAndEnabled(makeFrozenBtn(true)), true, 'Background tolerates frozen enter-animation opacity:0');
 });
