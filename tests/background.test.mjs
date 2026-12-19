@@ -169,21 +169,26 @@ function createFakeTimerApi() {
   };
 }
 
-test('manifest.json conforms to MV3 requirements', () => {
+test('manifest.json conforms to MV3 and official chrome-extensions skill requirements', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, 'Gemini Web Auto-Pilot');
-  assert.equal(manifest.version, '0.1.0');
-  assert.deepEqual(manifest.permissions, ['storage', 'tabs', 'alarms']);
+  assert.equal(manifest.version, '0.1.1');
+  assert.ok(manifest.description && manifest.description.length >= 20);
+  assert.deepEqual(manifest.permissions, ['storage', 'tabs', 'alarms', 'scripting']);
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
+  assert.deepEqual(manifest.icons, {
+    '16': 'icons/icon-16.png',
+    '48': 'icons/icon-48.png',
+    '128': 'icons/icon-128.png',
+  });
   assert.deepEqual(manifest.background, { service_worker: 'dist/service-worker.js', type: 'module' });
   assert.deepEqual(manifest.content_scripts, [
     { matches: ['https://gemini.google.com/*'], js: ['dist/content.js'], run_at: 'document_idle' },
   ]);
-  assert.deepEqual(manifest.action, {
-    default_popup: 'dist/popup.html',
-    default_title: 'Gemini Web Auto-Pilot',
-  });
+  assert.equal(manifest.action.default_popup, 'dist/popup.html');
+  assert.equal(manifest.action.default_title, 'Gemini Web Auto-Pilot');
+  assert.deepEqual(manifest.action.default_icon, manifest.icons);
 });
 
 test('Unit: 4 concurrent tabs isolate ticks, telemetry, breaker states, badges, and popup commands', () => {

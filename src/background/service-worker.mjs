@@ -1,5 +1,6 @@
 import {
   STORAGE_KEY_POLICY,
+  SESSION_KEY_TABS,
   PORT_NAME_KEEPALIVE,
   PORT_ROTATE_INTERVAL_MS,
   SW_HEARTBEAT_ALARM_NAME,
@@ -10,12 +11,9 @@ import {
 } from '../shared/contracts.mjs';
 import { TabRegistry } from './tab-registry.mjs';
 
-function safeCall(fn) {
+async function safeInvokeAsync(fn) {
   try {
-    const result = fn();
-    if (result && typeof result.catch === 'function') {
-      result.catch(() => {});
-    }
+    await fn();
   } catch {
     // Ignore errors from mock/non-supporting environments or closed tabs/ports
   }
@@ -23,12 +21,12 @@ function safeCall(fn) {
 
 function safePostMessage(port, payload) {
   if (!port || typeof port.postMessage !== 'function') return;
-  safeCall(() => port.postMessage(payload));
+  void safeInvokeAsync(() => port.postMessage(payload));
 }
 
 function setAutoDiscardableFalse(chromeApi, tabId) {
   if (!chromeApi?.tabs?.update) return;
-  safeCall(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
+  void safeInvokeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
 }
 
 function isEffectiveEnabled(entry, globalEnabled) {
@@ -53,9 +51,9 @@ function updateTabBadge(chromeApi, tabId, entry, globalEnabled) {
     color = '#1e8e3e';
   }
 
-  safeCall(() => chromeApi.action.setBadgeText?.({ tabId, text }));
+  void safeInvokeAsync(() => chromeApi.action.setBadgeText?.({ tabId, text }));
   if (color) {
-    safeCall(() => chromeApi.action.setBadgeBackgroundColor?.({ tabId, color }));
+    void safeInvokeAsync(() => chromeApi.action.setBadgeBackgroundColor?.({ tabId, color }));
   }
 }
 
@@ -67,30 +65,69 @@ export function initBackgroundServiceWorker({
   let policy = normalizePolicyConfig();
   let disposed = false;
 
+  const persistSessionSnapshots = async () => {
+    if (disposed || !chromeApi?.storage?.session?.set) return;
+    await safeInvokeAsync(async () => {
+      await chromeApi.storage.session.set({
+        [SESSION_KEY_TABS]: registry.listSnapshots(),
+      });
+    });
+  };
+
   const refreshAllBadges = () => {
     for (const entry of registry.tabs.values()) {
       updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
     }
   };
 
-  if (chromeApi?.storage?.local?.get) {
-    try {
-      const maybePromise = chromeApi.storage.local.get(STORAGE_KEY_POLICY);
-      if (maybePromise && typeof maybePromise.then === 'function') {
-        maybePromise
-          .then((stored) => {
-            if (disposed || !stored) return;
-            if (STORAGE_KEY_POLICY in stored) {
-              policy = normalizePolicyConfig(stored[STORAGE_KEY_POLICY]);
-              refreshAllBadges();
-            }
-          })
-          .catch(() => {});
-      }
-    } catch {
-      // Ignore storage read failures at boot
+  const hydrateInitialState = async () => {
+    if (chromeApi?.storage?.local?.get) {
+      await safeInvokeAsync(async () => {
+        const stored = await chromeApi.storage.local.get(STORAGE_KEY_POLICY);
+        if (!disposed && stored && STORAGE_KEY_POLICY in stored) {
+          policy = normalizePolicyConfig(stored[STORAGE_KEY_POLICY]);
+        }
+      });
     }
-  }
+
+    if (chromeApi?.storage?.session?.get) {
+      await safeInvokeAsync(async () => {
+        const sessionData = await chromeApi.storage.session.get(SESSION_KEY_TABS);
+        if (!disposed && Array.isArray(sessionData?.[SESSION_KEY_TABS])) {
+          registry.hydrateFromSession(sessionData[SESSION_KEY_TABS]);
+        }
+      });
+    }
+
+    if (!disposed) {
+      refreshAllBadges();
+    }
+  };
+
+  const ready = hydrateInitialState();
+
+  const injectIntoExistingGeminiTabs = async () => {
+    if (!chromeApi?.tabs?.query || !chromeApi?.scripting?.executeScript) return;
+    await safeInvokeAsync(async () => {
+      const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
+      if (!Array.isArray(openTabs)) return;
+      for (let i = 0; i < openTabs.length; i++) {
+        const tab = openTabs[i];
+        if (!tab || typeof tab.id !== 'number') continue;
+        setAutoDiscardableFalse(chromeApi, tab.id);
+        await safeInvokeAsync(async () => {
+          await chromeApi.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ['dist/content.js'],
+          });
+        });
+      }
+    });
+  };
+
+  const onInstalled = () => {
+    void injectIntoExistingGeminiTabs();
+  };
 
   const onStorageChanged = (changes, areaName) => {
     if (areaName && areaName !== 'local') return;
@@ -110,13 +147,17 @@ export function initBackgroundServiceWorker({
     });
     setAutoDiscardableFalse(chromeApi, tabId);
     updateTabBadge(chromeApi, tabId, entry, policy.globalEnabled);
+    void persistSessionSnapshots();
 
     const onPortMessage = (msg) => {
       if (!msg || typeof msg !== 'object') return;
       switch (msg.type) {
         case MSG_TYPES.TAB_READY: {
           const updated = registry.updateTelemetry(tabId, msg);
-          if (updated) updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+          if (updated) {
+            updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+            void persistSessionSnapshots();
+          }
           break;
         }
         case MSG_TYPES.SCHEDULE_TICK: {
@@ -132,7 +173,10 @@ export function initBackgroundServiceWorker({
         }
         case MSG_TYPES.TAB_TELEMETRY: {
           const updated = registry.updateTelemetry(tabId, msg);
-          if (updated) updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+          if (updated) {
+            updateTabBadge(chromeApi, tabId, updated, policy.globalEnabled);
+            void persistSessionSnapshots();
+          }
           break;
         }
         case MSG_TYPES.PING: {
@@ -149,7 +193,9 @@ export function initBackgroundServiceWorker({
     };
 
     const onPortDisconnect = () => {
-      registry.detachPort(tabId, port);
+      if (registry.detachPort(tabId, port)) {
+        void persistSessionSnapshots();
+      }
     };
 
     port.onMessage?.addListener?.(onPortMessage);
@@ -157,7 +203,9 @@ export function initBackgroundServiceWorker({
   };
 
   const onTabRemoved = (tabId) => {
-    registry.removeTab(tabId);
+    if (registry.removeTab(tabId)) {
+      void persistSessionSnapshots();
+    }
   };
 
   const onRuntimeMessage = (msg, _sender, sendResponse) => {
@@ -173,6 +221,7 @@ export function initBackgroundServiceWorker({
       if (entry) {
         updateTabBadge(chromeApi, entry.tabId, entry, policy.globalEnabled);
         safePostMessage(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
+        void persistSessionSnapshots();
       }
       sendResponse?.({ ok: Boolean(entry), tabId: msg.tabId });
       return false;
@@ -186,6 +235,7 @@ export function initBackgroundServiceWorker({
           type: MSG_TYPES.SET_TAB_OVERRIDE,
           enabled: msg.enabled,
         });
+        void persistSessionSnapshots();
       }
       sendResponse?.({ ok: Boolean(entry), tabId: msg.tabId, enabled: msg.enabled });
       return false;
@@ -208,13 +258,14 @@ export function initBackgroundServiceWorker({
     }
   };
 
+  chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
   chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
   chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   chromeApi?.tabs?.onRemoved?.addListener?.(onTabRemoved);
   chromeApi?.storage?.onChanged?.addListener?.(onStorageChanged);
   chromeApi?.alarms?.onAlarm?.addListener?.(onAlarm);
 
-  safeCall(() =>
+  void safeInvokeAsync(() =>
     chromeApi?.alarms?.create?.(SW_HEARTBEAT_ALARM_NAME, {
       periodInMinutes: SW_HEARTBEAT_PERIOD_MINUTES,
     }),
@@ -223,6 +274,7 @@ export function initBackgroundServiceWorker({
   const dispose = () => {
     if (disposed) return;
     disposed = true;
+    chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
     chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
     chromeApi?.tabs?.onRemoved?.removeListener?.(onTabRemoved);
@@ -231,7 +283,7 @@ export function initBackgroundServiceWorker({
     registry.dispose();
   };
 
-  return { registry, dispose };
+  return { registry, ready, injectIntoExistingGeminiTabs, dispose };
 }
 
 if (globalThis.chrome?.runtime?.onConnect) {

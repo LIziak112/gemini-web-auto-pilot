@@ -24,12 +24,47 @@ export class TabRegistry {
     return this.tabs.get(tabId) ?? null;
   }
 
+  hydrateFromSession(snapshots = []) {
+    if (!Array.isArray(snapshots)) return 0;
+    let restored = 0;
+    const now = this.nowFn();
+
+    for (let i = 0; i < snapshots.length; i++) {
+      const snap = snapshots[i];
+      if (!snap || typeof snap.tabId !== 'number' || !Number.isFinite(snap.tabId)) continue;
+      if (this.tabs.has(snap.tabId)) continue;
+
+      this.tabs.set(snap.tabId, {
+        tabId: snap.tabId,
+        port: null,
+        url: typeof snap.url === 'string' ? snap.url : '',
+        title: typeof snap.title === 'string' ? snap.title : '',
+        approvedCount:
+          typeof snap.approvedCount === 'number' && Number.isFinite(snap.approvedCount)
+            ? Math.max(0, Math.floor(snap.approvedCount))
+            : 0,
+        breakerState:
+          typeof snap.breakerState === 'string' && snap.breakerState.length > 0
+            ? snap.breakerState
+            : BREAKER_STATES.CLOSED,
+        breakerReason: typeof snap.breakerReason === 'string' ? snap.breakerReason : '',
+        tabEnabledOverride:
+          snap.tabEnabledOverride === null || typeof snap.tabEnabledOverride === 'boolean'
+            ? snap.tabEnabledOverride
+            : null,
+        connectedAt: typeof snap.connectedAt === 'number' ? snap.connectedAt : now,
+        lastSeenAt: typeof snap.lastSeenAt === 'number' ? snap.lastSeenAt : now,
+        timers: new Map(),
+      });
+      restored += 1;
+    }
+    return restored;
+  }
+
   attachPort(tabId, port, meta = {}) {
     const now = this.nowFn();
     const existing = this.tabs.get(tabId);
     if (existing) {
-      // Preserve approvedCount, breakerState, breakerReason, tabEnabledOverride,
-      // connectedAt, and all pending timers across 240s port rotation.
       existing.port = port;
       if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
       if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
@@ -57,7 +92,6 @@ export class TabRegistry {
   detachPort(tabId, disconnectedPort) {
     const entry = this.tabs.get(tabId);
     if (!entry) return false;
-    // Critical port-rotation guard: ignore disconnect from a stale rotated port.
     if (entry.port !== disconnectedPort) return false;
 
     this.clearTabTimers(tabId);

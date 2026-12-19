@@ -8,16 +8,21 @@ export function bootContentScript(globalEnv = globalThis) {
     return null;
   }
 
+  // Idempotency guard so chrome.scripting.executeScript onInstalled never double-mounts
+  if (win.__GWAP_BOOTED__) {
+    return win.__GWAP_BOOTED__;
+  }
+
   let engine = null;
   let hud = null;
   let currentPolicy = normalizePolicyConfig();
   let lastPathname = location?.pathname || '/app';
 
-  const persistTier = (nextTier) => {
+  const persistTier = async (nextTier) => {
     currentPolicy = normalizePolicyConfig({ ...currentPolicy, approvalTier: nextTier });
     if (chrome?.storage?.local && typeof chrome.storage.local.set === 'function') {
       try {
-        chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
+        await chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
       } catch {
         // Ignore storage write errors in restricted contexts
       }
@@ -41,7 +46,7 @@ export function bootContentScript(globalEnv = globalThis) {
     onCycleTier: () => {
       if (!engine) return;
       const nextTier = engine.cycleApprovalTier();
-      persistTier(nextTier);
+      void persistTier(nextTier);
       syncHudFromEngine();
     },
     onResetBreaker: () => {
@@ -51,6 +56,7 @@ export function bootContentScript(globalEnv = globalThis) {
   });
 
   const startWithPolicy = (rawPolicy) => {
+    if (engine) return;
     currentPolicy = normalizePolicyConfig(rawPolicy);
     hud.mount();
     engine = createContentAutoPilot({
@@ -68,13 +74,27 @@ export function bootContentScript(globalEnv = globalThis) {
     syncHudFromEngine();
   };
 
-  if (chrome?.storage?.local && typeof chrome.storage.local.get === 'function') {
-    chrome.storage.local.get([STORAGE_KEY_POLICY], (items) => {
-      startWithPolicy(items?.[STORAGE_KEY_POLICY]);
-    });
-  } else {
-    startWithPolicy(undefined);
-  }
+  const initFromStorage = async () => {
+    if (!chrome?.storage?.local || typeof chrome.storage.local.get !== 'function') {
+      startWithPolicy(undefined);
+      return;
+    }
+    try {
+      if (chrome.storage.local.get.length >= 2) {
+        const items = await new Promise((resolve) => {
+          chrome.storage.local.get([STORAGE_KEY_POLICY], resolve);
+        });
+        startWithPolicy(items?.[STORAGE_KEY_POLICY]);
+      } else {
+        const items = await chrome.storage.local.get([STORAGE_KEY_POLICY]);
+        startWithPolicy(items?.[STORAGE_KEY_POLICY]);
+      }
+    } catch {
+      startWithPolicy(undefined);
+    }
+  };
+
+  void initFromStorage();
 
   if (chrome?.storage?.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
     chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -101,10 +121,12 @@ export function bootContentScript(globalEnv = globalThis) {
     win.addEventListener('popstate', handleRouteCheck);
   }
 
-  return {
+  const instance = {
     getEngine: () => engine,
     getHud: () => hud,
   };
+  win.__GWAP_BOOTED__ = instance;
+  return instance;
 }
 
 if (globalThis.window && globalThis.document && globalThis.chrome?.runtime?.id) {

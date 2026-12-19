@@ -228,20 +228,15 @@ export function createContentAutoPilot(env = {}) {
     }
   }
 
-  function acquireWebLock() {
+  async function acquireWebLock() {
     if (webLockAcquired) return;
     if (!nav?.locks || typeof nav.locks.request !== 'function') return;
     webLockAcquired = true;
     try {
-      const lockPromise = nav.locks.request(
+      await nav.locks.request(
         `gwap-keepalive-${tabState.sessionId}`,
         () => new Promise(() => {})
       );
-      if (lockPromise && typeof lockPromise.catch === 'function') {
-        lockPromise.catch(() => {
-          webLockAcquired = false;
-        });
-      }
     } catch {
       webLockAcquired = false;
     }

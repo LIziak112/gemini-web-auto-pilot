@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gemini Web Auto-Pilot</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <main class="popup-root">
+      <header class="header">
+        <div class="title-wrap">
+          <span class="logo-dot" aria-hidden="true"></span>
+          <div>
+            <h1 class="title">Gemini Web Auto-Pilot</h1>
+            <p class="subtitle">多标签自动审批与续跑控制台</p>
+          </div>
+        </div>
+        <label class="switch" title="全局开关 / Master Switch">
+          <input type="checkbox" id="globalEnabled" />
+          <span class="slider"></span>
+        </label>
+      </header>
+
+      <section class="card">
+        <div class="field-row">
+          <label for="approvalTier" class="field-label">授权优先级 / Approval Tier</label>
+          <select id="approvalTier" class="select">
+            <option value="always">始终 / Always</option>
+            <option value="session">会话 / Session</option>
+            <option value="once">单次 / Once</option>
+          </select>
+        </div>
+
+        <div class="field-row toggle-row">
+          <label for="autoAdvanceTask" class="field-label">任务自动推进 / Auto-Advance</label>
+          <label class="switch switch-sm">
+            <input type="checkbox" id="autoAdvanceTask" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-row toggle-row">
+          <label for="autoClickContinue" class="field-label">流式自动续跑 / Auto-Continue</label>
+          <label class="switch switch-sm">
+            <input type="checkbox" id="autoClickContinue" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-row toggle-row">
+          <label for="showInPageHud" class="field-label">悬浮胶囊 HUD / Floating HUD</label>
+          <label class="switch switch-sm">
+            <input type="checkbox" id="showInPageHud" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field-col">
+          <label for="customAllowLabels" class="field-label">自定义放行文案 / Custom Allow Labels</label>
+          <textarea
+            id="customAllowLabels"
+            class="textarea"
+            rows="2"
+            placeholder="逗号或换行分隔 / Comma or newline separated"
+          ></textarea>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title">活跃标签监控 / Active Tabs</h2>
+          <button type="button" id="refreshTabsBtn" class="btn-ghost">刷新</button>
+        </div>
+        <div id="tabsList" class="tabs-list" role="list"></div>
+      </section>
+    </main>
+    <script type="module" src="./popup.js"></script>
+  </body>
+</html>

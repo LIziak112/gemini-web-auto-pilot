@@ -18,61 +18,49 @@ function isEffectiveEnabled(tab, globalEnabled) {
   return globalEnabled !== false;
 }
 
-function sendRuntimeMessage(chromeApi, msg) {
-  return new Promise((resolve) => {
-    if (!chromeApi?.runtime || typeof chromeApi.runtime.sendMessage !== 'function') {
-      resolve(null);
-      return;
-    }
-    let settled = false;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      resolve(res ?? null);
-    };
-    try {
-      const maybePromise = chromeApi.runtime.sendMessage(msg, finish);
-      if (maybePromise && typeof maybePromise.then === 'function') {
-        maybePromise.then(finish).catch(() => finish(null));
-      }
-    } catch {
-      finish(null);
-    }
-  });
-}
+async function sendRuntimeMessage(chromeApi, msg) {
+  const fn = chromeApi?.runtime?.sendMessage;
+  if (typeof fn !== 'function') return null;
 
-function readPolicyFromStorage(chromeApi) {
-  return new Promise((resolve) => {
-    if (!chromeApi?.storage?.local || typeof chromeApi.storage.local.get !== 'function') {
-      resolve(normalizePolicyConfig());
-      return;
-    }
-    let settled = false;
-    const finish = (items) => {
-      if (settled) return;
-      settled = true;
-      resolve(normalizePolicyConfig(items?.[STORAGE_KEY_POLICY]));
-    };
-    try {
-      const maybePromise = chromeApi.storage.local.get([STORAGE_KEY_POLICY], finish);
-      if (maybePromise && typeof maybePromise.then === 'function') {
-        maybePromise.then(finish).catch(() => finish({}));
-      }
-    } catch {
-      finish({});
-    }
-  });
-}
-
-function writePolicyToStorage(chromeApi, policy) {
-  if (!chromeApi?.storage?.local || typeof chromeApi.storage.local.set !== 'function') {
-    return;
-  }
   try {
-    const maybePromise = chromeApi.storage.local.set({ [STORAGE_KEY_POLICY]: policy });
-    if (maybePromise && typeof maybePromise.catch === 'function') {
-      maybePromise.catch(() => {});
+    if (fn.length >= 2) {
+      const res = await new Promise((resolve) => {
+        fn.call(chromeApi.runtime, msg, (val) => resolve(val ?? null));
+      });
+      return res;
     }
+    const res = await fn.call(chromeApi.runtime, msg);
+    return res ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPolicyFromStorage(chromeApi) {
+  const fn = chromeApi?.storage?.local?.get;
+  if (typeof fn !== 'function') return normalizePolicyConfig();
+
+  try {
+    let items;
+    if (fn.length >= 2) {
+      items = await new Promise((resolve) => {
+        fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY], (val) => resolve(val ?? {}));
+      });
+    } else {
+      items = await fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY]);
+    }
+    return normalizePolicyConfig(items?.[STORAGE_KEY_POLICY]);
+  } catch {
+    return normalizePolicyConfig();
+  }
+}
+
+async function writePolicyToStorage(chromeApi, policy) {
+  const fn = chromeApi?.storage?.local?.set;
+  if (typeof fn !== 'function') return;
+
+  try {
+    await fn.call(chromeApi.storage.local, { [STORAGE_KEY_POLICY]: policy });
   } catch {
     // Ignore storage write failures
   }
@@ -218,7 +206,7 @@ export function initPopup(env = globalThis) {
 
   const commitPolicyPatch = (patch) => {
     policy = normalizePolicyConfig({ ...policy, ...patch });
-    writePolicyToStorage(chromeApi, policy);
+    void writePolicyToStorage(chromeApi, policy);
     renderTabs(lastTabs);
   };
 
@@ -241,7 +229,7 @@ export function initPopup(env = globalThis) {
     commitPolicyPatch({ customAllowLabels: customAllowLabelsEl.value });
   });
   refreshTabsBtn?.addEventListener?.('click', () => {
-    refreshTabs();
+    void refreshTabs();
   });
 
   const ready = (async () => {

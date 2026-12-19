@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
 
 export const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
+export const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
 export const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
 export const PORT_ROTATE_INTERVAL_MS = 240_000;
 export const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
-export const SW_HEARTBEAT_PERIOD_MINUTES = 0.4;
+// Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
+export const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
 
 export const ACTION_TIERS = Object.freeze({
   CUSTOM_ALLOW: 'CUSTOM_ALLOW',
