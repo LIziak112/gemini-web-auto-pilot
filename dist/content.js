@@ -294,16 +294,14 @@
       'SVG',
     ]);
 
-    const CODE_CONTAINER_TAG_NAMES = new Set([
-      'CODE-BLOCK',
-      'PRE',
-      'CODE',
-    ]);
+    const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
-    const EXCLUDED_IDS = new Set([
-      'gwap-hud-host',
-      'gemini-auto-allow-widget',
-    ]);
+    const PROSE_MARKDOWN_CLASS_TOKENS = [
+      'markdown-main-panel',
+      'response-content-markdown',
+    ];
+
+    const EXCLUDED_IDS = new Set(['gwap-hud-host', 'gemini-auto-allow-widget']);
 
     const EXCLUDED_TEST_IDS = new Set([
       'conversations-list',
@@ -346,11 +344,7 @@
       'MD-ELEVATED-BUTTON',
     ]);
 
-    const CANDIDATE_ROLES = new Set([
-      'button',
-      'menuitem',
-      'option',
-    ]);
+    const CANDIDATE_ROLES = new Set(['button', 'menuitem', 'option']);
 
     const NON_TEXT_INPUT_TYPES = new Set([
       'hidden',
@@ -361,12 +355,54 @@
       'reset',
     ]);
 
+    const WALK_ACTIONS = Object.freeze({
+      CONTINUE: 0,
+      SKIP_SUBTREE: 1,
+      STOP: 2,
+    });
+
     function getClassStr(el) {
       if (!el) return '';
       const cn = el.className;
       if (typeof cn === 'string') return cn;
       if (cn && typeof cn.baseVal === 'string') return cn.baseVal;
-      return typeof el.getAttribute === 'function' ? (el.getAttribute('class') || '') : '';
+      return typeof el.getAttribute === 'function' ? el.getAttribute('class') || '' : '';
+    }
+
+    /**
+     * Unified iterative Shadow-DOM tree walker so modules never duplicate DFS stack boilerplate.
+     * Visitor returns WALK_ACTIONS.CONTINUE (0), WALK_ACTIONS.SKIP_SUBTREE (1), or WALK_ACTIONS.STOP (2).
+     */
+    function walkShadowTree(root, visitor, { includeTextNodes = false, maxDepth = Infinity } = {}) {
+      if (!root || typeof visitor !== 'function') return;
+      const useDepth = Number.isFinite(maxDepth);
+      const stack = useDepth ? [{ node: root, depth: 0 }] : [root];
+
+      while (stack.length > 0) {
+        const item = stack.pop();
+        const node = useDepth ? item.node : item;
+        const depth = useDepth ? item.depth : 0;
+        if (!node || (useDepth && depth > maxDepth)) continue;
+
+        const action = visitor(node, depth);
+        if (action === WALK_ACTIONS.STOP) return;
+        if (action === WALK_ACTIONS.SKIP_SUBTREE) continue;
+
+        if (node.nodeType === 1 && node.shadowRoot) {
+          stack.push(useDepth ? { node: node.shadowRoot, depth: depth + 1 } : node.shadowRoot);
+        }
+
+        const children = includeTextNodes ? node.childNodes : node.children || node.childNodes;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
+            if (!child) continue;
+            if (includeTextNodes || child.nodeType === 1 || child.nodeType === 11) {
+              stack.push(useDepth ? { node: child, depth } : child);
+            }
+          }
+        }
+      }
     }
 
     function isExcludedSubtreeNode(el) {
@@ -380,27 +416,22 @@
       const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       if (role === 'navigation') return true;
 
-      const testId = typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
+      const testId =
+        typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
       if (
         testId &&
-        (EXCLUDED_TEST_IDS.has(testId) ||
-          testId.includes('sidenav') ||
-          testId.includes('suggestion'))
+        (EXCLUDED_TEST_IDS.has(testId) || testId.includes('sidenav') || testId.includes('suggestion'))
       ) {
         return true;
       }
 
       const cls = getClassStr(el);
-      if (
+      return Boolean(
         cls &&
-        (cls.includes('input-area-container') ||
-          cls.includes('suggestion-chip') ||
-          cls.includes('starter-prompt'))
-      ) {
-        return true;
-      }
-
-      return false;
+          (cls.includes('input-area-container') ||
+            cls.includes('suggestion-chip') ||
+            cls.includes('starter-prompt')),
+      );
     }
 
     function isIconOrHiddenElement(el) {
@@ -439,8 +470,7 @@
       visited.add(node);
 
       if (node.nodeType === 3) {
-        const val = node.nodeValue;
-        if (val) parts.push(val);
+        if (node.nodeValue) parts.push(node.nodeValue);
         return;
       }
 
@@ -467,7 +497,6 @@
         }
       }
 
-      // Fallback into open shadowRoot whenever THIS node's light-DOM subtree yielded only whitespace/empty nodes
       let nodeYieldedVisibleText = false;
       for (let i = startLen; i < parts.length; i++) {
         if (parts[i].trim().length > 0) {
@@ -489,8 +518,7 @@
       }
 
       const parts = [];
-      const visited = new Set();
-      collectCleanTextSegments(labelRoot, parts, visited);
+      collectCleanTextSegments(labelRoot, parts, new Set());
 
       const cleaned = parts.join(' ').replace(/\s+/g, ' ').trim();
       if (cleaned) return cleaned;
@@ -505,41 +533,30 @@
     function resolveClickableTarget(btn) {
       if (!btn) return null;
       if ((btn.tagName || '').toUpperCase() === 'BUTTON') return btn;
+      if (!btn.shadowRoot) return btn;
 
-      // Multi-layer Shadow DOM piercing to find the innermost native <button> or [role="button"]
-      let deepestClickable = null;
-      const stack = btn.shadowRoot ? [{ node: btn.shadowRoot, depth: 1 }] : [];
+      let nativeButton = null;
+      let deepestRoleButton = null;
 
-      while (stack.length > 0) {
-        const { node, depth } = stack.pop();
-        if (!node || depth > 8) continue;
-
-        if (node.nodeType === 1) {
+      walkShadowTree(
+        btn.shadowRoot,
+        (node) => {
+          if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
           const tag = (node.tagName || '').toUpperCase();
-          const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
           if (tag === 'BUTTON') {
-            return node;
+            nativeButton = node;
+            return WALK_ACTIONS.STOP;
           }
+          const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
           if (role === 'button') {
-            deepestClickable = node;
+            deepestRoleButton = node;
           }
-          if (node.shadowRoot) {
-            stack.push({ node: node.shadowRoot, depth: depth + 1 });
-          }
-        }
+          return WALK_ACTIONS.CONTINUE;
+        },
+        { maxDepth: 8 },
+      );
 
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push({ node: child, depth });
-            }
-          }
-        }
-      }
-
-      return deepestClickable || btn;
+      return nativeButton || deepestRoleButton || btn;
     }
 
     function isDisabledElement(el) {
@@ -577,11 +594,9 @@
     function isUnslottedLightDomChild(el) {
       const parent = el?.parentNode;
       if (!parent || parent.nodeType !== 1 || !parent.shadowRoot) return false;
-      // In real browsers, assignedSlot is null when a direct child of a Shadow host matches no <slot>
       if ('assignedSlot' in el) {
         return el.assignedSlot === null;
       }
-      // In lightweight DOM mocks without assignedSlot, verify whether the host's shadowRoot contains any <slot>
       if (typeof parent.shadowRoot.querySelector === 'function') {
         return parent.shadowRoot.querySelector('slot') === null;
       }
@@ -615,17 +630,68 @@
       return null;
     }
 
+    function hasPositiveCssDuration(durationStr) {
+      if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
+      return durationStr
+        .split(',')
+        .some((part) => Number.parseFloat(part.trim()) > 0);
+    }
+
+    /**
+     * Distinguishes a genuinely frozen background CSS enter transition/animation from a statically hidden
+     * `opacity: 0; pointer-events: none` trap when the browser provides Web Animations (`getAnimations`)
+     * or explicit computed transition/animation metadata.
+     */
+    function canTolerateHiddenZeroOpacity(btn, win) {
+      let sawAnimationApi = false;
+      let cur = btn;
+      let depth = 0;
+
+      while (cur && depth < 24) {
+        if (cur.nodeType === 1) {
+          if (typeof cur.getAnimations === 'function') {
+            sawAnimationApi = true;
+            try {
+              const anims = cur.getAnimations();
+              if (
+                Array.isArray(anims) &&
+                anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+              ) {
+                return true;
+              }
+            } catch {
+              // ignore restricted animation inspection
+            }
+          }
+          if (win && typeof win.getComputedStyle === 'function') {
+            const st = win.getComputedStyle(cur);
+            if (st) {
+              if (
+                hasPositiveCssDuration(st.transitionDuration) ||
+                (st.animationName && st.animationName !== 'none' && hasPositiveCssDuration(st.animationDuration))
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+        cur = getParentAcrossShadow(cur);
+        depth += 1;
+      }
+
+      // In real Chromium (`getAnimations` exists on Element.prototype), an element with 0 running animations
+      // and 0s transition/animation duration is statically invisible, NOT frozen at frame 0!
+      // In lightweight Node DOM mocks without `getAnimations`, preserve frame-0 tolerance by default.
+      return !sawAnimationApi;
+    }
+
     function isElementVisibleAndEnabled(btn) {
-      if (!btn) return false;
-      if (btn.isConnected === false) return false;
-      if (isDisabledElement(btn)) return false;
+      if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
       const doc = btn.ownerDocument || globalThis.document;
       const isHiddenTab = doc?.hidden === true;
       const win = doc?.defaultView || globalThis.window;
 
-      // 1. Native Chrome 105+ flat-tree layout visibility check when available (checks ancestor display:none,
-      //    visibility:hidden, content-visibility:hidden, and unslotted nodes while allowing hidden-tab opacity:0)
       const hasNativeCheckVisibility = typeof btn.checkVisibility === 'function';
       if (hasNativeCheckVisibility) {
         const isFlatTreeVisible = btn.checkVisibility({
@@ -636,8 +702,6 @@
         if (!isFlatTreeVisible) return false;
       }
 
-      // 2. Cross-Shadow ancestor guard: blocks inert, [hidden], aria-hidden="true", fieldset[disabled],
-      //    closing animations, unslotted light-DOM nodes, and (when checkVisibility is absent) ancestor display:none
       const blockedAncestor = findAncestorAcrossShadow(btn, (el) => {
         if (el.inert === true) return true;
         if (typeof el.getAttribute === 'function') {
@@ -671,18 +735,15 @@
       });
       if (blockedAncestor) return false;
 
-      // 3. Foreground vs Hidden-tab CSS transition check:
-      //    In foreground tabs, reject pointer-events:none and opacity:0 during enter/exit animations.
-      //    In hidden background tabs, Chromium freezes CSS enter-transitions at frame 0 (opacity:0, pointer-events:none),
-      //    so tolerate frame-0 enter styles while exiting containers were already rejected above.
-      if (!isHiddenTab && win && typeof win.getComputedStyle === 'function') {
+      if (win && typeof win.getComputedStyle === 'function') {
         const style = win.getComputedStyle(btn);
         if (style) {
-          if (
-            style.pointerEvents === 'none' ||
-            Number.parseFloat(style.opacity ?? '1') === 0
-          ) {
-            return false;
+          const isTransparentOrUnclickable =
+            style.pointerEvents === 'none' || Number.parseFloat(style.opacity ?? '1') === 0;
+          if (isTransparentOrUnclickable) {
+            if (!isHiddenTab || !canTolerateHiddenZeroOpacity(btn, win)) {
+              return false;
+            }
           }
         }
       }
@@ -694,7 +755,6 @@
         }
       }
 
-      // 4. Verify pierced inner <button> inside Shadow DOM is not independently disabled
       const innerTarget = resolveClickableTarget(btn);
       if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) {
         return false;
@@ -705,91 +765,94 @@
 
     function hasEditableTextInputsDeep(container) {
       if (!container) return false;
-      const stack = [container];
+      let found = false;
 
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
+      walkShadowTree(container, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        const tag = (node.tagName || '').toUpperCase();
+        let isTextControl = false;
 
-        if (node.nodeType === 1) {
-          const tag = (node.tagName || '').toUpperCase();
-          let isTextControl = false;
-
-          if (tag === 'TEXTAREA') {
+        if (tag === 'TEXTAREA') {
+          isTextControl = true;
+        } else if (tag === 'INPUT') {
+          const type = (
+            typeof node.getAttribute === 'function' ? node.getAttribute('type') || 'text' : 'text'
+          ).toLowerCase();
+          if (!NON_TEXT_INPUT_TYPES.has(type)) {
             isTextControl = true;
-          } else if (tag === 'INPUT') {
-            const type = (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || 'text') : 'text').toLowerCase();
-            if (!NON_TEXT_INPUT_TYPES.has(type)) {
-              isTextControl = true;
-            }
-          } else if (typeof node.getAttribute === 'function') {
-            const ce = node.getAttribute('contenteditable');
-            if (ce === 'true' || ce === '') {
-              isTextControl = true;
-            }
           }
-
-          if (isTextControl) {
-            const isReadOnly =
-              node.readOnly === true ||
-              (typeof node.hasAttribute === 'function' && node.hasAttribute('readonly')) ||
-              (typeof node.getAttribute === 'function' && node.getAttribute('readonly') !== null);
-            if (!isReadOnly && isElementVisibleAndEnabled(node)) {
-              return true;
-            }
-          }
-
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
+        } else if (typeof node.getAttribute === 'function') {
+          const ce = node.getAttribute('contenteditable');
+          if (ce === 'true' || ce === '') {
+            isTextControl = true;
           }
         }
 
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
+        if (isTextControl) {
+          const isReadOnly =
+            node.readOnly === true ||
+            (typeof node.hasAttribute === 'function' && node.hasAttribute('readonly')) ||
+            (typeof node.getAttribute === 'function' && node.getAttribute('readonly') !== null);
+          if (!isReadOnly && isElementVisibleAndEnabled(node)) {
+            found = true;
+            return WALK_ACTIONS.STOP;
           }
         }
+        return WALK_ACTIONS.CONTINUE;
+      });
+
+      return found;
+    }
+
+    function isMarkdownProsePanel(el) {
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'MESSAGE-CONTENT') return true;
+      const cls = getClassStr(el);
+      if (!cls) return false;
+      for (let i = 0; i < PROSE_MARKDOWN_CLASS_TOKENS.length; i++) {
+        if (cls.includes(PROSE_MARKDOWN_CLASS_TOKENS[i])) return true;
       }
-
       return false;
     }
 
-    function extractFullTextDeep(container, { excludeCode = false } = {}) {
+    function extractFullTextDeep(
+      container,
+      { excludeCode = false, excludeBlockquotes = false, excludeMarkdownProse = false, skipNode = null } = {},
+    ) {
       if (!container) return '';
       const parts = [];
-      const stack = [container];
       const visited = new Set();
 
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node || visited.has(node)) continue;
-        visited.add(node);
+      walkShadowTree(
+        container,
+        (node) => {
+          if (visited.has(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+          visited.add(node);
 
-        if (node.nodeType === 3) {
-          if (node.nodeValue) parts.push(node.nodeValue);
-          continue;
-        }
-
-        if (node.nodeType === 1) {
-          const tag = (node.tagName || '').toUpperCase();
-          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
-          if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
+          if (node.nodeType === 3) {
+            if (node.nodeValue) parts.push(node.nodeValue);
+            return WALK_ACTIONS.CONTINUE;
           }
-        }
-
-        const children = node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            stack.push(children[i]);
+          if (node.nodeType === 1) {
+            if (skipNode && node === skipNode) return WALK_ACTIONS.SKIP_SUBTREE;
+            const tag = (node.tagName || '').toUpperCase();
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+              return WALK_ACTIONS.SKIP_SUBTREE;
+            }
+            if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) {
+              return WALK_ACTIONS.SKIP_SUBTREE;
+            }
+            if (excludeBlockquotes && tag === 'BLOCKQUOTE') {
+              return WALK_ACTIONS.SKIP_SUBTREE;
+            }
+            if (excludeMarkdownProse && isMarkdownProsePanel(node)) {
+              return WALK_ACTIONS.SKIP_SUBTREE;
+            }
           }
-        }
-      }
+          return WALK_ACTIONS.CONTINUE;
+        },
+        { includeTextNodes: true },
+      );
 
       return parts.join(' ').replace(/\s+/g, ' ').trim();
     }
@@ -797,50 +860,30 @@
     function collectCandidateButtonsFast(root, out = []) {
       if (!root) return out;
 
-      const stack = [root];
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-
-        if (node.nodeType === 1) {
-          if (isExcludedSubtreeNode(node)) {
-            continue;
-          }
-
-          if (isButtonCandidateElement(node)) {
-            out.push(node);
-            const tag = (node.tagName || '').toUpperCase();
-            if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-              continue;
-            }
-          }
-
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        if (isExcludedSubtreeNode(node)) {
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
+        if (isButtonCandidateElement(node)) {
+          out.push(node);
+          const tag = (node.tagName || '').toUpperCase();
+          if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+            return WALK_ACTIONS.SKIP_SUBTREE;
           }
         }
-
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
-        }
-      }
+        return WALK_ACTIONS.CONTINUE;
+      });
 
       return out;
     }
 
-    return Object.freeze({ getClassStr, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
+    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
   })();
 
-  // --- src/shared/matcher.mjs ---
-  const __gwap_m3_matcher = (() => {
-    const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget } = __gwap_m2_dom_walker;
+  // --- src/shared/rules.mjs ---
+  const __gwap_m3_rules = (() => {
+    const { ACTION_TIERS, normalizePolicyConfig } = __gwap_m0_contracts;
 
     function normalizeTypographicText(raw = '') {
       return String(raw ?? '')
@@ -856,27 +899,23 @@
     const NEGATIVE_SUBSTRING_REGEX =
       /(不允许|不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|接手|人工干预|人工干預|退出登录|登出|断开|斷開|撤销|撤銷|举报|舉報|修改方案|编辑方案|編輯方案|放弃更改|放棄變更|销毁|銷毀|don't\s*allow|do\s*not\s*allow|never\s*allow|\bdisallow\b|\bdeny\b|\breject\b|\bcancel\b|\bclose\b|\bdelete\b|\bremove\b|\bclear\b|\bdrop\b|\bdestroy\b|\boverwrite\b|\bdiscard\b|\bstop\b|\bpause\b|take\s*(?:over|control)|sign\s*out|log\s*out|\brevoke\b|\bdisconnect\b|\bunlink\b|edit\s*plan|modify\s*plan)/i;
 
-    // Blocks dynamic_allow from auto-granting browser hardware, notification, clipboard, or payment/billing prompts
     const SENSITIVE_DYNAMIC_ALLOW_REGEX =
       /(麦克风|麥克風|摄像头|攝影機|相機|位置信息|位置資訊|地理位置|剪贴板|剪貼簿|系统设置|系統設定|付款|支付|扣费|扣費|购买|購買|订阅服务|訂閱服務|(?:发送|傳送|开启|開啟)通知|(?:浏览器|瀏覽器)通知|通讯录|通訊錄|联系人|聯絡人|(?:共享|分享|录制|錄製)(?:您的)?(?:屏幕|螢幕|画面|畫面)|\bmicrophone\b|\bcamera\b|\bwebcam\b|\bgeolocation\b|(?:access(?:\s+to)?|use|share|track)\s+(?:your\s+|my\s+|device\s+)?location\b|\bclipboard\b|(?:access|read|sync)\s+(?:your\s+|my\s+|google\s+)?contacts\b|(?:share|record|capture)\s+(?:your\s+|my\s+|entire\s+)?screen\b|(?:send|show|push|enable|desktop|browser)\s+notifications?\b|notifications?\s+permission|\bpay(?:ment)?\b|\bpurchase\b|\bbilling\b|\bsubscribe\b)/i;
 
-    // Action-anchored destructive/irreversible context guard (Simplified + Traditional Chinese + English)
-    // Deliberately avoids unanchored technical nouns ("覆盖"/"订阅"/"通知"/"服务条款") that false-positive on normal engineering chats
-    const DESTRUCTIVE_CONTEXT_REGEX =
-      /(?<!不会|不會|未|没有|沒有|无需|無需)(?:删除此对话|刪除此對話|刪除對話|删除对话|删除聊天|刪除聊天|删除活动记录|刪除活動記錄|确认删除|確認刪除|确定删除|確定刪除|确定要删除|確定要刪除|永久删除|永久刪除|永久移除|移除扩展|移除擴充功能|断开连接|斷開連線|退出账号|退出帳號|注销账号|註銷帳號|举报内容|舉報內容|撤销权限|撤銷權限|撤销访问|撤銷存取|(?:删除|刪除|清空|销毁|銷毀)[^\n。！？，,()（）]{0,18}(?:此|该|該|本|所有|全部)?(?:对话|對話|聊天|文件|檔案|数据|資料|账号|帳號|账户|帳戶|项目|項目|记录|記錄|历史|歷史|仓库|儲存庫|数据库|資料庫)|永久(?:删除|刪除|移除)[^\n。！？]{0,18}(?:数据|資料|文件|檔案|对话|對話|账号|帳號)?|(?:覆盖|覆寫)(?:现有|現有|本地|远程|遠端|已存在)(?:的)?(?:文件|檔案|数据|資料|分支|代码|程式碼)|(?:放弃|放棄|丢弃|丟棄)(?:未保存的?|所有)?(?:更改|變更|修改)|(?:撤销|撤銷)[^\n。！？]{0,18}(?:权限|權限|令牌|密钥|金鑰|访问|存取|授权|授權)|(?:断开|斷開)[^\n。！？]{0,18}(?:连接|連線|账号|帳號|云端硬碟|云盘)|(?:确认|確認|授权|授權|批准)(?:付款|支付|购买|購買|扣费|扣費|订阅|訂閱)|开启\s*Gemini\s*应用活动记录|開啟\s*Gemini\s*應用程式活動記錄|(?:允许|允許)\s*Gemini\s*(?:发送|傳送)通知)|(?<!not\s|never\s)(?:delete\s+(?:this\s+|your\s+|the\s+|all\s+)?(?:chat|conversation|activity|account|file|files|data|project|record|repository|database)|permanently\s+(?:delete|remove)|are\s+you\s+sure\s+you\s+want\s+to\s+(?:delete|remove|revoke|unlink|discard|overwrite|reset)|discard\s+(?:unsaved\s+|all\s+)?changes|(?:will\s+|permanently\s+)?overwrite\s+(?:existing\s+|current\s+|local\s+)?(?:file|files|data|repo|branch)|force[\s-]push|drop\s+(?:table|database)|remove\s+extension|\bunlink\b[^.?!]{0,24}(?:account|drive|workspace|app)|\brevoke\b[^.?!]{0,28}(?:access|token|api|permission|key)|(?:confirm|authorize|approve)\s+(?:payment|purchase|billing|subscription)|confirm\s+payment\s+of|turn\s+on\s+gemini\s+apps?\s+activity|allow\s+gemini\s+to\s+send\s+notifications)/i;
+    const DESTRUCTIVE_ZH_REGEX =
+      /(?<!不会|不會|未|没有|沒有|无需|無需)(?:删除此对话|刪除此對話|刪除對話|删除对话|删除聊天|刪除聊天|删除活动记录|刪除活動記錄|确认删除|確認刪除|确定删除|確定刪除|确定要删除|確定要刪除|永久删除|永久刪除|永久移除|移除扩展|移除擴充功能|断开连接|斷開連線|退出账号|退出帳號|注销账号|註銷帳號|举报内容|舉報內容|撤销权限|撤銷權限|撤销访问|撤銷存取|(?:删除|刪除|清空|销毁|銷毀)[^\n。！？，,()（）]{0,18}(?:此|该|該|本|所有|全部)?(?:对话|對話|聊天|文件|檔案|数据|資料|账号|帳號|账户|帳戶|项目|項目|记录|記錄|历史|歷史|仓库|儲存庫|数据库|資料庫)|永久(?:删除|刪除|移除)[^\n。！？]{0,18}(?:数据|資料|文件|檔案|对话|對話|账号|帳號)?|(?:覆盖|覆寫)(?:现有|現有|本地|远程|遠端|已存在)(?:的)?(?:文件|檔案|数据|資料|分支|代码|程式碼)|(?:放弃|放棄|丢弃|丟棄)(?:未保存的?|所有)?(?:更改|變更|修改)|(?:撤销|撤銷)[^\n。！？]{0,18}(?:权限|權限|令牌|密钥|金鑰|访问|存取|授权|授權)|(?:断开|斷開)[^\n。！？]{0,18}(?:连接|連線|账号|帳號|云端硬碟|云盘)|(?:确认|確認|授权|授權|批准)(?:付款|支付|购买|購買|扣费|扣費|订阅|訂閱)|开启\s*Gemini\s*应用活动记录|開啟\s*Gemini\s*應用程式活動記錄|(?:允许|允許)\s*Gemini\s*(?:发送|傳送)通知)/i;
+
+    const DESTRUCTIVE_EN_REGEX =
+      /(?<!not\s|never\s)(?:delete\s+(?:this\s+|your\s+|the\s+|all\s+)?(?:chat|conversation|activity|account|file|files|data|project|record|repository|database)|permanently\s+(?:delete|remove)|are\s+you\s+sure\s+you\s+want\s+to\s+(?:delete|remove|revoke|unlink|discard|overwrite|reset)|discard\s+(?:unsaved\s+|all\s+)?changes|(?:will\s+|permanently\s+)?overwrite\s+(?:existing\s+|current\s+|local\s+)?(?:file|files|data|repo|branch)|force[\s-]push|drop\s+(?:table|database)|remove\s+extension|\bunlink\b[^.?!]{0,24}(?:account|drive|workspace|app)|\brevoke\b[^.?!]{0,28}(?:access|token|api|permission|key)|(?:confirm|authorize|approve)\s+(?:payment|purchase|billing|subscription)|confirm\s+payment\s+of|turn\s+on\s+gemini\s+apps?\s+activity|allow\s+gemini\s+to\s+send\s+notifications)/i;
 
     const QUOTA_OR_FATAL_ERROR_REGEX =
       /(reached your (?:daily |usage )?limit|you've reached your|quota exceeded|rate limit exceeded|too many requests|try again later|已达到上限|已達到上限|已达使用上限|已達使用上限|达到使用上限|達到使用上限|配额已用尽|配額已用盡|额度已用完|額度已用完|请求过于频繁|請求過於頻繁|请稍后再试|請稍後再試)/i;
 
+    const PERMISSION_MENU_CONTEXT_REGEX =
+      /(always allow|allow for this chat|allow in this chat|allow for this session|allow once|don't allow|never allow|始终允许|始終允許|允许在此对话中使用|允許在此對話中使用|在此对话中允许|在此對話中允許|允许一次|允許一次|不允许|不允許)/i;
+
     const EXACT_GROUPS = Object.freeze({
-      always: new Set([
-        '始终允许',
-        '始終允許',
-        '总是允许',
-        '總是允許',
-        'always allow',
-        'allow always',
-      ]),
+      always: new Set(['始终允许', '始終允許', '总是允许', '總是允許', 'always allow', 'allow always']),
       session: new Set([
         '允许在此对话中使用',
         '允許在此對話中使用',
@@ -899,16 +938,7 @@
         'allow this time',
         'allow one time',
       ]),
-      allow: new Set([
-        '允许',
-        '允許',
-        '授权',
-        '授權',
-        '批准',
-        'allow',
-        'authorize',
-        'approve',
-      ]),
+      allow: new Set(['允许', '允許', '授权', '授權', '批准', 'allow', 'authorize', 'approve']),
       taskStart: new Set([
         '开始任务',
         '開始任務',
@@ -953,20 +983,8 @@
         'confirm execution',
         'proceed',
       ]),
-      continueStream: new Set([
-        '继续',
-        '繼續',
-        '继续生成',
-        '繼續生成',
-        'continue',
-        'continue generating',
-      ]),
-      quickYesChips: new Set([
-        '↪ yes',
-        '↪ 是',
-        '↵ yes',
-        '↵ 是',
-      ]),
+      continueStream: new Set(['继续', '繼續', '继续生成', '繼續生成', 'continue', 'continue generating']),
+      quickYesChips: new Set(['↪ yes', '↪ 是', '↵ yes', '↵ 是']),
     });
 
     const DYNAMIC_ALLOW_REGEX_ZH =
@@ -978,21 +996,14 @@
     const DISALLOWED_ROUTE_SEGMENT_REGEX =
       /(?:^|\/)(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
 
-    // Eligible chat routes: root, /app/*, /harness/*, and singular /gem/<gemId>[/<chatId>] (plural /gems is rejected above)
     const ELIGIBLE_CHAT_ROUTE_REGEX =
       /^\/(?:u\/\d+\/?)?(?:$|app(?:\/|$)|harness(?:\/|$)|gem(?:\/|$))/i;
 
-    const PERMISSION_MENU_CONTEXT_REGEX =
-      /(always allow|allow for this chat|allow in this chat|allow for this session|allow once|don't allow|never allow|始终允许|始終允許|允许在此对话中使用|允許在此對話中使用|在此对话中允许|在此對話中允許|允许一次|允許一次|不允许|不允許)/i;
-
-    const NON_ACTION_OVERLAY_CLASS_TOKENS = [
-      'mat-mdc-snack-bar',
-      'mdc-snackbar',
-      'mat-mdc-tooltip',
-      'mdc-tooltip',
-      'mat-mdc-select-panel',
-      'mat-autocomplete-panel',
-    ];
+    const TIER_WEIGHTS = Object.freeze({
+      always: Object.freeze({ always: 100, session: 90, once: 80, allow: 75 }),
+      session: Object.freeze({ session: 100, once: 90, allow: 85, always: 70 }),
+      once: Object.freeze({ once: 100, allow: 95, session: 80, always: 70 }),
+    });
 
     function isEligibleChatRoute(pathname = '/app') {
       const clean = String(pathname || '').trim() || '/';
@@ -1000,21 +1011,18 @@
       return ELIGIBLE_CHAT_ROUTE_REGEX.test(clean);
     }
 
+    function hasDestructiveActionText(rawText = '') {
+      if (!rawText) return false;
+      const normalized = normalizeTypographicText(rawText);
+      if (!normalized) return false;
+      return DESTRUCTIVE_ZH_REGEX.test(normalized) || DESTRUCTIVE_EN_REGEX.test(normalized);
+    }
+
     function detectQuotaOrFatalError(text = '') {
       if (!text) return null;
       const normalized = normalizeTypographicText(text);
       const match = normalized.match(QUOTA_OR_FATAL_ERROR_REGEX);
       return match ? match[0] : null;
-    }
-
-    function getTierWeights(approvalTier) {
-      if (approvalTier === 'session') {
-        return { session: 100, once: 90, allow: 85, always: 70 };
-      }
-      if (approvalTier === 'once') {
-        return { once: 100, allow: 95, session: 80, always: 70 };
-      }
-      return { always: 100, session: 90, once: 80, allow: 75 };
     }
 
     function scoreActionLabel(rawLabel, policyConfig = {}) {
@@ -1027,9 +1035,10 @@
         return null;
       }
 
-      const cfg = policyConfig && typeof policyConfig.allowQuickYesChips === 'boolean' && policyConfig.approvalTier
-        ? policyConfig
-        : normalizePolicyConfig(policyConfig);
+      const cfg =
+        policyConfig && typeof policyConfig.allowQuickYesChips === 'boolean' && policyConfig.approvalTier
+          ? policyConfig
+          : normalizePolicyConfig(policyConfig);
 
       if (Array.isArray(cfg.customAllowLabels) && cfg.customAllowLabels.length > 0) {
         for (let i = 0; i < cfg.customAllowLabels.length; i++) {
@@ -1039,7 +1048,7 @@
         }
       }
 
-      const weights = getTierWeights(cfg.approvalTier);
+      const weights = TIER_WEIGHTS[cfg.approvalTier] || TIER_WEIGHTS.always;
 
       if (EXACT_GROUPS.always.has(norm)) {
         return { score: weights.always, tier: ACTION_TIERS.PERMISSION_ALLOW, matchedRule: 'always' };
@@ -1092,20 +1101,38 @@
       return null;
     }
 
+    return Object.freeze({ normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel });
+  })();
+
+  // --- src/shared/matcher.mjs ---
+  const __gwap_m4_matcher = (() => {
+    const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
+    const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __gwap_m3_rules;
+    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
+
+    const NON_ACTION_OVERLAY_CLASS_TOKENS = [
+      'mat-mdc-snack-bar',
+      'mdc-snackbar',
+      'mat-mdc-tooltip',
+      'mdc-tooltip',
+      'mat-mdc-select-panel',
+      'mat-autocomplete-panel',
+    ];
+
     function isBlockingModalElement(el) {
       if (!el || el.nodeType !== 1) return false;
       const tag = (el.tagName || '').toUpperCase();
       if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
-      if ((tag === 'DIALOG' || tag === 'MD-DIALOG') && typeof el.getAttribute === 'function' && el.getAttribute('open') !== null) {
+      if (
+        (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
+        typeof el.getAttribute === 'function' &&
+        el.getAttribute('open') !== null
+      ) {
         return true;
       }
       const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       if (role === 'alertdialog') return true;
-      // W3C ARIA 1.2: aria-modal defaults to false on role="dialog" unless explicitly set to "true"
-      if (typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true') {
-        return true;
-      }
-      return false;
+      return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
     }
 
     function isAnyDialogElement(el) {
@@ -1155,8 +1182,7 @@
       if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
       const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
       if (role === 'main') return true;
-      const cls = getClassStr(el);
-      return cls.includes('chat-container');
+      return getClassStr(el).includes('chat-container');
     }
 
     function findTopmostBlockingModal(root) {
@@ -1165,116 +1191,100 @@
       let hasOverlayBackdrop = false;
       let lastOverlayDialog = null;
 
-      const stack = [root];
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-
-        if (node.nodeType === 1) {
-          if (isExcludedSubtreeNode(node)) continue;
-          const cls = getClassStr(node);
-          if (
-            cls.includes('cdk-overlay-backdrop') &&
-            (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
-          ) {
-            hasOverlayBackdrop = true;
-          }
-          if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
-            topmost = node;
-          } else if (
-            cls.includes('cdk-overlay-pane') &&
-            isAnyDialogElement(node) &&
-            isElementVisibleAndEnabled(node)
-          ) {
-            lastOverlayDialog = node;
-          }
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
-          }
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+        const cls = getClassStr(node);
+        if (
+          cls.includes('cdk-overlay-backdrop') &&
+          (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
+        ) {
+          hasOverlayBackdrop = true;
         }
-
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
+        if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
+          topmost = node;
+        } else if (
+          cls.includes('cdk-overlay-pane') &&
+          isAnyDialogElement(node) &&
+          isElementVisibleAndEnabled(node)
+        ) {
+          lastOverlayDialog = node;
         }
-      }
+        return WALK_ACTIONS.CONTINUE;
+      });
 
       if (topmost) return topmost;
       if (hasOverlayBackdrop && lastOverlayDialog) return lastOverlayDialog;
       return null;
     }
 
-    function containsDestructiveContext(container) {
-      const rawText = extractFullTextDeep(container, { excludeCode: true });
-      if (!rawText) return false;
-      return DESTRUCTIVE_CONTEXT_REGEX.test(normalizeTypographicText(rawText));
+    function isSafeControlSurface(container, { excludeMarkdownProse = false } = {}) {
+      const text = extractFullTextDeep(container, { excludeCode: true, excludeMarkdownProse });
+      if (text && hasDestructiveActionText(text)) return false;
+      if (hasEditableTextInputsDeep(container)) return false;
+      return true;
     }
 
     function isSafeActionContext(btn, matchInfo, pathname = '/app') {
-      if (!btn || !matchInfo) return false;
-      if (!isEligibleChatRoute(pathname)) return false;
+      if (!btn || !matchInfo || !isEligibleChatRoute(pathname)) return false;
 
-      // Guard 1: Verify no ancestor across Shadow DOM boundaries is an excluded container or snackbar/tooltip/select
       if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
       if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
-      // Guard 2A: Dialog container — unconditionally enforce destructive text check AND editable input form red-line
+      // 1. Dialog container: block CONTINUE_STREAM unconditionally and enforce destructive + editable-form guards
       const dialog = findAncestorAcrossShadow(btn, isAnyDialogElement);
       if (dialog) {
-        // Stream continuation ("Continue") is never valid inside a dialog popup (prevents ToS/overwrite dialog clicks)
         if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
-        if (containsDestructiveContext(dialog)) return false;
-        if (hasEditableTextInputsDeep(dialog)) return false;
-        return true;
+        return isSafeControlSurface(dialog);
       }
 
-      // Guard 2B: Dropdown menu (role="menu") — only allow genuine permission split-button menus, never user account/settings menus
+      // 2. Dropdown menu (role="menu"): only permit genuine permission split-button menus
       const menu = findAncestorAcrossShadow(
         btn,
         (el) => typeof el.getAttribute === 'function' && el.getAttribute('role') === 'menu',
       );
       if (menu) {
-        if (matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW && matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW) {
+        if (
+          matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW &&
+          matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW
+        ) {
           return false;
         }
-        if (containsDestructiveContext(menu)) return false;
-        if (hasEditableTextInputsDeep(menu)) return false;
+        if (!isSafeControlSurface(menu)) return false;
         const menuText = normalizeTypographicText(extractFullTextDeep(menu, { excludeCode: true }));
         return PERMISSION_MENU_CONTEXT_REGEX.test(menuText);
       }
 
-      // Guard 2C: Angular CDK connected overlay pane (outside <main>) — only allow dedicated confirmation cards
-      const overlayPane = findAncestorAcrossShadow(btn, (el) => getClassStr(el).includes('cdk-overlay-pane'));
+      // 3. CDK connected overlay pane outside <main>: only allow dedicated confirmation cards
+      const overlayPane = findAncestorAcrossShadow(btn, (el) =>
+        getClassStr(el).includes('cdk-overlay-pane'),
+      );
       if (overlayPane) {
         const overlayCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
-        if (!overlayCard) return false;
-        if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
-        if (containsDestructiveContext(overlayCard)) return false;
-        if (hasEditableTextInputsDeep(overlayCard)) return false;
-        return true;
+        if (!overlayCard || matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
+        return isSafeControlSurface(overlayCard);
       }
 
-      // Guard 3: Outside dialogs/overlays, must live inside the main chat workspace
-      const mainArea = findAncestorAcrossShadow(btn, isMainChatWorkspace);
-      if (!mainArea) return false;
+      // 4. Main chat workspace required outside dialogs/overlays
+      if (!findAncestorAcrossShadow(btn, isMainChatWorkspace)) return false;
 
-      // Guard 4: Enclosing dedicated card OR fallback response container check
+      // 5. Dedicated confirmation card isolates control text cleanly from surrounding model-response prose
       const dedicatedCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
       if (dedicatedCard) {
-        if (containsDestructiveContext(dedicatedCard)) return false;
-        if (hasEditableTextInputsDeep(dedicatedCard)) return false;
-        return true;
+        return isSafeControlSurface(dedicatedCard);
       }
 
+      // 6. Uncarded button inside <model-response>:
+      //    - CONTINUE_STREAM ("Continue generating") only continues LLM token output and must NOT be blocked by
+      //      technical essays discussing SQL DROP / file deletion inside `.markdown-main-panel` / `<message-content>`!
+      //    - PERMISSION_ALLOW / TASK_ADVANCE / CUSTOM_ALLOW still validate the enclosing turn container (excluding
+      //      explicit `.markdown-main-panel` / `<message-content>` prose wrappers when separate from action bars).
       const responseTurn = findAncestorAcrossShadow(btn, isResponseTurnContainer);
       if (responseTurn) {
-        if (containsDestructiveContext(responseTurn)) return false;
-        if (hasEditableTextInputsDeep(responseTurn)) return false;
+        if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) {
+          return !hasEditableTextInputsDeep(responseTurn);
+        }
+        return isSafeControlSurface(responseTurn, { excludeMarkdownProse: true });
       }
 
       return true;
@@ -1306,10 +1316,18 @@
       return group || btn.parentElement || btn;
     }
 
-    function selectBestActions(root, policyConfig, tabState = null, nowMs = Date.now()) {
-      const cfg = policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
-        ? policyConfig
-        : normalizePolicyConfig(policyConfig);
+    function selectBestActions(
+      root,
+      policyConfig,
+      tabState = null,
+      nowMs = Date.now(),
+      precomputedCandidates = null,
+      precomputedBlockingModal = undefined,
+    ) {
+      const cfg =
+        policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
+          ? policyConfig
+          : normalizePolicyConfig(policyConfig);
       const effectiveEnabled = computeEffectiveEnabled(
         cfg.globalEnabled,
         tabState?.tabEnabledOverride ?? null,
@@ -1320,21 +1338,22 @@
       const pathname = tabState?.routePath ?? '/app';
       if (!isEligibleChatRoute(pathname)) return [];
 
-      // Modal barrier: when an active blocking modal is open, never click behind its backdrop in <main>
-      const blockingModal = findTopmostBlockingModal(root);
+      const blockingModal =
+        precomputedBlockingModal !== undefined
+          ? precomputedBlockingModal
+          : findTopmostBlockingModal(root);
       const scanRoot = blockingModal || root;
 
-      const candidates = collectCandidateButtonsFast(scanRoot);
+      const candidates =
+        precomputedCandidates && scanRoot === root
+          ? precomputedCandidates
+          : collectCandidateButtonsFast(scanRoot);
       const bestByGroup = new Map();
 
       for (let i = 0; i < candidates.length; i++) {
         const btn = candidates[i];
-
-        // Cheap O(1) checks before label extraction or layout checks
         if (isDisabledElement(btn)) continue;
-        if (tabState?.initialHistoricalNodes?.has(btn)) {
-          continue;
-        }
+        if (tabState?.initialHistoricalNodes?.has(btn)) continue;
 
         const label = extractCleanButtonLabel(btn);
         if (!label) continue;
@@ -1342,7 +1361,6 @@
         const matchInfo = scoreActionLabel(label, cfg);
         if (!matchInfo) continue;
 
-        // Expensive visibility & ancestor checks only run on matched positive buttons
         if (!isElementVisibleAndEnabled(btn)) continue;
         if (!isSafeActionContext(btn, matchInfo, pathname)) continue;
 
@@ -1369,7 +1387,6 @@
           if (lastClickedAt !== undefined) {
             const elapsed = nowMs - lastClickedAt;
             if (elapsed < cfg.elementCooldownMs) {
-              // Schedule a post-cooldown re-check ONLY if new DOM mutations arrived AFTER we clicked a reused Continue button
               if (
                 winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
                 typeof tabState.lastDomMutationAt === 'number' &&
@@ -1386,6 +1403,7 @@
         }
         results.push(winner);
       }
+
       results.sort((a, b) => b.score - a.score);
       if (results.length === 0 && nextCooldownRemainingMs > 0) {
         results.cooldownRetryMs = nextCooldownRemainingMs;
@@ -1393,14 +1411,14 @@
       return results;
     }
 
-    return Object.freeze({ normalizeTypographicText, isEligibleChatRoute, detectQuotaOrFatalError, scoreActionLabel, isBlockingModalElement, isSafeActionContext, resolveActionGroupContainer, selectBestActions });
+    return Object.freeze({ isBlockingModalElement, isAnyDialogElement, findTopmostBlockingModal, isSafeActionContext, resolveActionGroupContainer, selectBestActions, detectQuotaOrFatalError, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel });
   })();
 
   // --- src/content/circuit-breaker.mjs ---
-  const __gwap_m4_circuit_breaker = (() => {
+  const __gwap_m5_circuit_breaker = (() => {
     const { ACTION_TIERS, BREAKER_STATES } = __gwap_m0_contracts;
-    const { extractFullTextDeep, getClassStr, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
-    const { detectQuotaOrFatalError } = __gwap_m3_matcher;
+    const { WALK_ACTIONS, extractFullTextDeep, getClassStr, isElementVisibleAndEnabled, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
+    const { detectQuotaOrFatalError } = __gwap_m3_rules;
 
     const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
 
@@ -1422,12 +1440,12 @@
 
     const MAX_RECENT_FINGERPRINTS = 6;
     const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
+    const ENCLOSED_QUOTATION_REGEX = /^(?:["'“”‘’「」『』]).*(?:["'“”‘’「」『』])[.。!！]?$/s;
 
     function computeTextFingerprint(text) {
       const norm = String(text ?? '').replace(/\s+/g, ' ').trim();
       if (!norm) return '';
 
-      // Deterministic FNV-1a 32-bit hash
       let hash = 0x811c9dc5;
       for (let i = 0; i < norm.length; i++) {
         hash ^= norm.charCodeAt(i);
@@ -1437,7 +1455,6 @@
     }
 
     function computeCanonicalFingerprint(text) {
-      // Strip trailing punctuation, symbols, and whitespace jitter so minor "." / "…" drift cannot bypass loop detection
       const core = String(text ?? '')
         .toLowerCase()
         .replace(/[\p{P}\p{S}\s]+/gu, ' ')
@@ -1466,114 +1483,68 @@
 
     function isStreamingIndicatorPresent(root) {
       if (!root) return false;
-      const stack = [root];
+      let present = false;
 
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-
-        if (node.nodeType === 1) {
-          const tag = (node.tagName || '').toUpperCase();
-          if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-            continue;
-          }
-          if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
-            return true;
-          }
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
-          }
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        const tag = (node.tagName || '').toUpperCase();
+        if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
+          return WALK_ACTIONS.SKIP_SUBTREE;
         }
-
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
+        if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
+          present = true;
+          return WALK_ACTIONS.STOP;
         }
-      }
+        return WALK_ACTIONS.CONTINUE;
+      });
 
-      return false;
+      return present;
     }
 
     function findLatestResponseElement(root) {
       if (!root) return null;
       let lastModelResponse = null;
       let lastFallbackMsg = null;
-      const stack = [root];
 
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
 
-        if (node.nodeType === 1) {
-          if (isExcludedSubtreeNode(node)) continue;
-
-          const tag = (node.tagName || '').toUpperCase();
-          if (tag === 'USER-QUERY') {
-            continue;
-          }
-          if (tag === 'MODEL-RESPONSE') {
-            lastModelResponse = node;
-            // Do not descend into nested data-message-id children to overwrite the enclosing <model-response>
-            continue;
-          }
-          const hasMsgId =
-            typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'));
-          if (hasMsgId) {
-            lastFallbackMsg = node;
-          }
-
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
-          }
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'USER-QUERY') return WALK_ACTIONS.SKIP_SUBTREE;
+        if (tag === 'MODEL-RESPONSE') {
+          lastModelResponse = node;
+          return WALK_ACTIONS.SKIP_SUBTREE;
         }
-
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
+        if (typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'))) {
+          lastFallbackMsg = node;
         }
-      }
+        return WALK_ACTIONS.CONTINUE;
+      });
 
       return lastModelResponse || lastFallbackMsg;
     }
 
-    function hasCodeBlockChildDeep(container) {
+    function hasCodeOrBlockquoteDeep(container) {
       if (!container) return false;
-      const stack = [container];
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-        if (node.nodeType === 1) {
-          const tag = (node.tagName || '').toUpperCase();
-          if (tag === 'CODE-BLOCK' || tag === 'PRE' || tag === 'CODE') return true;
-          if (node.shadowRoot) stack.push(node.shadowRoot);
+      let found = false;
+      walkShadowTree(container, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'CODE-BLOCK' || tag === 'PRE' || tag === 'CODE' || tag === 'BLOCKQUOTE') {
+          found = true;
+          return WALK_ACTIONS.STOP;
         }
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
-        }
-      }
-      return false;
+        return WALK_ACTIONS.CONTINUE;
+      });
+      return found;
     }
 
-    function extractLatestResponseSnapshot(root, { excludeCode = false } = {}) {
-      const lastResponseEl = findLatestResponseElement(root);
-      if (!lastResponseEl) return { tail: '', fullLength: 0 };
-      const norm = extractFullTextDeep(lastResponseEl, { excludeCode });
+    function extractLatestResponseSnapshot(root, { excludeCode = false, latestResponseEl = undefined } = {}) {
+      const targetEl =
+        latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+      if (!targetEl) return { tail: '', fullLength: 0 };
+      const norm = extractFullTextDeep(targetEl, { excludeCode });
       return {
         tail: norm.length > 2000 ? norm.slice(-2000) : norm,
         fullLength: norm.length,
@@ -1584,55 +1555,43 @@
       return extractLatestResponseSnapshot(root, { excludeCode }).tail;
     }
 
-    function extractSystemQuotaCandidateText(root) {
+    function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
       if (!root) return '';
       const segments = [];
-      const stack = [root];
 
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+        const tag = (node.tagName || '').toUpperCase();
+        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+        const cls = getClassStr(node);
 
-        if (node.nodeType === 1) {
-          if (isExcludedSubtreeNode(node)) continue;
-          const tag = (node.tagName || '').toUpperCase();
-          const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-          const cls = getClassStr(node);
-
-          if (
-            role === 'alert' ||
-            tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-            cls.includes('error-banner') ||
-            cls.includes('quota-banner') ||
-            cls.includes('rate-limit')
-          ) {
-            if (isElementVisibleAndEnabled(node)) {
-              segments.push(extractFullTextDeep(node, { excludeCode: true }));
-            }
-            continue;
+        if (
+          role === 'alert' ||
+          tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+          cls.includes('error-banner') ||
+          cls.includes('quota-banner') ||
+          cls.includes('rate-limit')
+        ) {
+          if (isElementVisibleAndEnabled(node)) {
+            segments.push(extractFullTextDeep(node, { excludeCode: true }));
           }
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
-          }
+          return WALK_ACTIONS.SKIP_SUBTREE;
         }
+        return WALK_ACTIONS.CONTINUE;
+      });
 
-        const children = node.children || node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
-        }
-      }
-
-      // Fallback: Gemini sometimes renders quota errors inside a short plain-text <model-response> bubble without role="alert".
-      // Only scan it when it contains NO code blocks and is concise (< 320 chars), preventing code discussions from false-tripping!
-      const lastResponseEl = findLatestResponseElement(root);
-      if (lastResponseEl && !hasCodeBlockChildDeep(lastResponseEl)) {
-        const prose = extractFullTextDeep(lastResponseEl, { excludeCode: true });
-        if (prose && prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS) {
+      // Fallback for inline Gemini system quota responses rendered without role="alert":
+      // Excludes code blocks, blockquotes, and pure quoted translation literals ("...") so user translation tasks never false-trip!
+      const lastResp =
+        latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+      if (lastResp && !hasCodeOrBlockquoteDeep(lastResp)) {
+        const prose = extractFullTextDeep(lastResp, { excludeCode: true, excludeBlockquotes: true });
+        if (
+          prose &&
+          prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS &&
+          !ENCLOSED_QUOTATION_REGEX.test(prose)
+        ) {
           segments.push(prose);
         }
       }
@@ -1663,17 +1622,25 @@
       policyConfig,
       tabState,
       nowMs = Date.now(),
+      scanSnapshot = null,
     }) {
       if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
         return { decision: 'BLOCKED_BREAKER', reason: tabState.breakerReason };
       }
 
-      const quotaCandidateText = extractSystemQuotaCandidateText(root);
+      const quotaCandidateText =
+        scanSnapshot && typeof scanSnapshot.quotaCandidateText === 'string'
+          ? scanSnapshot.quotaCandidateText
+          : extractSystemQuotaCandidateText(root);
       const matchedQuotaPhrase = detectQuotaOrFatalError(quotaCandidateText);
       if (matchedQuotaPhrase) {
         tabState.breakerState = BREAKER_STATES.TRIPPED_QUOTA;
         tabState.breakerReason = matchedQuotaPhrase;
-        return { decision: 'TRIPPED', state: BREAKER_STATES.TRIPPED_QUOTA, reason: matchedQuotaPhrase };
+        return {
+          decision: 'TRIPPED',
+          state: BREAKER_STATES.TRIPPED_QUOTA,
+          reason: matchedQuotaPhrase,
+        };
       }
 
       if (
@@ -1685,7 +1652,12 @@
       }
 
       if (candidate?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-        if (isStreamingIndicatorPresent(root)) {
+        const streamingActive =
+          scanSnapshot && typeof scanSnapshot.isStreaming === 'boolean'
+            ? scanSnapshot.isStreaming
+            : isStreamingIndicatorPresent(root);
+
+        if (streamingActive) {
           return {
             decision: 'DEFER',
             delayMs: policyConfig.settleWindowMs,
@@ -1712,7 +1684,11 @@
           };
         }
 
-        const snap = extractLatestResponseSnapshot(root);
+        const snap =
+          scanSnapshot?.latestResponseSnapshot ??
+          extractLatestResponseSnapshot(root, {
+            latestResponseEl: scanSnapshot?.latestResponseEl,
+          });
         const latestProse = snap.tail;
         const exactFp = computeTextFingerprint(latestProse);
         const canonicalFp = computeCanonicalFingerprint(latestProse);
@@ -1730,9 +1706,7 @@
             (canonicalFp === tabState.lastResponseFingerprint || recentList.includes(canonicalFp));
           const prevLen = Number(tabState.lastResponseLength || 0);
           const isTrivialDelta =
-            tabState.consecutiveContinues >= 2 &&
-            prevLen > 0 &&
-            Math.abs(currentLen - prevLen) < 8;
+            tabState.consecutiveContinues >= 2 && prevLen > 0 && Math.abs(currentLen - prevLen) < 8;
 
           if (matchesPrevExact || matchesPrevCanonical || isTrivialDelta) {
             tabState.breakerState = BREAKER_STATES.TRIPPED_STAGNANT;
@@ -1768,17 +1742,19 @@
       return tabState;
     }
 
-    return Object.freeze({ computeTextFingerprint, computeCanonicalFingerprint, isStreamingIndicatorPresent, extractLatestResponseText, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker });
+    return Object.freeze({ computeTextFingerprint, computeCanonicalFingerprint, isStopOrStreamingElement, isStreamingIndicatorPresent, findLatestResponseElement, extractLatestResponseSnapshot, extractLatestResponseText, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker });
   })();
 
   // --- src/content/click-dispatcher.mjs ---
-  const __gwap_m5_click_dispatcher = (() => {
+  const __gwap_m6_click_dispatcher = (() => {
     const { isDisabledElement } = __gwap_m2_dom_walker;
 
-    /**
-     * Framework-compatible human-like click sequence dispatcher.
-     * Strictly CSP Trusted-Types safe (no raw HTML injection or dynamic code execution).
-     */
+    const POINTER_MOUSE_SEQUENCE = Object.freeze([
+      { type: 'pointerdown', isPointer: true },
+      { type: 'mousedown', isPointer: false },
+      { type: 'pointerup', isPointer: true },
+      { type: 'mouseup', isPointer: false },
+    ]);
 
     function computeClickCenter(clickTarget) {
       if (!clickTarget || typeof clickTarget.getBoundingClientRect !== 'function') {
@@ -1836,6 +1812,16 @@
       return { type, ...baseInit };
     }
 
+    function isTargetLiveAndEnabled(sourceButton, clickTarget) {
+      if (!sourceButton || !clickTarget) return false;
+      return !(
+        sourceButton.isConnected === false ||
+        isDisabledElement(sourceButton) ||
+        clickTarget.isConnected === false ||
+        isDisabledElement(clickTarget)
+      );
+    }
+
     function dispatchHumanClickSequence(
       clickTarget,
       sourceButton,
@@ -1850,15 +1836,7 @@
     ) {
       const executeClick = () => {
         if (typeof shouldAbort === 'function' && shouldAbort()) return;
-        if (!sourceButton || !clickTarget) return;
-        if (
-          sourceButton.isConnected === false ||
-          isDisabledElement(sourceButton) ||
-          clickTarget.isConnected === false ||
-          isDisabledElement(clickTarget)
-        ) {
-          return;
-        }
+        if (!isTargetLiveAndEnabled(sourceButton, clickTarget)) return;
 
         try {
           clickTarget.focus?.({ preventScroll: true });
@@ -1868,15 +1846,10 @@
         const { clientX, clientY } = computeClickCenter(clickTarget);
 
         if (typeof clickTarget.dispatchEvent === 'function') {
-          const sequence = [
-            { type: 'pointerdown', isPointer: true },
-            { type: 'mousedown', isPointer: false },
-            { type: 'pointerup', isPointer: true },
-            { type: 'mouseup', isPointer: false },
-          ];
-          for (let i = 0; i < sequence.length; i++) {
-            const evt = createSyntheticEvent(win, sequence[i].type, {
-              isPointer: sequence[i].isPointer,
+          for (let i = 0; i < POINTER_MOUSE_SEQUENCE.length; i++) {
+            const spec = POINTER_MOUSE_SEQUENCE[i];
+            const evt = createSyntheticEvent(win, spec.type, {
+              isPointer: spec.isPointer,
               clientX,
               clientY,
             });
@@ -1884,13 +1857,14 @@
           }
         }
 
+        // Re-check liveness in case a pointerdown/mouseup handler detached or disabled the button mid-sequence
+        if (!isTargetLiveAndEnabled(sourceButton, clickTarget)) return;
+
         if (typeof clickTarget.click === 'function') {
           clickTarget.click();
         }
 
-        if (typeof onDispatched === 'function') {
-          onDispatched({ clickTarget, sourceButton });
-        }
+        onDispatched?.({ clickTarget, sourceButton });
       };
 
       const effectiveDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
@@ -1910,18 +1884,10 @@
     return Object.freeze({ dispatchHumanClickSequence });
   })();
 
-  // --- src/content/engine.mjs ---
-  const __gwap_m6_engine = (() => {
-    const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
-    const { isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m3_matcher;
-    const { evaluateCandidateWithBreaker, isStreamingIndicatorPresent, recordResponseFingerprint, resetTabBreaker } = __gwap_m4_circuit_breaker;
-    const { dispatchHumanClickSequence } = __gwap_m5_click_dispatcher;
+  // --- src/content/dom-observer.mjs ---
+  const __gwap_m7_dom_observer = (() => {
+    const { WALK_ACTIONS, findAncestorAcrossShadow, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
 
-    const DEBOUNCE_MS = 120;
-    const PORT_RECONNECT_DELAY_MS = 60;
-    const PORT_RETIRING_GRACE_MS = 1500;
-    const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
     const OBSERVER_OPTIONS = {
       childList: true,
       subtree: true,
@@ -1948,6 +1914,426 @@
       }
       return false;
     }
+
+    function createDomMutationMonitor({
+      window: win,
+      observedShadowRoots,
+      onContentMutation,
+      onUserPromptSubmitted,
+    }) {
+      let sharedObserver = null;
+      let active = false;
+
+      function ensureObserver() {
+        if (sharedObserver) return sharedObserver;
+        const ObserverCtor = win?.MutationObserver || globalThis.MutationObserver || null;
+        if (!ObserverCtor) return null;
+        sharedObserver = new ObserverCtor(handleMutations);
+        return sharedObserver;
+      }
+
+      function observeTarget(target) {
+        const obs = ensureObserver();
+        if (!obs || !target) return null;
+        try {
+          obs.observe(target, OBSERVER_OPTIONS);
+          return obs;
+        } catch {
+          return null;
+        }
+      }
+
+      function attachShadowObservers(root) {
+        if (!root) return;
+        walkShadowTree(root, (node) => {
+          if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+          if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+          if (node.shadowRoot && !observedShadowRoots.has(node.shadowRoot)) {
+            observedShadowRoots.add(node.shadowRoot);
+            observeTarget(node.shadowRoot);
+          }
+          return WALK_ACTIONS.CONTINUE;
+        });
+      }
+
+      function handleMutations(mutations) {
+        if (!active) return;
+        let hasContentMutation = false;
+        let userSubmittedPrompt = false;
+
+        if (Array.isArray(mutations)) {
+          for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            if (!m) continue;
+
+            if (m.addedNodes && m.addedNodes.length > 0) {
+              for (let j = 0; j < m.addedNodes.length; j++) {
+                const added = m.addedNodes[j];
+                if (!added) continue;
+                if (added.nodeType === 1) {
+                  if (containsUserQueryElement(added)) {
+                    userSubmittedPrompt = true;
+                  }
+                  if (!isExcludedOrHudTarget(added)) {
+                    hasContentMutation = true;
+                    attachShadowObservers(added);
+                  }
+                } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
+                  hasContentMutation = true;
+                }
+              }
+            }
+
+            if (m.target && !isExcludedOrHudTarget(m.target)) {
+              hasContentMutation = true;
+              if (m.target.nodeType === 1 && m.target.shadowRoot) {
+                attachShadowObservers(m.target);
+              }
+            }
+          }
+        } else {
+          hasContentMutation = true;
+        }
+
+        if (userSubmittedPrompt) {
+          onUserPromptSubmitted?.();
+        }
+        if (hasContentMutation || userSubmittedPrompt) {
+          onContentMutation?.();
+        }
+      }
+
+      function start(rootBody) {
+        active = true;
+        if (rootBody) {
+          observeTarget(rootBody);
+          attachShadowObservers(rootBody);
+        }
+      }
+
+      function stop() {
+        active = false;
+        if (sharedObserver) {
+          try {
+            sharedObserver.disconnect?.();
+          } catch {
+            // ignore
+          }
+          sharedObserver = null;
+        }
+      }
+
+      return {
+        start,
+        stop,
+        attachShadowObservers,
+      };
+    }
+
+    return Object.freeze({ createDomMutationMonitor });
+  })();
+
+  // --- src/content/keepalive-port.mjs ---
+  const __gwap_m8_keepalive_port = (() => {
+    const { MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS } = __gwap_m0_contracts;
+
+    const PORT_RECONNECT_DELAY_MS = 60;
+    const PORT_RETIRING_GRACE_MS = 1500;
+
+    function createKeepaliveTransport({
+      chrome,
+      navigator: nav,
+      setTimer,
+      clearTimer,
+      getReadyPayload,
+      onInboundMessage,
+      onContextInvalidated,
+    }) {
+      let active = false;
+      let keepaliveDesired = false;
+      let invalidated = false;
+      let port = null;
+      let retiringPort = null;
+      let retiringPortTimer = null;
+      let isConnecting = false;
+      let rotateTimer = null;
+      let reconnectTimer = null;
+      let webLockAcquired = false;
+      let releaseWebLockFn = null;
+
+      function isContextValid() {
+        if (invalidated || !chrome?.runtime) return false;
+        if ('id' in chrome.runtime) {
+          try {
+            return Boolean(chrome.runtime.id);
+          } catch {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      function markInvalidated() {
+        if (invalidated) return;
+        invalidated = true;
+        stop();
+        onContextInvalidated?.();
+      }
+
+      function closeRetiringPort() {
+        clearTimer(retiringPortTimer);
+        retiringPortTimer = null;
+        if (retiringPort) {
+          const stale = retiringPort;
+          retiringPort = null;
+          try {
+            stale.disconnect?.();
+          } catch {
+            // ignore closed port
+          }
+        }
+      }
+
+      function scheduleRotation() {
+        clearTimer(rotateTimer);
+        rotateTimer = null;
+        if (!active || !keepaliveDesired || !port) return;
+        rotateTimer = setTimer(() => {
+          rotateTimer = null;
+          if (active && keepaliveDesired) {
+            connect();
+          }
+        }, PORT_ROTATE_INTERVAL_MS);
+        rotateTimer?.unref?.();
+      }
+
+      function scheduleReconnect() {
+        if (!active || port !== null || reconnectTimer !== null) return;
+        if (!isContextValid()) {
+          markInvalidated();
+          return;
+        }
+        reconnectTimer = setTimer(() => {
+          reconnectTimer = null;
+          if (!isContextValid()) {
+            markInvalidated();
+            return;
+          }
+          if (active && !port) {
+            connect();
+          }
+        }, PORT_RECONNECT_DELAY_MS);
+      }
+
+      function handleMessage(msg) {
+        if (!msg || typeof msg !== 'object') return;
+        if (retiringPort) {
+          closeRetiringPort();
+        }
+        onInboundMessage?.(msg);
+      }
+
+      function send(msg) {
+        if (!isContextValid()) {
+          markInvalidated();
+          return false;
+        }
+        if (!port && active && !isConnecting) {
+          connect();
+        }
+        if (!port || typeof port.postMessage !== 'function') return false;
+        try {
+          port.postMessage(msg);
+          return true;
+        } catch (err) {
+          port = null;
+          if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
+            markInvalidated();
+          }
+          return false;
+        }
+      }
+
+      function connect() {
+        if (isConnecting) return;
+        if (!isContextValid()) {
+          markInvalidated();
+          return;
+        }
+        clearTimer(rotateTimer);
+        rotateTimer = null;
+        clearTimer(reconnectTimer);
+        reconnectTimer = null;
+
+        const prevPort = port;
+        if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') {
+          disconnectPort();
+          return;
+        }
+
+        isConnecting = true;
+        try {
+          const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
+          if (!nextPort) {
+            isConnecting = false;
+            return;
+          }
+          port = nextPort;
+
+          // Connect-before-retire prevents Mojo IPC CloseMessagePort racing ahead of OpenChannelToExtension
+          if (prevPort && prevPort !== nextPort) {
+            closeRetiringPort();
+            retiringPort = prevPort;
+            retiringPortTimer = setTimer(closeRetiringPort, PORT_RETIRING_GRACE_MS);
+          }
+
+          port.onMessage?.addListener?.(handleMessage);
+          port.onDisconnect?.addListener?.(() => {
+            if (port === nextPort) {
+              port = null;
+              if (!isContextValid()) {
+                markInvalidated();
+                return;
+              }
+              if (active) {
+                scheduleReconnect();
+              }
+            }
+          });
+          isConnecting = false;
+
+          if (typeof getReadyPayload === 'function') {
+            send({ type: MSG_TYPES.TAB_READY, payload: getReadyPayload() });
+          }
+          send({ type: MSG_TYPES.PING });
+          scheduleRotation();
+        } catch (err) {
+          isConnecting = false;
+          port = null;
+          if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
+            markInvalidated();
+            return;
+          }
+          if (active) {
+            scheduleReconnect();
+          }
+        }
+      }
+
+      function disconnectPort() {
+        clearTimer(rotateTimer);
+        rotateTimer = null;
+        clearTimer(reconnectTimer);
+        reconnectTimer = null;
+        closeRetiringPort();
+        if (port) {
+          const toClose = port;
+          port = null;
+          try {
+            toClose.disconnect?.();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      function releaseWebLock() {
+        if (typeof releaseWebLockFn === 'function') {
+          const release = releaseWebLockFn;
+          releaseWebLockFn = null;
+          webLockAcquired = false;
+          release();
+        }
+      }
+
+      async function acquireWebLock(lockName) {
+        if (webLockAcquired || !keepaliveDesired) return;
+        if (!nav?.locks || typeof nav.locks.request !== 'function') return;
+        webLockAcquired = true;
+        try {
+          await nav.locks.request(
+            lockName,
+            () =>
+              new Promise((resolve) => {
+                releaseWebLockFn = resolve;
+                if (!keepaliveDesired) {
+                  releaseWebLockFn = null;
+                  resolve();
+                }
+              }),
+          );
+        } catch {
+          // ignore restricted lock contexts
+        }
+        webLockAcquired = false;
+        releaseWebLockFn = null;
+      }
+
+      function setKeepaliveDesired(desired, sessionId) {
+        keepaliveDesired = Boolean(desired) && active && !invalidated;
+        if (keepaliveDesired) {
+          void acquireWebLock(`gwap-keepalive-${sessionId}`);
+          if (port && rotateTimer === null) {
+            scheduleRotation();
+          }
+        } else {
+          releaseWebLock();
+          clearTimer(rotateTimer);
+          rotateTimer = null;
+        }
+      }
+
+      function start(sessionId, desiredKeepalive) {
+        if (active || invalidated) return;
+        active = true;
+        setKeepaliveDesired(desiredKeepalive, sessionId);
+        connect();
+      }
+
+      function stop() {
+        if (!active) return;
+        active = false;
+        keepaliveDesired = false;
+        releaseWebLock();
+        disconnectPort();
+      }
+
+      function ensureConnected() {
+        if (!isContextValid()) {
+          markInvalidated();
+          return false;
+        }
+        if (!port && active && !isConnecting) {
+          connect();
+        }
+        return true;
+      }
+
+      return {
+        start,
+        stop,
+        send,
+        ensureConnected,
+        isContextValid,
+        setKeepaliveDesired,
+      };
+    }
+
+    return Object.freeze({ createKeepaliveTransport });
+  })();
+
+  // --- src/content/engine.mjs ---
+  const __gwap_m9_engine = (() => {
+    const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
+    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
+    const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
+    const { evaluateCandidateWithBreaker, isStreamingIndicatorPresent, recordResponseFingerprint, resetTabBreaker } = __gwap_m5_circuit_breaker;
+    const { dispatchHumanClickSequence } = __gwap_m6_click_dispatcher;
+    const { createDomMutationMonitor } = __gwap_m7_dom_observer;
+    const { createKeepaliveTransport } = __gwap_m8_keepalive_port;
+
+    const DEBOUNCE_MS = 120;
+    const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
 
     function createContentAutoPilot(env = {}) {
       const {
@@ -1978,50 +2364,19 @@
 
       const tabState = createTabSessionState(location?.pathname || '/app', getNow());
       let policy = normalizePolicyConfig(initialPolicy);
-
       let started = false;
       let contextInvalidated = false;
-      let webLockAcquired = false;
-      let releaseWebLockFn = null;
-      let port = null;
-      let retiringPort = null;
-      let retiringPortTimer = null;
-      let isConnectingPort = false;
-      let portRotateTimer = null;
-      let portReconnectTimer = null;
       let debounceTimer = null;
       let deferTimer = null;
-      let sharedObserver = null;
       let lastHiddenScheduleSentAt = -Infinity;
+      let lastEmittedSignature = '';
       const pendingClickTimers = new Set();
-
-      function isExtensionContextValid() {
-        if (contextInvalidated) return false;
-        if (!chrome?.runtime) return false;
-        if ('id' in chrome.runtime) {
-          try {
-            return Boolean(chrome.runtime.id);
-          } catch {
-            return false;
-          }
-        }
-        return true;
-      }
-
-      function handleContextInvalidated() {
-        if (contextInvalidated) return;
-        contextInvalidated = true;
-        stop();
-        if (typeof onContextInvalidated === 'function') {
-          onContextInvalidated();
-        }
-      }
 
       function isEffectiveEnabled() {
         return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
       }
 
-      function shouldHoldKeepaliveLock() {
+      function shouldHoldKeepalive() {
         return (
           started &&
           !contextInvalidated &&
@@ -2036,7 +2391,6 @@
         debounceTimer = null;
         clearTimer(deferTimer);
         deferTimer = null;
-
         for (const handle of pendingClickTimers) {
           clearTimer(handle);
         }
@@ -2057,6 +2411,7 @@
           lastActionLabel: tabState.lastActionLabel,
           lastDomMutationAt: tabState.lastDomMutationAt,
           isStreamingActive: tabState.isStreamingActive,
+          isHidden: doc?.hidden === true,
         };
         if (typeof doc?.title === 'string' && doc.title.length > 0) {
           snap.title = doc.title;
@@ -2067,216 +2422,71 @@
         return snap;
       }
 
-      function emitState() {
+      const transport = createKeepaliveTransport({
+        chrome,
+        navigator: nav,
+        setTimer,
+        clearTimer,
+        getReadyPayload: getStateSnapshot,
+        onInboundMessage: (msg) => {
+          if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+            scanNow();
+          } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
+            resetBreaker();
+          } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+            setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
+          }
+        },
+        onContextInvalidated: () => {
+          if (contextInvalidated) return;
+          contextInvalidated = true;
+          stop();
+          onContextInvalidated?.();
+        },
+      });
+
+      const domMonitor = createDomMutationMonitor({
+        window: win,
+        observedShadowRoots: tabState.observedShadowRoots,
+        onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
+        onContentMutation: () => {
+          tabState.lastDomMutationAt = getNow();
+          tabState.hasLiveSessionActivity = true;
+          if (location?.pathname && location.pathname !== tabState.routePath) {
+            handleRouteTransition(location.pathname);
+          }
+          scheduleDebouncedScan();
+        },
+      });
+
+      function emitState({ force = false } = {}) {
         if (contextInvalidated) return;
         const snap = getStateSnapshot();
-        if (typeof onStateChange === 'function') {
-          onStateChange(snap);
-        }
-        sendPortMessage({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
+        const sig = [
+          snap.routePath,
+          snap.tabEnabledOverride,
+          snap.effectiveEnabled,
+          snap.approvalTier,
+          snap.breakerState,
+          snap.breakerReason,
+          snap.approvedCount,
+          snap.consecutiveContinues,
+          snap.lastActionLabel,
+          snap.isStreamingActive,
+          snap.isHidden,
+          snap.title ?? '',
+          snap.url ?? '',
+        ].join('|');
+
+        if (!force && sig === lastEmittedSignature) return;
+        lastEmittedSignature = sig;
+
+        onStateChange?.(snap);
+        transport.send({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
       }
 
-      function closeRetiringPort() {
-        clearTimer(retiringPortTimer);
-        retiringPortTimer = null;
-        if (retiringPort) {
-          const stale = retiringPort;
-          retiringPort = null;
-          try {
-            stale.disconnect?.();
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      function sendPortMessage(msg) {
-        if (!isExtensionContextValid()) {
-          handleContextInvalidated();
-          return false;
-        }
-        if (!port && started && !isConnectingPort) {
-          connectPort();
-        }
-        if (!port || typeof port.postMessage !== 'function') return false;
-        try {
-          port.postMessage(msg);
-          return true;
-        } catch (err) {
-          port = null;
-          if (!isExtensionContextValid() || String(err?.message || '').includes('context invalidated')) {
-            handleContextInvalidated();
-          }
-          return false;
-        }
-      }
-
-      function handlePortMessage(msg) {
-        if (!msg || typeof msg !== 'object') return;
-        // Once the new Port receives any inbound traffic from SW, safely retire the rotated previous Port
-        if (retiringPort) {
-          closeRetiringPort();
-        }
-        if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
-          scanNow();
-        } else if (msg.type === MSG_TYPES.PONG) {
-          // Handshake confirmation for port rotation
-        } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
-          resetBreaker();
-        } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-          const next = typeof msg.enabled === 'boolean' ? msg.enabled : null;
-          setTabOverride(next);
-        }
-      }
-
-      function disconnectPort() {
-        clearTimer(portRotateTimer);
-        portRotateTimer = null;
-        clearTimer(portReconnectTimer);
-        portReconnectTimer = null;
-        closeRetiringPort();
-        if (port) {
-          const toClose = port;
-          port = null;
-          try {
-            toClose.disconnect?.();
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      function schedulePortReconnect() {
-        if (!started || port !== null || portReconnectTimer !== null) return;
-        if (!isExtensionContextValid()) {
-          handleContextInvalidated();
-          return;
-        }
-        portReconnectTimer = setTimer(() => {
-          portReconnectTimer = null;
-          if (!isExtensionContextValid()) {
-            handleContextInvalidated();
-            return;
-          }
-          if (started && !port) {
-            connectPort();
-          }
-        }, PORT_RECONNECT_DELAY_MS);
-      }
-
-      function connectPort() {
-        if (isConnectingPort) return;
-        if (!isExtensionContextValid()) {
-          handleContextInvalidated();
-          return;
-        }
-        clearTimer(portRotateTimer);
-        portRotateTimer = null;
-        clearTimer(portReconnectTimer);
-        portReconnectTimer = null;
-
-        const prevPort = port;
-        if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') {
-          disconnectPort();
-          return;
-        }
-
-        isConnectingPort = true;
-        try {
-          const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
-          if (!nextPort) {
-            isConnectingPort = false;
-            return;
-          }
-          port = nextPort;
-
-          // Defer disconnecting prevPort until SW acknowledges nextPort (or grace timeout)
-          // so Mojo IPC CloseMessagePort can never arrive at SW before OpenChannelToExtension!
-          if (prevPort && prevPort !== nextPort) {
-            closeRetiringPort();
-            retiringPort = prevPort;
-            retiringPortTimer = setTimer(closeRetiringPort, PORT_RETIRING_GRACE_MS);
-          }
-
-          if (port.onMessage && typeof port.onMessage.addListener === 'function') {
-            port.onMessage.addListener(handlePortMessage);
-          }
-          if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
-            port.onDisconnect.addListener(() => {
-              if (port === nextPort) {
-                port = null;
-                if (!isExtensionContextValid()) {
-                  handleContextInvalidated();
-                  return;
-                }
-                if (started) {
-                  schedulePortReconnect();
-                }
-              }
-            });
-          }
-          isConnectingPort = false;
-
-          sendPortMessage({
-            type: MSG_TYPES.TAB_READY,
-            payload: getStateSnapshot(),
-          });
-          sendPortMessage({ type: MSG_TYPES.PING });
-
-          portRotateTimer = setTimer(() => {
-            if (started) connectPort();
-          }, PORT_ROTATE_INTERVAL_MS);
-        } catch (err) {
-          isConnectingPort = false;
-          port = null;
-          if (!isExtensionContextValid() || String(err?.message || '').includes('context invalidated')) {
-            handleContextInvalidated();
-            return;
-          }
-          if (started) {
-            schedulePortReconnect();
-          }
-        }
-      }
-
-      function releaseWebLock() {
-        if (typeof releaseWebLockFn === 'function') {
-          const release = releaseWebLockFn;
-          releaseWebLockFn = null;
-          webLockAcquired = false;
-          release();
-        }
-      }
-
-      async function acquireWebLock() {
-        if (webLockAcquired || !shouldHoldKeepaliveLock()) return;
-        if (!nav?.locks || typeof nav.locks.request !== 'function') return;
-        webLockAcquired = true;
-        try {
-          await nav.locks.request(
-            `gwap-keepalive-${tabState.sessionId}`,
-            () =>
-              new Promise((resolve) => {
-                releaseWebLockFn = resolve;
-                if (!shouldHoldKeepaliveLock()) {
-                  releaseWebLockFn = null;
-                  resolve();
-                }
-              }),
-          );
-        } catch {
-          // ignore restricted lock contexts
-        }
-        webLockAcquired = false;
-        releaseWebLockFn = null;
-      }
-
-      function syncKeepaliveLockState() {
-        if (shouldHoldKeepaliveLock()) {
-          void acquireWebLock();
-        } else {
-          releaseWebLock();
-        }
+      function syncKeepaliveState() {
+        transport.setKeepaliveDesired(shouldHoldKeepalive(), tabState.sessionId);
       }
 
       function captureInitialHistoricalChips() {
@@ -2306,14 +2516,13 @@
         tabState.lastResponseLength = 0;
         tabState.isStreamingActive = false;
         tabState.hasLiveSessionActivity = false;
-        // Reset per-conversation breakers on SPA chat switch so a new chat is never permanently bricked
         if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
           tabState.breakerState = BREAKER_STATES.CLOSED;
           tabState.breakerReason = '';
         }
         captureInitialHistoricalChips();
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
       }
 
       function scheduleDebouncedScan() {
@@ -2322,7 +2531,7 @@
         const now = getNow();
         if (doc?.hidden === true && now - lastHiddenScheduleSentAt >= DEBOUNCE_MS) {
           lastHiddenScheduleSentAt = now;
-          sendPortMessage({
+          transport.send({
             type: MSG_TYPES.SCHEDULE_TICK,
             delayMs: DEBOUNCE_MS,
             sessionId: tabState.sessionId,
@@ -2337,163 +2546,28 @@
         }, DEBOUNCE_MS);
       }
 
-      function handleMutations(mutations) {
-        if (!started) return;
-        let hasContentMutation = false;
-        let userSubmittedPrompt = false;
-
-        if (Array.isArray(mutations)) {
-          for (let i = 0; i < mutations.length; i++) {
-            const m = mutations[i];
-            if (!m) continue;
-
-            if (m.addedNodes && m.addedNodes.length > 0) {
-              for (let j = 0; j < m.addedNodes.length; j++) {
-                const added = m.addedNodes[j];
-                if (added && added.nodeType === 1) {
-                  if (containsUserQueryElement(added)) {
-                    userSubmittedPrompt = true;
-                  }
-                  if (!isExcludedOrHudTarget(added)) {
-                    hasContentMutation = true;
-                    attachShadowObserversRecursive(added);
-                  }
-                } else if (added && added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
-                  hasContentMutation = true;
-                }
-              }
-            }
-
-            if (m.target && !isExcludedOrHudTarget(m.target)) {
-              hasContentMutation = true;
-              if (m.target.nodeType === 1 && m.target.shadowRoot) {
-                attachShadowObserversRecursive(m.target);
-              }
-            }
-          }
-        } else {
-          hasContentMutation = true;
-        }
-
-        if (userSubmittedPrompt) {
-          notifyUserPromptSubmitted();
-        }
-
-        if (!hasContentMutation && !userSubmittedPrompt) return;
-
-        tabState.lastDomMutationAt = getNow();
-        tabState.hasLiveSessionActivity = true;
-
-        if (location?.pathname && location.pathname !== tabState.routePath) {
-          handleRouteTransition(location.pathname);
-        }
-        scheduleDebouncedScan();
-      }
-
-      function getMutationObserverCtor() {
-        return win?.MutationObserver || globalThis.MutationObserver || null;
-      }
-
-      function ensureSharedObserver() {
-        if (sharedObserver) return sharedObserver;
-        const ObserverCtor = getMutationObserverCtor();
-        if (!ObserverCtor) return null;
-        sharedObserver = new ObserverCtor(handleMutations);
-        return sharedObserver;
-      }
-
-      function attachObserverToTarget(target) {
-        const obs = ensureSharedObserver();
-        if (!obs || !target) return null;
-        try {
-          obs.observe(target, OBSERVER_OPTIONS);
-          return obs;
-        } catch {
-          return null;
-        }
-      }
-
-      function attachShadowObserversRecursive(root) {
-        if (!root) return;
-        const stack = [root];
-
-        while (stack.length > 0) {
-          const node = stack.pop();
-          if (!node) continue;
-
-          if (node.nodeType === 1) {
-            // Prune excluded subtrees (sidebar, input box, code blocks, HUD) so typing/ripples never starve settleWindowMs
-            if (isExcludedSubtreeNode(node)) continue;
-            if (node.shadowRoot && !tabState.observedShadowRoots.has(node.shadowRoot)) {
-              tabState.observedShadowRoots.add(node.shadowRoot);
-              attachObserverToTarget(node.shadowRoot);
-              stack.push(node.shadowRoot);
-            }
-          }
-
-          const children = node.children || node.childNodes;
-          if (children && children.length > 0) {
-            for (let i = children.length - 1; i >= 0; i--) {
-              const child = children[i];
-              if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-                stack.push(child);
-              }
-            }
-          }
-        }
-      }
-
       function scheduleDeferTick(delayMs, reason) {
-        const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
-        sendPortMessage({
+        const safeDelay =
+          Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
+        transport.send({
           type: MSG_TYPES.SCHEDULE_TICK,
           delayMs: safeDelay,
           sessionId: tabState.sessionId,
           reason,
         });
 
-        if (deferTimer !== null) {
-          clearTimer(deferTimer);
-          deferTimer = null;
-        }
+        clearTimer(deferTimer);
         deferTimer = setTimer(() => {
           deferTimer = null;
           if (started) scanNow();
         }, safeDelay);
       }
 
-      function hasNewBlockingModalOpened(root) {
-        if (!root) return false;
-        const stack = [root];
-        while (stack.length > 0) {
-          const node = stack.pop();
-          if (!node) continue;
-          if (node.nodeType === 1) {
-            if (isExcludedSubtreeNode(node)) continue;
-            if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
-              return true;
-            }
-            if (node.shadowRoot) stack.push(node.shadowRoot);
-          }
-          const children = node.children || node.childNodes;
-          if (children && children.length > 0) {
-            for (let i = children.length - 1; i >= 0; i--) {
-              const child = children[i];
-              if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-                stack.push(child);
-              }
-            }
-          }
-        }
-        return false;
-      }
-
       function scanNow() {
         clearTimer(deferTimer);
         deferTimer = null;
 
-        if (!isExtensionContextValid()) {
-          handleContextInvalidated();
+        if (!transport.ensureConnected() && contextInvalidated) {
           return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
         }
 
@@ -2501,16 +2575,7 @@
           handleRouteTransition(location.pathname);
         }
 
-        if (!port && started && !isConnectingPort) {
-          connectPort();
-        }
-
-        if (!isEffectiveEnabled()) {
-          return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
-        }
-
-        // Do NOT spam emitState() / storage.session writes on every WAKE_TICK while already tripped
-        if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
+        if (!isEffectiveEnabled() || tabState.breakerState !== BREAKER_STATES.CLOSED) {
           return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
         }
 
@@ -2519,26 +2584,27 @@
           return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
         }
 
-        if (isStreamingIndicatorPresent(root)) {
+        const streamingPresent = isStreamingIndicatorPresent(root);
+        if (streamingPresent) {
           tabState.isStreamingActive = true;
           tabState.hasLiveSessionActivity = true;
         }
 
         const nowMs = getNow();
-        const actions = selectBestActions(root, policy, tabState, nowMs);
+        const initialBlockingModal = findTopmostBlockingModal(root);
+        const actions = selectBestActions(root, policy, tabState, nowMs, null, initialBlockingModal);
         if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
           scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
           return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
         }
-        const hadBlockingModalAtStart = hasNewBlockingModalOpened(root);
 
+        const hadBlockingModalAtStart = Boolean(initialBlockingModal);
         let executed = 0;
         let deferred = 0;
         let tripped = false;
 
         for (let i = 0; i < actions.length; i++) {
-          // If an earlier synchronous click in this batch opened a new blocking modal, stop batch immediately
-          if (executed > 0 && !hadBlockingModalAtStart && hasNewBlockingModalOpened(root)) {
+          if (executed > 0 && !hadBlockingModalAtStart && Boolean(findTopmostBlockingModal(root))) {
             break;
           }
 
@@ -2551,14 +2617,12 @@
             nowMs: getNow(),
           });
 
-          if (evalResult.decision === 'BLOCKED_BREAKER') {
-            break;
-          }
+          if (evalResult.decision === 'BLOCKED_BREAKER') break;
 
           if (evalResult.decision === 'TRIPPED') {
             tripped = true;
-            syncKeepaliveLockState();
-            emitState();
+            syncKeepaliveState();
+            emitState({ force: true });
             break;
           }
 
@@ -2576,31 +2640,27 @@
             executed += 1;
 
             const isHiddenTab = doc?.hidden === true;
-            const candidateInsideModal = Boolean(findAncestorAcrossShadow(candidate.button, isBlockingModalElement));
+            const candidateInsideModal = Boolean(
+              findAncestorAcrossShadow(candidate.button, isBlockingModalElement),
+            );
             let handle = null;
             handle = dispatchHumanClickSequence(candidate.clickTarget, candidate.button, {
               delayMs: isHiddenTab ? 0 : policy.clickDelayMs,
               syncWhenZero: isHiddenTab,
-              // Re-verify button label, visibility, breaker state, modal backdrop, and safe context after foreground 180ms delay!
               shouldAbort: () => {
-                if (handle !== null) {
-                  pendingClickTimers.delete(handle);
-                }
+                if (handle !== null) pendingClickTimers.delete(handle);
                 if (!started || !isEffectiveEnabled()) return true;
                 if (tabState.breakerState !== BREAKER_STATES.CLOSED) return true;
-                const liveLabel = extractCleanButtonLabel(candidate.button);
-                if (liveLabel !== candidate.label) return true;
+                if (extractCleanButtonLabel(candidate.button) !== candidate.label) return true;
                 if (!isElementVisibleAndEnabled(candidate.button)) return true;
                 if (!isSafeActionContext(candidate.button, candidate, tabState.routePath)) return true;
-                if (!candidateInsideModal && hasNewBlockingModalOpened(doc?.body)) return true;
+                if (!candidateInsideModal && Boolean(findTopmostBlockingModal(doc?.body))) return true;
                 return false;
               },
               timerApi,
               win,
               onDispatched: () => {
-                if (handle !== null) {
-                  pendingClickTimers.delete(handle);
-                }
+                if (handle !== null) pendingClickTimers.delete(handle);
                 tabState.clickedCooldownMap.set(candidate.button, getNow());
                 tabState.approvedCount += 1;
                 tabState.lastActionLabel = candidate.label;
@@ -2612,17 +2672,15 @@
                     evalResult.responseLength,
                   );
                 }
-                emitState();
+                emitState({ force: true });
               },
             });
             if (handle !== null) {
               pendingClickTimers.add(handle);
             }
 
-            // Never chain a low-tier CONTINUE_STREAM click in the same synchronous scan tick right after an approval/task click
             if (candidate.tier !== ACTION_TIERS.CONTINUE_STREAM && actions.length > 1) {
-              const nextTier = actions[i + 1]?.tier;
-              if (nextTier === ACTION_TIERS.CONTINUE_STREAM) {
+              if (actions[i + 1]?.tier === ACTION_TIERS.CONTINUE_STREAM) {
                 break;
               }
             }
@@ -2638,36 +2696,19 @@
         tabState.routePath = location?.pathname || tabState.routePath;
 
         captureInitialHistoricalChips();
-        syncKeepaliveLockState();
-        connectPort();
-
-        if (doc?.body) {
-          attachObserverToTarget(doc.body);
-          attachShadowObserversRecursive(doc.body);
-        }
-
-        emitState();
+        transport.start(tabState.sessionId, shouldHoldKeepalive());
+        domMonitor.start(doc?.body);
+        emitState({ force: true });
         scanNow();
       }
 
       function stop() {
         if (!started) return;
         started = false;
-
         cancelPendingActionTimers();
-        releaseWebLock();
-
-        if (sharedObserver) {
-          try {
-            sharedObserver.disconnect?.();
-          } catch {
-            // ignore
-          }
-          sharedObserver = null;
-        }
+        domMonitor.stop();
         tabState.observedShadowRoots = new WeakSet();
-
-        disconnectPort();
+        transport.stop();
       }
 
       function updatePolicy(nextPolicy) {
@@ -2675,23 +2716,18 @@
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
         if (started && isEffectiveEnabled()) scanNow();
       }
 
       function setTabOverride(enabledOrNull) {
-        let normalized = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
-        // Normalize back to null when matching globalEnabled so globalEnabled=false kill-switch is never locked out
-        if (normalized === true && policy.globalEnabled === true) {
-          normalized = null;
-        }
-        tabState.tabEnabledOverride = normalized;
+        tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
         if (started && isEffectiveEnabled()) scanNow();
       }
 
@@ -2699,14 +2735,14 @@
         const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
         const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
         policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
-        emitState();
+        emitState({ force: true });
         return nextTier;
       }
 
       function resetBreaker() {
         resetTabBreaker(tabState);
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
         if (started && isEffectiveEnabled()) scanNow();
       }
 
@@ -2723,8 +2759,8 @@
           tabState.breakerState = BREAKER_STATES.CLOSED;
           tabState.breakerReason = '';
         }
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
       }
 
       function handleRuntimeMessage(msg, _sender, sendResponse) {
@@ -2735,8 +2771,7 @@
           return false;
         }
         if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-          const next = typeof msg.enabled === 'boolean' ? msg.enabled : null;
-          setTabOverride(next);
+          setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
           sendResponse?.({ ok: true });
           return false;
         }
@@ -2762,7 +2797,7 @@
   })();
 
   // --- src/content/hud.mjs ---
-  const __gwap_m7_hud = (() => {
+  const __gwap_m10_hud = (() => {
     const { BREAKER_STATES } = __gwap_m0_contracts;
 
     const HUD_HOST_ID = 'gwap-hud-host';
@@ -3225,8 +3260,8 @@
   (() => {
     const { MSG_TYPES, STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
     const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
-    const { createContentAutoPilot } = __gwap_m6_engine;
-    const { createInPageHud } = __gwap_m7_hud;
+    const { createContentAutoPilot } = __gwap_m9_engine;
+    const { createInPageHud } = __gwap_m10_hud;
 
     function bootContentScript(globalEnv = globalThis) {
       const { window: win, document: doc, chrome, navigator: nav, location } = globalEnv;

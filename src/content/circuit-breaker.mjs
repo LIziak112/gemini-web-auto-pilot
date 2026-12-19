@@ -1,11 +1,13 @@
 import { ACTION_TIERS, BREAKER_STATES } from '../shared/contracts.mjs';
 import {
+  WALK_ACTIONS,
   extractFullTextDeep,
   getClassStr,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
+  walkShadowTree,
 } from '../shared/dom-walker.mjs';
-import { detectQuotaOrFatalError } from '../shared/matcher.mjs';
+import { detectQuotaOrFatalError } from '../shared/rules.mjs';
 
 const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
 
@@ -27,12 +29,12 @@ const STREAMING_SCAN_SKIP_TAGS = new Set([
 
 const MAX_RECENT_FINGERPRINTS = 6;
 const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
+const ENCLOSED_QUOTATION_REGEX = /^(?:["'“”‘’「」『』]).*(?:["'“”‘’「」『』])[.。!！]?$/s;
 
 export function computeTextFingerprint(text) {
   const norm = String(text ?? '').replace(/\s+/g, ' ').trim();
   if (!norm) return '';
 
-  // Deterministic FNV-1a 32-bit hash
   let hash = 0x811c9dc5;
   for (let i = 0; i < norm.length; i++) {
     hash ^= norm.charCodeAt(i);
@@ -42,7 +44,6 @@ export function computeTextFingerprint(text) {
 }
 
 export function computeCanonicalFingerprint(text) {
-  // Strip trailing punctuation, symbols, and whitespace jitter so minor "." / "…" drift cannot bypass loop detection
   const core = String(text ?? '')
     .toLowerCase()
     .replace(/[\p{P}\p{S}\s]+/gu, ' ')
@@ -52,7 +53,7 @@ export function computeCanonicalFingerprint(text) {
   return computeTextFingerprint(tail);
 }
 
-function isStopOrStreamingElement(el) {
+export function isStopOrStreamingElement(el) {
   if (!el || el.nodeType !== 1) return false;
   if (typeof el.getAttribute === 'function') {
     const aria = (el.getAttribute('aria-label') || '').trim();
@@ -71,114 +72,68 @@ function isStopOrStreamingElement(el) {
 
 export function isStreamingIndicatorPresent(root) {
   if (!root) return false;
-  const stack = [root];
+  let present = false;
 
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-        continue;
-      }
-      if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
-        return true;
-      }
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
-      }
+  walkShadowTree(root, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    const tag = (node.tagName || '').toUpperCase();
+    if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
+      return WALK_ACTIONS.SKIP_SUBTREE;
     }
-
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
+    if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
+      present = true;
+      return WALK_ACTIONS.STOP;
     }
-  }
+    return WALK_ACTIONS.CONTINUE;
+  });
 
-  return false;
+  return present;
 }
 
-function findLatestResponseElement(root) {
+export function findLatestResponseElement(root) {
   if (!root) return null;
   let lastModelResponse = null;
   let lastFallbackMsg = null;
-  const stack = [root];
 
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
+  walkShadowTree(root, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
 
-    if (node.nodeType === 1) {
-      if (isExcludedSubtreeNode(node)) continue;
-
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'USER-QUERY') {
-        continue;
-      }
-      if (tag === 'MODEL-RESPONSE') {
-        lastModelResponse = node;
-        // Do not descend into nested data-message-id children to overwrite the enclosing <model-response>
-        continue;
-      }
-      const hasMsgId =
-        typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'));
-      if (hasMsgId) {
-        lastFallbackMsg = node;
-      }
-
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
-      }
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'USER-QUERY') return WALK_ACTIONS.SKIP_SUBTREE;
+    if (tag === 'MODEL-RESPONSE') {
+      lastModelResponse = node;
+      return WALK_ACTIONS.SKIP_SUBTREE;
     }
-
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
+    if (typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'))) {
+      lastFallbackMsg = node;
     }
-  }
+    return WALK_ACTIONS.CONTINUE;
+  });
 
   return lastModelResponse || lastFallbackMsg;
 }
 
-function hasCodeBlockChildDeep(container) {
+function hasCodeOrBlockquoteDeep(container) {
   if (!container) return false;
-  const stack = [container];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'CODE-BLOCK' || tag === 'PRE' || tag === 'CODE') return true;
-      if (node.shadowRoot) stack.push(node.shadowRoot);
+  let found = false;
+  walkShadowTree(container, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    const tag = (node.tagName || '').toUpperCase();
+    if (tag === 'CODE-BLOCK' || tag === 'PRE' || tag === 'CODE' || tag === 'BLOCKQUOTE') {
+      found = true;
+      return WALK_ACTIONS.STOP;
     }
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
-    }
-  }
-  return false;
+    return WALK_ACTIONS.CONTINUE;
+  });
+  return found;
 }
 
-function extractLatestResponseSnapshot(root, { excludeCode = false } = {}) {
-  const lastResponseEl = findLatestResponseElement(root);
-  if (!lastResponseEl) return { tail: '', fullLength: 0 };
-  const norm = extractFullTextDeep(lastResponseEl, { excludeCode });
+export function extractLatestResponseSnapshot(root, { excludeCode = false, latestResponseEl = undefined } = {}) {
+  const targetEl =
+    latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+  if (!targetEl) return { tail: '', fullLength: 0 };
+  const norm = extractFullTextDeep(targetEl, { excludeCode });
   return {
     tail: norm.length > 2000 ? norm.slice(-2000) : norm,
     fullLength: norm.length,
@@ -189,55 +144,43 @@ export function extractLatestResponseText(root, { excludeCode = false } = {}) {
   return extractLatestResponseSnapshot(root, { excludeCode }).tail;
 }
 
-export function extractSystemQuotaCandidateText(root) {
+export function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
   if (!root) return '';
   const segments = [];
-  const stack = [root];
 
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
+  walkShadowTree(root, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+    const tag = (node.tagName || '').toUpperCase();
+    const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+    const cls = getClassStr(node);
 
-    if (node.nodeType === 1) {
-      if (isExcludedSubtreeNode(node)) continue;
-      const tag = (node.tagName || '').toUpperCase();
-      const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-      const cls = getClassStr(node);
-
-      if (
-        role === 'alert' ||
-        tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-        cls.includes('error-banner') ||
-        cls.includes('quota-banner') ||
-        cls.includes('rate-limit')
-      ) {
-        if (isElementVisibleAndEnabled(node)) {
-          segments.push(extractFullTextDeep(node, { excludeCode: true }));
-        }
-        continue;
+    if (
+      role === 'alert' ||
+      tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+      cls.includes('error-banner') ||
+      cls.includes('quota-banner') ||
+      cls.includes('rate-limit')
+    ) {
+      if (isElementVisibleAndEnabled(node)) {
+        segments.push(extractFullTextDeep(node, { excludeCode: true }));
       }
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
-      }
+      return WALK_ACTIONS.SKIP_SUBTREE;
     }
+    return WALK_ACTIONS.CONTINUE;
+  });
 
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
-    }
-  }
-
-  // Fallback: Gemini sometimes renders quota errors inside a short plain-text <model-response> bubble without role="alert".
-  // Only scan it when it contains NO code blocks and is concise (< 320 chars), preventing code discussions from false-tripping!
-  const lastResponseEl = findLatestResponseElement(root);
-  if (lastResponseEl && !hasCodeBlockChildDeep(lastResponseEl)) {
-    const prose = extractFullTextDeep(lastResponseEl, { excludeCode: true });
-    if (prose && prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS) {
+  // Fallback for inline Gemini system quota responses rendered without role="alert":
+  // Excludes code blocks, blockquotes, and pure quoted translation literals ("...") so user translation tasks never false-trip!
+  const lastResp =
+    latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
+  if (lastResp && !hasCodeOrBlockquoteDeep(lastResp)) {
+    const prose = extractFullTextDeep(lastResp, { excludeCode: true, excludeBlockquotes: true });
+    if (
+      prose &&
+      prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS &&
+      !ENCLOSED_QUOTATION_REGEX.test(prose)
+    ) {
       segments.push(prose);
     }
   }
@@ -268,17 +211,25 @@ export function evaluateCandidateWithBreaker({
   policyConfig,
   tabState,
   nowMs = Date.now(),
+  scanSnapshot = null,
 }) {
   if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
     return { decision: 'BLOCKED_BREAKER', reason: tabState.breakerReason };
   }
 
-  const quotaCandidateText = extractSystemQuotaCandidateText(root);
+  const quotaCandidateText =
+    scanSnapshot && typeof scanSnapshot.quotaCandidateText === 'string'
+      ? scanSnapshot.quotaCandidateText
+      : extractSystemQuotaCandidateText(root);
   const matchedQuotaPhrase = detectQuotaOrFatalError(quotaCandidateText);
   if (matchedQuotaPhrase) {
     tabState.breakerState = BREAKER_STATES.TRIPPED_QUOTA;
     tabState.breakerReason = matchedQuotaPhrase;
-    return { decision: 'TRIPPED', state: BREAKER_STATES.TRIPPED_QUOTA, reason: matchedQuotaPhrase };
+    return {
+      decision: 'TRIPPED',
+      state: BREAKER_STATES.TRIPPED_QUOTA,
+      reason: matchedQuotaPhrase,
+    };
   }
 
   if (
@@ -290,7 +241,12 @@ export function evaluateCandidateWithBreaker({
   }
 
   if (candidate?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-    if (isStreamingIndicatorPresent(root)) {
+    const streamingActive =
+      scanSnapshot && typeof scanSnapshot.isStreaming === 'boolean'
+        ? scanSnapshot.isStreaming
+        : isStreamingIndicatorPresent(root);
+
+    if (streamingActive) {
       return {
         decision: 'DEFER',
         delayMs: policyConfig.settleWindowMs,
@@ -317,7 +273,11 @@ export function evaluateCandidateWithBreaker({
       };
     }
 
-    const snap = extractLatestResponseSnapshot(root);
+    const snap =
+      scanSnapshot?.latestResponseSnapshot ??
+      extractLatestResponseSnapshot(root, {
+        latestResponseEl: scanSnapshot?.latestResponseEl,
+      });
     const latestProse = snap.tail;
     const exactFp = computeTextFingerprint(latestProse);
     const canonicalFp = computeCanonicalFingerprint(latestProse);
@@ -335,9 +295,7 @@ export function evaluateCandidateWithBreaker({
         (canonicalFp === tabState.lastResponseFingerprint || recentList.includes(canonicalFp));
       const prevLen = Number(tabState.lastResponseLength || 0);
       const isTrivialDelta =
-        tabState.consecutiveContinues >= 2 &&
-        prevLen > 0 &&
-        Math.abs(currentLen - prevLen) < 8;
+        tabState.consecutiveContinues >= 2 && prevLen > 0 && Math.abs(currentLen - prevLen) < 8;
 
       if (matchesPrevExact || matchesPrevCanonical || isTrivialDelta) {
         tabState.breakerState = BREAKER_STATES.TRIPPED_STAGNANT;

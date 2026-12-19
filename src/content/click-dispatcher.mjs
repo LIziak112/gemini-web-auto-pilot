@@ -1,9 +1,11 @@
 import { isDisabledElement } from '../shared/dom-walker.mjs';
 
-/**
- * Framework-compatible human-like click sequence dispatcher.
- * Strictly CSP Trusted-Types safe (no raw HTML injection or dynamic code execution).
- */
+const POINTER_MOUSE_SEQUENCE = Object.freeze([
+  { type: 'pointerdown', isPointer: true },
+  { type: 'mousedown', isPointer: false },
+  { type: 'pointerup', isPointer: true },
+  { type: 'mouseup', isPointer: false },
+]);
 
 function computeClickCenter(clickTarget) {
   if (!clickTarget || typeof clickTarget.getBoundingClientRect !== 'function') {
@@ -61,6 +63,16 @@ function createSyntheticEvent(win, type, { isPointer, clientX, clientY }) {
   return { type, ...baseInit };
 }
 
+function isTargetLiveAndEnabled(sourceButton, clickTarget) {
+  if (!sourceButton || !clickTarget) return false;
+  return !(
+    sourceButton.isConnected === false ||
+    isDisabledElement(sourceButton) ||
+    clickTarget.isConnected === false ||
+    isDisabledElement(clickTarget)
+  );
+}
+
 export function dispatchHumanClickSequence(
   clickTarget,
   sourceButton,
@@ -75,15 +87,7 @@ export function dispatchHumanClickSequence(
 ) {
   const executeClick = () => {
     if (typeof shouldAbort === 'function' && shouldAbort()) return;
-    if (!sourceButton || !clickTarget) return;
-    if (
-      sourceButton.isConnected === false ||
-      isDisabledElement(sourceButton) ||
-      clickTarget.isConnected === false ||
-      isDisabledElement(clickTarget)
-    ) {
-      return;
-    }
+    if (!isTargetLiveAndEnabled(sourceButton, clickTarget)) return;
 
     try {
       clickTarget.focus?.({ preventScroll: true });
@@ -93,15 +97,10 @@ export function dispatchHumanClickSequence(
     const { clientX, clientY } = computeClickCenter(clickTarget);
 
     if (typeof clickTarget.dispatchEvent === 'function') {
-      const sequence = [
-        { type: 'pointerdown', isPointer: true },
-        { type: 'mousedown', isPointer: false },
-        { type: 'pointerup', isPointer: true },
-        { type: 'mouseup', isPointer: false },
-      ];
-      for (let i = 0; i < sequence.length; i++) {
-        const evt = createSyntheticEvent(win, sequence[i].type, {
-          isPointer: sequence[i].isPointer,
+      for (let i = 0; i < POINTER_MOUSE_SEQUENCE.length; i++) {
+        const spec = POINTER_MOUSE_SEQUENCE[i];
+        const evt = createSyntheticEvent(win, spec.type, {
+          isPointer: spec.isPointer,
           clientX,
           clientY,
         });
@@ -109,13 +108,14 @@ export function dispatchHumanClickSequence(
       }
     }
 
+    // Re-check liveness in case a pointerdown/mouseup handler detached or disabled the button mid-sequence
+    if (!isTargetLiveAndEnabled(sourceButton, clickTarget)) return;
+
     if (typeof clickTarget.click === 'function') {
       clickTarget.click();
     }
 
-    if (typeof onDispatched === 'function') {
-      onDispatched({ clickTarget, sourceButton });
-    }
+    onDispatched?.({ clickTarget, sourceButton });
   };
 
   const effectiveDelay = Number.isFinite(delayMs) && delayMs > 0 ? delayMs : 0;

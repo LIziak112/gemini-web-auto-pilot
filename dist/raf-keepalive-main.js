@@ -5,18 +5,14 @@
   (() => {
     /**
      * MAIN-world background rAF unfreezer for Gemini Web (Angular / Lit / Material Web).
-     * Chromium pauses window.requestAnimationFrame (0 FPS) when document.hidden === true,
-     * stalling Angular dialog/card hydration until the user focuses the tab.
      *
      * Key invariants:
-     * 1. Captures native unpatched setTimeout/clearTimeout at document_start BEFORE Angular Zone.js loads,
-     *    preventing extra Zone.js macrotask registration.
-     * 2. Issues positive 32-bit integer virtual handles (0x40000000+) satisfying HTML `unsigned long > 0`.
-     * 3. Coalesces hidden callbacks per frame batch (32ms) and checks per-callback cancellation inside the loop
-     *    so same-frame `cancelAnimationFrame(id2)` called from `cb1` works per WHATWG HTML spec.
-     * 4. Migrates in-flight foreground rAF callbacks when transitioning `visible -> hidden` so already-queued
-     *    frames never freeze, and enforces monotonic frame timestamps across `hidden <-> visible` transitions.
-     * 5. Uses non-enumerable Symbol marker with native function names (`requestAnimationFrame` / `cancelAnimationFrame`).
+     * 1. Captures unpatched setTimeout/clearTimeout at document_start BEFORE Angular Zone.js loads.
+     * 2. Fast-paths straight to native `origRaf` with zero wrapper allocations when the extension is paused
+     *    (`documentElement.dataset.gwapActive === '0'`) and no hidden migration frames are in flight.
+     * 3. Eliminates per-frame `{ nativeId, callback }` wrapper object allocations via flat parallel Maps.
+     * 4. Preserves HTML `unsigned long > 0` handles, same-frame `cancelAnimationFrame`, `visible -> hidden`
+     *    in-flight frame rescue, and monotonic timestamps across `hidden <-> visible` transitions.
      */
     function installMainWorldRafKeepalive(win = globalThis.window, doc = globalThis.document) {
       const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v2__');
@@ -47,10 +43,11 @@
       let lastTimestamp = 0;
       let hiddenBatchTimer = null;
 
-      // Map<virtualId, callback>
       const pendingHidden = new Map();
-      // Map<virtualId, { nativeId: number, callback: Function }>
-      const pendingForeground = new Map();
+      const fgCallbacks = new Map();
+      const fgNativeIds = new Map();
+
+      const isExtensionExplicitlyPaused = () => doc.documentElement?.dataset?.gwapActive === '0';
 
       const monotonicNow = (candidateTs) => {
         const raw = Number.isFinite(candidateTs)
@@ -79,18 +76,24 @@
       };
 
       const scheduleForegroundNative = (vid, callback) => {
+        fgCallbacks.set(vid, callback);
         const nativeId = origRaf.call(win, (nativeTs) => {
-          if (!pendingForeground.delete(vid)) return;
-          invokeFrameCallback(callback, monotonicNow(nativeTs));
+          const fn = fgCallbacks.get(vid);
+          if (!fn) return;
+          fgCallbacks.delete(vid);
+          fgNativeIds.delete(vid);
+          invokeFrameCallback(fn, monotonicNow(nativeTs));
         });
-        pendingForeground.set(vid, { nativeId, callback });
+        // Guard against synchronous mock origRaf invocation that already cleared vid
+        if (fgCallbacks.has(vid)) {
+          fgNativeIds.set(vid, nativeId);
+        }
       };
 
       const flushHiddenBatch = () => {
         hiddenBatchTimer = null;
         if (pendingHidden.size === 0) return;
 
-        // If tab became visible before timer fired, hand pending callbacks back to native vsync rAF
         if (doc.hidden !== true) {
           const snapshotIds = Array.from(pendingHidden.keys());
           for (let i = 0; i < snapshotIds.length; i++) {
@@ -103,15 +106,13 @@
           return;
         }
 
-        // Snapshot ONLY current-frame virtual IDs so newly scheduled rAFs inside callbacks run in the NEXT frame,
-        // while keeping pendingHidden populated so same-frame cancelAnimationFrame(laterId) deletes before invocation!
         const frameIds = Array.from(pendingHidden.keys());
         const frameTs = monotonicNow();
 
         for (let i = 0; i < frameIds.length; i++) {
           const vid = frameIds[i];
           const cb = pendingHidden.get(vid);
-          if (!cb) continue; // Cancelled by an earlier callback in the same frame!
+          if (!cb) continue;
           pendingHidden.delete(vid);
           invokeFrameCallback(cb, frameTs);
         }
@@ -130,18 +131,18 @@
         doc.addEventListener(
           'visibilitychange',
           () => {
-            if (doc.hidden === true && pendingForeground.size > 0) {
-              // Tab just hid: rescue in-flight native rAFs that would otherwise freeze at 0 FPS
-              for (const [vid, entry] of Array.from(pendingForeground.entries())) {
-                pendingForeground.delete(vid);
-                if (typeof origCaf === 'function') {
-                  origCaf.call(win, entry.nativeId);
+            if (doc.hidden === true && fgCallbacks.size > 0 && !isExtensionExplicitlyPaused()) {
+              for (const [vid, callback] of Array.from(fgCallbacks.entries())) {
+                const nativeId = fgNativeIds.get(vid);
+                fgCallbacks.delete(vid);
+                fgNativeIds.delete(vid);
+                if (nativeId !== undefined && typeof origCaf === 'function') {
+                  origCaf.call(win, nativeId);
                 }
-                pendingHidden.set(vid, entry.callback);
+                pendingHidden.set(vid, callback);
               }
               scheduleHiddenBatch();
             } else if (doc.hidden !== true && pendingHidden.size > 0) {
-              // Tab returned to foreground: cancel fallback timer and migrate cleanly to native vsync
               if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
                 origClearTimeout.call(win, hiddenBatchTimer);
                 hiddenBatchTimer = null;
@@ -158,10 +159,22 @@
           if (typeof callback !== 'function') {
             return origRaf.call(win, callback);
           }
+
+          // Zero-overhead native bypass when Auto-Pilot is explicitly paused and no hidden state is active
+          if (
+            isExtensionExplicitlyPaused() &&
+            doc.hidden !== true &&
+            pendingHidden.size === 0 &&
+            fgCallbacks.size === 0 &&
+            lastTimestamp === 0
+          ) {
+            return origRaf.call(win, callback);
+          }
+
           const vid = nextVirtualId;
           nextVirtualId = nextVirtualId >= VIRTUAL_ID_MAX ? VIRTUAL_ID_MIN : nextVirtualId + 1;
 
-          if (doc.hidden === true) {
+          if (doc.hidden === true && !isExtensionExplicitlyPaused()) {
             pendingHidden.set(vid, callback);
             scheduleHiddenBatch();
             return vid;
@@ -175,17 +188,21 @@
       const patchedCaf = {
         cancelAnimationFrame(handle) {
           if (pendingHidden.delete(handle)) {
-            if (pendingHidden.size === 0 && hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
+            if (
+              pendingHidden.size === 0 &&
+              hiddenBatchTimer !== null &&
+              typeof origClearTimeout === 'function'
+            ) {
               origClearTimeout.call(win, hiddenBatchTimer);
               hiddenBatchTimer = null;
             }
             return;
           }
-          const fg = pendingForeground.get(handle);
-          if (fg) {
-            pendingForeground.delete(handle);
-            if (typeof origCaf === 'function') {
-              origCaf.call(win, fg.nativeId);
+          if (fgCallbacks.delete(handle)) {
+            const nativeId = fgNativeIds.get(handle);
+            fgNativeIds.delete(handle);
+            if (nativeId !== undefined && typeof origCaf === 'function') {
+              origCaf.call(win, nativeId);
             }
             return;
           }

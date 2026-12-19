@@ -1,0 +1,345 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+import {
+  ACTION_TIERS,
+  BREAKER_STATES,
+  DEFAULT_POLICY_CONFIG,
+  MSG_TYPES,
+  PORT_NAME_KEEPALIVE,
+  STORAGE_KEY_POLICY,
+  createTabSessionState,
+} from '../src/shared/contracts.mjs';
+import { isElementVisibleAndEnabled } from '../src/shared/dom-walker.mjs';
+import { selectBestActions } from '../src/shared/matcher.mjs';
+import { evaluateCandidateWithBreaker } from '../src/content/circuit-breaker.mjs';
+import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
+import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
+import { initPopup } from '../src/popup/popup.mjs';
+import { bundleEntry } from '../scripts/build.mjs';
+import { createMockDocument } from './e2e/harness-fixture.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function el(doc, tag, attrs = {}, children = []) {
+  const node = doc.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  for (const c of children) {
+    node.appendChild(typeof c === 'string' ? doc.createTextNode(c) : c);
+  }
+  return node;
+}
+
+test('v0.2.0 [Arch-1]: Lexical-closure bundler isolates private top-level symbols and dist/content.js executes end-to-end in VM', async () => {
+  const contentBundle = fs.readFileSync(path.join(ROOT_DIR, 'dist/content.js'), 'utf8');
+  const { doc, win } = createMockDocument('/app/vm-live', false);
+  doc.documentElement = { dataset: {} };
+
+  const connectedPorts = [];
+  const vmTimers = new Map();
+  let nextTid = 1;
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextTid++;
+    vmTimers.set(id, { fn, ms });
+    return id;
+  };
+  const fakeClearTimeout = (id) => {
+    vmTimers.delete(id);
+  };
+
+  const chromeMock = {
+    runtime: {
+      id: 'vm-live-ext',
+      connect: ({ name }) => {
+        const p = {
+          name,
+          posted: [],
+          postMessage(msg) {
+            this.posted.push(msg);
+          },
+          disconnect() {},
+          onMessage: { addListener() {} },
+          onDisconnect: { addListener() {} },
+        };
+        connectedPorts.push(p);
+        return p;
+      },
+      onMessage: { addListener() {}, removeListener() {} },
+    },
+    storage: {
+      local: { get: (_k, cb) => cb?.({}) },
+      onChanged: { addListener() {}, removeListener() {} },
+    },
+  };
+
+  win.chrome = chromeMock;
+  win.document = doc;
+  win.window = win;
+  win.addEventListener = () => {};
+  win.removeEventListener = () => {};
+
+  const sandbox = {
+    window: win,
+    document: doc,
+    chrome: chromeMock,
+    navigator: {},
+    location: win.location,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(contentBundle, sandbox, { filename: 'dist/content.js' });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.ok(win.__GWAP_BOOTED__, 'Compiled dist/content.js must boot cleanly inside VM');
+    assert.equal(connectedPorts.length, 1);
+    assert.equal(doc.documentElement.dataset.gwapActive, '1');
+  } finally {
+    win.__GWAP_BOOTED__?.teardown();
+  }
+
+  assert.equal(doc.documentElement.dataset.gwapActive, '0');
+  assert.equal(vmTimers.size, 0, 'Teardown must leave 0 active timers in VM');
+
+  const swCode = bundleEntry('src/background/service-worker.mjs', { wrapIife: false });
+  assert.ok(swCode.includes('export {'));
+});
+
+test('v0.2.0 [Arch-2]: Web Animations getAnimations() distinguishes frozen background enter-animations from static opacity:0 traps', () => {
+  const { doc, body } = createMockDocument('/app/anim-check', true);
+
+  const staticTrapBtn = el(doc, 'button', {}, ['Always allow']);
+  staticTrapBtn._style.opacity = '0';
+  staticTrapBtn._style.pointerEvents = 'none';
+  staticTrapBtn._style.transitionDuration = '0s';
+  staticTrapBtn._style.animationName = 'none';
+  staticTrapBtn.getAnimations = () => [];
+  body.appendChild(staticTrapBtn);
+
+  assert.equal(
+    isElementVisibleAndEnabled(staticTrapBtn),
+    false,
+    'Hidden tab MUST reject statically hidden opacity:0 element when getAnimations() confirms 0 active animations',
+  );
+
+  const frozenEnterCard = el(doc, 'div', { class: 'tool-confirmation-card' });
+  frozenEnterCard.getAnimations = () => [{ playState: 'running' }];
+  const enteringBtn = el(doc, 'button', {}, ['Always allow']);
+  enteringBtn._style.opacity = '0';
+  enteringBtn._style.pointerEvents = 'none';
+  enteringBtn.getAnimations = () => [];
+  frozenEnterCard.appendChild(enteringBtn);
+  body.appendChild(frozenEnterCard);
+
+  assert.equal(
+    isElementVisibleAndEnabled(enteringBtn),
+    true,
+    'Hidden tab MUST allow frame-0 opacity:0 button inside an ancestor with a running enter animation',
+  );
+});
+
+test('v0.2.0 [Arch-3]: Prose vs Control-Surface isolation prevents destructive essays from blocking Continue or sibling cards, and prevents translated quotes from tripping TRIPPED_QUOTA', () => {
+  const { doc, body, main } = createMockDocument('/app/prose-isolation', false);
+
+  const essayTurn = el(doc, 'model-response', { 'data-message-id': 'turn-sql' }, [
+    el(doc, 'div', { class: 'markdown-main-panel' }, [
+      el(doc, 'p', {}, [
+        'Warning: running DROP DATABASE or permanently delete files will destroy all production records. Are you sure you want to delete old backups first?',
+      ]),
+    ]),
+    el(doc, 'button', {}, ['Continue generating']),
+  ]);
+  main.appendChild(essayTurn);
+
+  const actions = selectBestActions(
+    body,
+    DEFAULT_POLICY_CONFIG,
+    createTabSessionState('/app/prose-isolation'),
+  );
+  assert.equal(
+    actions.length,
+    1,
+    'Technical prose discussing deletion must NOT block Continue generating',
+  );
+  assert.equal(actions[0].label, 'Continue generating');
+  essayTurn.remove();
+
+  const translationTurn = el(doc, 'model-response', { 'data-message-id': 'turn-trans' }, [
+    el(doc, 'blockquote', {}, ['You have reached your daily usage limit. Please try again later.']),
+  ]);
+  main.appendChild(translationTurn);
+  const tabState = createTabSessionState('/app/prose-isolation', 1000);
+  const evalQuoted = evaluateCandidateWithBreaker({
+    root: body,
+    candidate: { tier: ACTION_TIERS.CONTINUE_STREAM },
+    policyConfig: DEFAULT_POLICY_CONFIG,
+    tabState,
+    nowMs: 5000,
+  });
+  assert.equal(
+    evalQuoted.decision,
+    'EXECUTE_NOW',
+    'Blockquote translation must NOT false-trip TRIPPED_QUOTA',
+  );
+  assert.equal(tabState.breakerState, BREAKER_STATES.CLOSED);
+  translationTurn.remove();
+
+  const literalQuoteTurn = el(doc, 'model-response', { 'data-message-id': 'turn-quote' }, [
+    '“您的配额已用尽，请稍后再试。”',
+  ]);
+  main.appendChild(literalQuoteTurn);
+  const evalLiteralQuote = evaluateCandidateWithBreaker({
+    root: body,
+    candidate: { tier: ACTION_TIERS.CONTINUE_STREAM },
+    policyConfig: DEFAULT_POLICY_CONFIG,
+    tabState,
+    nowMs: 5000,
+  });
+  assert.equal(
+    evalLiteralQuote.decision,
+    'EXECUTE_NOW',
+    'Quoted translation literal must NOT false-trip TRIPPED_QUOTA',
+  );
+  assert.equal(tabState.breakerState, BREAKER_STATES.CLOSED);
+});
+
+test('v0.2.0 [Arch-4]: Resuming a single tab while globalEnabled is OFF isolates sibling tabs instead of unpausing all tabs', async () => {
+  const localStore = { [STORAGE_KEY_POLICY]: { globalEnabled: false, approvalTier: 'always' } };
+  const sessionStore = {};
+  const listeners = { onConnect: null, onMessage: null, onStorageChanged: null };
+
+  const chromeApi = {
+    runtime: {
+      id: 'ext-id',
+      onInstalled: { addListener() {}, removeListener() {} },
+      onConnect: {
+        addListener(fn) {
+          listeners.onConnect = fn;
+        },
+        removeListener() {},
+      },
+      onMessage: {
+        addListener(fn) {
+          listeners.onMessage = fn;
+        },
+        removeListener() {},
+      },
+      sendMessage: async (msg) =>
+        new Promise((resolve) => {
+          const isAsync = listeners.onMessage(msg, {}, resolve);
+          if (!isAsync) resolve({ ok: true });
+        }),
+    },
+    tabs: {
+      onRemoved: { addListener() {}, removeListener() {} },
+      query: async () => [
+        { id: 101, url: 'https://gemini.google.com/app/1' },
+        { id: 102, url: 'https://gemini.google.com/app/2' },
+      ],
+      update: async () => {},
+    },
+    storage: {
+      onChanged: {
+        addListener(fn) {
+          listeners.onStorageChanged = fn;
+        },
+        removeListener() {},
+      },
+      local: {
+        get: async () => ({ ...localStore }),
+        set: async (patch) => {
+          Object.assign(localStore, patch);
+          listeners.onStorageChanged?.(
+            { [STORAGE_KEY_POLICY]: { newValue: localStore[STORAGE_KEY_POLICY] } },
+            'local',
+          );
+        },
+      },
+      session: {
+        get: async () => ({ ...sessionStore }),
+        set: async (patch) => Object.assign(sessionStore, patch),
+      },
+    },
+    alarms: { onAlarm: { addListener() {}, removeListener() {} }, create: async () => {} },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+  };
+
+  const sw = initBackgroundServiceWorker({ chromeApi });
+  await sw.ready;
+
+  const posted101 = [];
+  const posted102 = [];
+  listeners.onConnect({
+    name: PORT_NAME_KEEPALIVE,
+    sender: { tab: { id: 101, url: 'https://gemini.google.com/app/1', title: 'Tab 101' } },
+    postMessage: (m) => posted101.push(m),
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+  });
+  listeners.onConnect({
+    name: PORT_NAME_KEEPALIVE,
+    sender: { tab: { id: 102, url: 'https://gemini.google.com/app/2', title: 'Tab 102' } },
+    postMessage: (m) => posted102.push(m),
+    onMessage: { addListener() {} },
+    onDisconnect: { addListener() {} },
+  });
+
+  await new Promise((resolve) => {
+    listeners.onMessage(
+      { type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 101, enabled: null, isolateOthers: true },
+      {},
+      resolve,
+    );
+  });
+
+  assert.equal(localStore[STORAGE_KEY_POLICY].globalEnabled, true);
+  assert.equal(sw.registry.get(101).tabEnabledOverride, null, 'Target Tab 101 is resumed');
+  assert.equal(sw.registry.get(102).tabEnabledOverride, false, 'Sibling Tab 102 MUST stay paused');
+  assert.ok(
+    posted102.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
+    'Sibling Tab 102 must receive explicit pause command',
+  );
+
+  assert.equal(typeof initPopup, 'function');
+  sw.dispose();
+});
+
+test('v0.2.0 [Arch-5]: MAIN-world rAF fast-paths straight to native rAF when extension is paused (data-gwap-active="0")', () => {
+  let nativeCalls = 0;
+  const mockDoc = {
+    hidden: false,
+    documentElement: { dataset: { gwapActive: '0' } },
+    addEventListener() {},
+  };
+  const mockWin = {
+    performance: { now: () => 100 },
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => {
+      nativeCalls += 1;
+      return 42;
+    },
+    cancelAnimationFrame() {},
+  };
+
+  installMainWorldRafKeepalive(mockWin, mockDoc);
+  const handleWhenPaused = mockWin.requestAnimationFrame(() => {});
+  assert.equal(nativeCalls, 1);
+  assert.equal(
+    handleWhenPaused,
+    42,
+    'Paused extension must return native handle directly with zero wrapper allocation',
+  );
+
+  mockDoc.documentElement.dataset.gwapActive = '1';
+  const handleWhenActive = mockWin.requestAnimationFrame(() => {});
+  assert.ok(handleWhenActive >= 0x40000000);
+});

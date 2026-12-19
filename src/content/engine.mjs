@@ -2,20 +2,19 @@ import {
   ACTION_TIERS,
   BREAKER_STATES,
   MSG_TYPES,
-  PORT_NAME_KEEPALIVE,
-  PORT_ROTATE_INTERVAL_MS,
   computeEffectiveEnabled,
   createTabSessionState,
   normalizePolicyConfig,
+  normalizeTabOverride,
 } from '../shared/contracts.mjs';
 import {
   collectCandidateButtonsFast,
   extractCleanButtonLabel,
   findAncestorAcrossShadow,
   isElementVisibleAndEnabled,
-  isExcludedSubtreeNode,
 } from '../shared/dom-walker.mjs';
 import {
+  findTopmostBlockingModal,
   isBlockingModalElement,
   isEligibleChatRoute,
   isSafeActionContext,
@@ -29,37 +28,11 @@ import {
   resetTabBreaker,
 } from './circuit-breaker.mjs';
 import { dispatchHumanClickSequence } from './click-dispatcher.mjs';
+import { createDomMutationMonitor } from './dom-observer.mjs';
+import { createKeepaliveTransport } from './keepalive-port.mjs';
 
 const DEBOUNCE_MS = 120;
-const PORT_RECONNECT_DELAY_MS = 60;
-const PORT_RETIRING_GRACE_MS = 1500;
 const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
-const OBSERVER_OPTIONS = {
-  childList: true,
-  subtree: true,
-  attributes: true,
-  attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class'],
-};
-
-function isExcludedOrHudTarget(node) {
-  if (!node) return true;
-  const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-  if (!el) return false;
-  return Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode));
-}
-
-function containsUserQueryElement(node) {
-  if (!node || node.nodeType !== 1) return false;
-  if ((node.tagName || '').toUpperCase() === 'USER-QUERY') return true;
-  if (typeof node.querySelector === 'function') {
-    try {
-      return Boolean(node.querySelector('user-query'));
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
 
 export function createContentAutoPilot(env = {}) {
   const {
@@ -90,50 +63,19 @@ export function createContentAutoPilot(env = {}) {
 
   const tabState = createTabSessionState(location?.pathname || '/app', getNow());
   let policy = normalizePolicyConfig(initialPolicy);
-
   let started = false;
   let contextInvalidated = false;
-  let webLockAcquired = false;
-  let releaseWebLockFn = null;
-  let port = null;
-  let retiringPort = null;
-  let retiringPortTimer = null;
-  let isConnectingPort = false;
-  let portRotateTimer = null;
-  let portReconnectTimer = null;
   let debounceTimer = null;
   let deferTimer = null;
-  let sharedObserver = null;
   let lastHiddenScheduleSentAt = -Infinity;
+  let lastEmittedSignature = '';
   const pendingClickTimers = new Set();
-
-  function isExtensionContextValid() {
-    if (contextInvalidated) return false;
-    if (!chrome?.runtime) return false;
-    if ('id' in chrome.runtime) {
-      try {
-        return Boolean(chrome.runtime.id);
-      } catch {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  function handleContextInvalidated() {
-    if (contextInvalidated) return;
-    contextInvalidated = true;
-    stop();
-    if (typeof onContextInvalidated === 'function') {
-      onContextInvalidated();
-    }
-  }
 
   function isEffectiveEnabled() {
     return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
   }
 
-  function shouldHoldKeepaliveLock() {
+  function shouldHoldKeepalive() {
     return (
       started &&
       !contextInvalidated &&
@@ -148,7 +90,6 @@ export function createContentAutoPilot(env = {}) {
     debounceTimer = null;
     clearTimer(deferTimer);
     deferTimer = null;
-
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
     }
@@ -169,6 +110,7 @@ export function createContentAutoPilot(env = {}) {
       lastActionLabel: tabState.lastActionLabel,
       lastDomMutationAt: tabState.lastDomMutationAt,
       isStreamingActive: tabState.isStreamingActive,
+      isHidden: doc?.hidden === true,
     };
     if (typeof doc?.title === 'string' && doc.title.length > 0) {
       snap.title = doc.title;
@@ -179,216 +121,71 @@ export function createContentAutoPilot(env = {}) {
     return snap;
   }
 
-  function emitState() {
+  const transport = createKeepaliveTransport({
+    chrome,
+    navigator: nav,
+    setTimer,
+    clearTimer,
+    getReadyPayload: getStateSnapshot,
+    onInboundMessage: (msg) => {
+      if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+        scanNow();
+      } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
+        resetBreaker();
+      } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+        setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
+      }
+    },
+    onContextInvalidated: () => {
+      if (contextInvalidated) return;
+      contextInvalidated = true;
+      stop();
+      onContextInvalidated?.();
+    },
+  });
+
+  const domMonitor = createDomMutationMonitor({
+    window: win,
+    observedShadowRoots: tabState.observedShadowRoots,
+    onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
+    onContentMutation: () => {
+      tabState.lastDomMutationAt = getNow();
+      tabState.hasLiveSessionActivity = true;
+      if (location?.pathname && location.pathname !== tabState.routePath) {
+        handleRouteTransition(location.pathname);
+      }
+      scheduleDebouncedScan();
+    },
+  });
+
+  function emitState({ force = false } = {}) {
     if (contextInvalidated) return;
     const snap = getStateSnapshot();
-    if (typeof onStateChange === 'function') {
-      onStateChange(snap);
-    }
-    sendPortMessage({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
+    const sig = [
+      snap.routePath,
+      snap.tabEnabledOverride,
+      snap.effectiveEnabled,
+      snap.approvalTier,
+      snap.breakerState,
+      snap.breakerReason,
+      snap.approvedCount,
+      snap.consecutiveContinues,
+      snap.lastActionLabel,
+      snap.isStreamingActive,
+      snap.isHidden,
+      snap.title ?? '',
+      snap.url ?? '',
+    ].join('|');
+
+    if (!force && sig === lastEmittedSignature) return;
+    lastEmittedSignature = sig;
+
+    onStateChange?.(snap);
+    transport.send({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
   }
 
-  function closeRetiringPort() {
-    clearTimer(retiringPortTimer);
-    retiringPortTimer = null;
-    if (retiringPort) {
-      const stale = retiringPort;
-      retiringPort = null;
-      try {
-        stale.disconnect?.();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  function sendPortMessage(msg) {
-    if (!isExtensionContextValid()) {
-      handleContextInvalidated();
-      return false;
-    }
-    if (!port && started && !isConnectingPort) {
-      connectPort();
-    }
-    if (!port || typeof port.postMessage !== 'function') return false;
-    try {
-      port.postMessage(msg);
-      return true;
-    } catch (err) {
-      port = null;
-      if (!isExtensionContextValid() || String(err?.message || '').includes('context invalidated')) {
-        handleContextInvalidated();
-      }
-      return false;
-    }
-  }
-
-  function handlePortMessage(msg) {
-    if (!msg || typeof msg !== 'object') return;
-    // Once the new Port receives any inbound traffic from SW, safely retire the rotated previous Port
-    if (retiringPort) {
-      closeRetiringPort();
-    }
-    if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
-      scanNow();
-    } else if (msg.type === MSG_TYPES.PONG) {
-      // Handshake confirmation for port rotation
-    } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
-      resetBreaker();
-    } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-      const next = typeof msg.enabled === 'boolean' ? msg.enabled : null;
-      setTabOverride(next);
-    }
-  }
-
-  function disconnectPort() {
-    clearTimer(portRotateTimer);
-    portRotateTimer = null;
-    clearTimer(portReconnectTimer);
-    portReconnectTimer = null;
-    closeRetiringPort();
-    if (port) {
-      const toClose = port;
-      port = null;
-      try {
-        toClose.disconnect?.();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  function schedulePortReconnect() {
-    if (!started || port !== null || portReconnectTimer !== null) return;
-    if (!isExtensionContextValid()) {
-      handleContextInvalidated();
-      return;
-    }
-    portReconnectTimer = setTimer(() => {
-      portReconnectTimer = null;
-      if (!isExtensionContextValid()) {
-        handleContextInvalidated();
-        return;
-      }
-      if (started && !port) {
-        connectPort();
-      }
-    }, PORT_RECONNECT_DELAY_MS);
-  }
-
-  function connectPort() {
-    if (isConnectingPort) return;
-    if (!isExtensionContextValid()) {
-      handleContextInvalidated();
-      return;
-    }
-    clearTimer(portRotateTimer);
-    portRotateTimer = null;
-    clearTimer(portReconnectTimer);
-    portReconnectTimer = null;
-
-    const prevPort = port;
-    if (!chrome?.runtime || typeof chrome.runtime.connect !== 'function') {
-      disconnectPort();
-      return;
-    }
-
-    isConnectingPort = true;
-    try {
-      const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
-      if (!nextPort) {
-        isConnectingPort = false;
-        return;
-      }
-      port = nextPort;
-
-      // Defer disconnecting prevPort until SW acknowledges nextPort (or grace timeout)
-      // so Mojo IPC CloseMessagePort can never arrive at SW before OpenChannelToExtension!
-      if (prevPort && prevPort !== nextPort) {
-        closeRetiringPort();
-        retiringPort = prevPort;
-        retiringPortTimer = setTimer(closeRetiringPort, PORT_RETIRING_GRACE_MS);
-      }
-
-      if (port.onMessage && typeof port.onMessage.addListener === 'function') {
-        port.onMessage.addListener(handlePortMessage);
-      }
-      if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
-        port.onDisconnect.addListener(() => {
-          if (port === nextPort) {
-            port = null;
-            if (!isExtensionContextValid()) {
-              handleContextInvalidated();
-              return;
-            }
-            if (started) {
-              schedulePortReconnect();
-            }
-          }
-        });
-      }
-      isConnectingPort = false;
-
-      sendPortMessage({
-        type: MSG_TYPES.TAB_READY,
-        payload: getStateSnapshot(),
-      });
-      sendPortMessage({ type: MSG_TYPES.PING });
-
-      portRotateTimer = setTimer(() => {
-        if (started) connectPort();
-      }, PORT_ROTATE_INTERVAL_MS);
-    } catch (err) {
-      isConnectingPort = false;
-      port = null;
-      if (!isExtensionContextValid() || String(err?.message || '').includes('context invalidated')) {
-        handleContextInvalidated();
-        return;
-      }
-      if (started) {
-        schedulePortReconnect();
-      }
-    }
-  }
-
-  function releaseWebLock() {
-    if (typeof releaseWebLockFn === 'function') {
-      const release = releaseWebLockFn;
-      releaseWebLockFn = null;
-      webLockAcquired = false;
-      release();
-    }
-  }
-
-  async function acquireWebLock() {
-    if (webLockAcquired || !shouldHoldKeepaliveLock()) return;
-    if (!nav?.locks || typeof nav.locks.request !== 'function') return;
-    webLockAcquired = true;
-    try {
-      await nav.locks.request(
-        `gwap-keepalive-${tabState.sessionId}`,
-        () =>
-          new Promise((resolve) => {
-            releaseWebLockFn = resolve;
-            if (!shouldHoldKeepaliveLock()) {
-              releaseWebLockFn = null;
-              resolve();
-            }
-          }),
-      );
-    } catch {
-      // ignore restricted lock contexts
-    }
-    webLockAcquired = false;
-    releaseWebLockFn = null;
-  }
-
-  function syncKeepaliveLockState() {
-    if (shouldHoldKeepaliveLock()) {
-      void acquireWebLock();
-    } else {
-      releaseWebLock();
-    }
+  function syncKeepaliveState() {
+    transport.setKeepaliveDesired(shouldHoldKeepalive(), tabState.sessionId);
   }
 
   function captureInitialHistoricalChips() {
@@ -418,14 +215,13 @@ export function createContentAutoPilot(env = {}) {
     tabState.lastResponseLength = 0;
     tabState.isStreamingActive = false;
     tabState.hasLiveSessionActivity = false;
-    // Reset per-conversation breakers on SPA chat switch so a new chat is never permanently bricked
     if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
       tabState.breakerState = BREAKER_STATES.CLOSED;
       tabState.breakerReason = '';
     }
     captureInitialHistoricalChips();
-    syncKeepaliveLockState();
-    emitState();
+    syncKeepaliveState();
+    emitState({ force: true });
   }
 
   function scheduleDebouncedScan() {
@@ -434,7 +230,7 @@ export function createContentAutoPilot(env = {}) {
     const now = getNow();
     if (doc?.hidden === true && now - lastHiddenScheduleSentAt >= DEBOUNCE_MS) {
       lastHiddenScheduleSentAt = now;
-      sendPortMessage({
+      transport.send({
         type: MSG_TYPES.SCHEDULE_TICK,
         delayMs: DEBOUNCE_MS,
         sessionId: tabState.sessionId,
@@ -449,163 +245,28 @@ export function createContentAutoPilot(env = {}) {
     }, DEBOUNCE_MS);
   }
 
-  function handleMutations(mutations) {
-    if (!started) return;
-    let hasContentMutation = false;
-    let userSubmittedPrompt = false;
-
-    if (Array.isArray(mutations)) {
-      for (let i = 0; i < mutations.length; i++) {
-        const m = mutations[i];
-        if (!m) continue;
-
-        if (m.addedNodes && m.addedNodes.length > 0) {
-          for (let j = 0; j < m.addedNodes.length; j++) {
-            const added = m.addedNodes[j];
-            if (added && added.nodeType === 1) {
-              if (containsUserQueryElement(added)) {
-                userSubmittedPrompt = true;
-              }
-              if (!isExcludedOrHudTarget(added)) {
-                hasContentMutation = true;
-                attachShadowObserversRecursive(added);
-              }
-            } else if (added && added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
-              hasContentMutation = true;
-            }
-          }
-        }
-
-        if (m.target && !isExcludedOrHudTarget(m.target)) {
-          hasContentMutation = true;
-          if (m.target.nodeType === 1 && m.target.shadowRoot) {
-            attachShadowObserversRecursive(m.target);
-          }
-        }
-      }
-    } else {
-      hasContentMutation = true;
-    }
-
-    if (userSubmittedPrompt) {
-      notifyUserPromptSubmitted();
-    }
-
-    if (!hasContentMutation && !userSubmittedPrompt) return;
-
-    tabState.lastDomMutationAt = getNow();
-    tabState.hasLiveSessionActivity = true;
-
-    if (location?.pathname && location.pathname !== tabState.routePath) {
-      handleRouteTransition(location.pathname);
-    }
-    scheduleDebouncedScan();
-  }
-
-  function getMutationObserverCtor() {
-    return win?.MutationObserver || globalThis.MutationObserver || null;
-  }
-
-  function ensureSharedObserver() {
-    if (sharedObserver) return sharedObserver;
-    const ObserverCtor = getMutationObserverCtor();
-    if (!ObserverCtor) return null;
-    sharedObserver = new ObserverCtor(handleMutations);
-    return sharedObserver;
-  }
-
-  function attachObserverToTarget(target) {
-    const obs = ensureSharedObserver();
-    if (!obs || !target) return null;
-    try {
-      obs.observe(target, OBSERVER_OPTIONS);
-      return obs;
-    } catch {
-      return null;
-    }
-  }
-
-  function attachShadowObserversRecursive(root) {
-    if (!root) return;
-    const stack = [root];
-
-    while (stack.length > 0) {
-      const node = stack.pop();
-      if (!node) continue;
-
-      if (node.nodeType === 1) {
-        // Prune excluded subtrees (sidebar, input box, code blocks, HUD) so typing/ripples never starve settleWindowMs
-        if (isExcludedSubtreeNode(node)) continue;
-        if (node.shadowRoot && !tabState.observedShadowRoots.has(node.shadowRoot)) {
-          tabState.observedShadowRoots.add(node.shadowRoot);
-          attachObserverToTarget(node.shadowRoot);
-          stack.push(node.shadowRoot);
-        }
-      }
-
-      const children = node.children || node.childNodes;
-      if (children && children.length > 0) {
-        for (let i = children.length - 1; i >= 0; i--) {
-          const child = children[i];
-          if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-            stack.push(child);
-          }
-        }
-      }
-    }
-  }
-
   function scheduleDeferTick(delayMs, reason) {
-    const safeDelay = Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
-    sendPortMessage({
+    const safeDelay =
+      Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
+    transport.send({
       type: MSG_TYPES.SCHEDULE_TICK,
       delayMs: safeDelay,
       sessionId: tabState.sessionId,
       reason,
     });
 
-    if (deferTimer !== null) {
-      clearTimer(deferTimer);
-      deferTimer = null;
-    }
+    clearTimer(deferTimer);
     deferTimer = setTimer(() => {
       deferTimer = null;
       if (started) scanNow();
     }, safeDelay);
   }
 
-  function hasNewBlockingModalOpened(root) {
-    if (!root) return false;
-    const stack = [root];
-    while (stack.length > 0) {
-      const node = stack.pop();
-      if (!node) continue;
-      if (node.nodeType === 1) {
-        if (isExcludedSubtreeNode(node)) continue;
-        if (isBlockingModalElement(node) && isElementVisibleAndEnabled(node)) {
-          return true;
-        }
-        if (node.shadowRoot) stack.push(node.shadowRoot);
-      }
-      const children = node.children || node.childNodes;
-      if (children && children.length > 0) {
-        for (let i = children.length - 1; i >= 0; i--) {
-          const child = children[i];
-          if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-            stack.push(child);
-          }
-        }
-      }
-    }
-    return false;
-  }
-
   function scanNow() {
     clearTimer(deferTimer);
     deferTimer = null;
 
-    if (!isExtensionContextValid()) {
-      handleContextInvalidated();
+    if (!transport.ensureConnected() && contextInvalidated) {
       return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
     }
 
@@ -613,16 +274,7 @@ export function createContentAutoPilot(env = {}) {
       handleRouteTransition(location.pathname);
     }
 
-    if (!port && started && !isConnectingPort) {
-      connectPort();
-    }
-
-    if (!isEffectiveEnabled()) {
-      return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
-    }
-
-    // Do NOT spam emitState() / storage.session writes on every WAKE_TICK while already tripped
-    if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
+    if (!isEffectiveEnabled() || tabState.breakerState !== BREAKER_STATES.CLOSED) {
       return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
     }
 
@@ -631,26 +283,27 @@ export function createContentAutoPilot(env = {}) {
       return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
     }
 
-    if (isStreamingIndicatorPresent(root)) {
+    const streamingPresent = isStreamingIndicatorPresent(root);
+    if (streamingPresent) {
       tabState.isStreamingActive = true;
       tabState.hasLiveSessionActivity = true;
     }
 
     const nowMs = getNow();
-    const actions = selectBestActions(root, policy, tabState, nowMs);
+    const initialBlockingModal = findTopmostBlockingModal(root);
+    const actions = selectBestActions(root, policy, tabState, nowMs, null, initialBlockingModal);
     if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
       scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
       return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
     }
-    const hadBlockingModalAtStart = hasNewBlockingModalOpened(root);
 
+    const hadBlockingModalAtStart = Boolean(initialBlockingModal);
     let executed = 0;
     let deferred = 0;
     let tripped = false;
 
     for (let i = 0; i < actions.length; i++) {
-      // If an earlier synchronous click in this batch opened a new blocking modal, stop batch immediately
-      if (executed > 0 && !hadBlockingModalAtStart && hasNewBlockingModalOpened(root)) {
+      if (executed > 0 && !hadBlockingModalAtStart && Boolean(findTopmostBlockingModal(root))) {
         break;
       }
 
@@ -663,14 +316,12 @@ export function createContentAutoPilot(env = {}) {
         nowMs: getNow(),
       });
 
-      if (evalResult.decision === 'BLOCKED_BREAKER') {
-        break;
-      }
+      if (evalResult.decision === 'BLOCKED_BREAKER') break;
 
       if (evalResult.decision === 'TRIPPED') {
         tripped = true;
-        syncKeepaliveLockState();
-        emitState();
+        syncKeepaliveState();
+        emitState({ force: true });
         break;
       }
 
@@ -688,31 +339,27 @@ export function createContentAutoPilot(env = {}) {
         executed += 1;
 
         const isHiddenTab = doc?.hidden === true;
-        const candidateInsideModal = Boolean(findAncestorAcrossShadow(candidate.button, isBlockingModalElement));
+        const candidateInsideModal = Boolean(
+          findAncestorAcrossShadow(candidate.button, isBlockingModalElement),
+        );
         let handle = null;
         handle = dispatchHumanClickSequence(candidate.clickTarget, candidate.button, {
           delayMs: isHiddenTab ? 0 : policy.clickDelayMs,
           syncWhenZero: isHiddenTab,
-          // Re-verify button label, visibility, breaker state, modal backdrop, and safe context after foreground 180ms delay!
           shouldAbort: () => {
-            if (handle !== null) {
-              pendingClickTimers.delete(handle);
-            }
+            if (handle !== null) pendingClickTimers.delete(handle);
             if (!started || !isEffectiveEnabled()) return true;
             if (tabState.breakerState !== BREAKER_STATES.CLOSED) return true;
-            const liveLabel = extractCleanButtonLabel(candidate.button);
-            if (liveLabel !== candidate.label) return true;
+            if (extractCleanButtonLabel(candidate.button) !== candidate.label) return true;
             if (!isElementVisibleAndEnabled(candidate.button)) return true;
             if (!isSafeActionContext(candidate.button, candidate, tabState.routePath)) return true;
-            if (!candidateInsideModal && hasNewBlockingModalOpened(doc?.body)) return true;
+            if (!candidateInsideModal && Boolean(findTopmostBlockingModal(doc?.body))) return true;
             return false;
           },
           timerApi,
           win,
           onDispatched: () => {
-            if (handle !== null) {
-              pendingClickTimers.delete(handle);
-            }
+            if (handle !== null) pendingClickTimers.delete(handle);
             tabState.clickedCooldownMap.set(candidate.button, getNow());
             tabState.approvedCount += 1;
             tabState.lastActionLabel = candidate.label;
@@ -724,17 +371,15 @@ export function createContentAutoPilot(env = {}) {
                 evalResult.responseLength,
               );
             }
-            emitState();
+            emitState({ force: true });
           },
         });
         if (handle !== null) {
           pendingClickTimers.add(handle);
         }
 
-        // Never chain a low-tier CONTINUE_STREAM click in the same synchronous scan tick right after an approval/task click
         if (candidate.tier !== ACTION_TIERS.CONTINUE_STREAM && actions.length > 1) {
-          const nextTier = actions[i + 1]?.tier;
-          if (nextTier === ACTION_TIERS.CONTINUE_STREAM) {
+          if (actions[i + 1]?.tier === ACTION_TIERS.CONTINUE_STREAM) {
             break;
           }
         }
@@ -750,36 +395,19 @@ export function createContentAutoPilot(env = {}) {
     tabState.routePath = location?.pathname || tabState.routePath;
 
     captureInitialHistoricalChips();
-    syncKeepaliveLockState();
-    connectPort();
-
-    if (doc?.body) {
-      attachObserverToTarget(doc.body);
-      attachShadowObserversRecursive(doc.body);
-    }
-
-    emitState();
+    transport.start(tabState.sessionId, shouldHoldKeepalive());
+    domMonitor.start(doc?.body);
+    emitState({ force: true });
     scanNow();
   }
 
   function stop() {
     if (!started) return;
     started = false;
-
     cancelPendingActionTimers();
-    releaseWebLock();
-
-    if (sharedObserver) {
-      try {
-        sharedObserver.disconnect?.();
-      } catch {
-        // ignore
-      }
-      sharedObserver = null;
-    }
+    domMonitor.stop();
     tabState.observedShadowRoots = new WeakSet();
-
-    disconnectPort();
+    transport.stop();
   }
 
   function updatePolicy(nextPolicy) {
@@ -787,23 +415,18 @@ export function createContentAutoPilot(env = {}) {
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
-    syncKeepaliveLockState();
-    emitState();
+    syncKeepaliveState();
+    emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
   function setTabOverride(enabledOrNull) {
-    let normalized = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
-    // Normalize back to null when matching globalEnabled so globalEnabled=false kill-switch is never locked out
-    if (normalized === true && policy.globalEnabled === true) {
-      normalized = null;
-    }
-    tabState.tabEnabledOverride = normalized;
+    tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
-    syncKeepaliveLockState();
-    emitState();
+    syncKeepaliveState();
+    emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
@@ -811,14 +434,14 @@ export function createContentAutoPilot(env = {}) {
     const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
     const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
     policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
-    emitState();
+    emitState({ force: true });
     return nextTier;
   }
 
   function resetBreaker() {
     resetTabBreaker(tabState);
-    syncKeepaliveLockState();
-    emitState();
+    syncKeepaliveState();
+    emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
@@ -835,8 +458,8 @@ export function createContentAutoPilot(env = {}) {
       tabState.breakerState = BREAKER_STATES.CLOSED;
       tabState.breakerReason = '';
     }
-    syncKeepaliveLockState();
-    emitState();
+    syncKeepaliveState();
+    emitState({ force: true });
   }
 
   function handleRuntimeMessage(msg, _sender, sendResponse) {
@@ -847,8 +470,7 @@ export function createContentAutoPilot(env = {}) {
       return false;
     }
     if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-      const next = typeof msg.enabled === 'boolean' ? msg.enabled : null;
-      setTabOverride(next);
+      setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
       sendResponse?.({ ok: true });
       return false;
     }

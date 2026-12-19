@@ -18,16 +18,14 @@ const EXCLUDED_TAG_NAMES = new Set([
   'SVG',
 ]);
 
-const CODE_CONTAINER_TAG_NAMES = new Set([
-  'CODE-BLOCK',
-  'PRE',
-  'CODE',
-]);
+const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
-const EXCLUDED_IDS = new Set([
-  'gwap-hud-host',
-  'gemini-auto-allow-widget',
-]);
+const PROSE_MARKDOWN_CLASS_TOKENS = [
+  'markdown-main-panel',
+  'response-content-markdown',
+];
+
+const EXCLUDED_IDS = new Set(['gwap-hud-host', 'gemini-auto-allow-widget']);
 
 const EXCLUDED_TEST_IDS = new Set([
   'conversations-list',
@@ -60,7 +58,7 @@ const EXIT_ANIMATION_CLASS_TOKENS = [
   'mat-mdc-snack-bar-handset-exit',
 ];
 
-const CANDIDATE_BUTTON_TAG_NAMES = new Set([
+export const CANDIDATE_BUTTON_TAG_NAMES = new Set([
   'BUTTON',
   'MD-FILLED-BUTTON',
   'MD-TONAL-BUTTON',
@@ -70,11 +68,7 @@ const CANDIDATE_BUTTON_TAG_NAMES = new Set([
   'MD-ELEVATED-BUTTON',
 ]);
 
-const CANDIDATE_ROLES = new Set([
-  'button',
-  'menuitem',
-  'option',
-]);
+const CANDIDATE_ROLES = new Set(['button', 'menuitem', 'option']);
 
 const NON_TEXT_INPUT_TYPES = new Set([
   'hidden',
@@ -85,12 +79,54 @@ const NON_TEXT_INPUT_TYPES = new Set([
   'reset',
 ]);
 
+export const WALK_ACTIONS = Object.freeze({
+  CONTINUE: 0,
+  SKIP_SUBTREE: 1,
+  STOP: 2,
+});
+
 export function getClassStr(el) {
   if (!el) return '';
   const cn = el.className;
   if (typeof cn === 'string') return cn;
   if (cn && typeof cn.baseVal === 'string') return cn.baseVal;
-  return typeof el.getAttribute === 'function' ? (el.getAttribute('class') || '') : '';
+  return typeof el.getAttribute === 'function' ? el.getAttribute('class') || '' : '';
+}
+
+/**
+ * Unified iterative Shadow-DOM tree walker so modules never duplicate DFS stack boilerplate.
+ * Visitor returns WALK_ACTIONS.CONTINUE (0), WALK_ACTIONS.SKIP_SUBTREE (1), or WALK_ACTIONS.STOP (2).
+ */
+export function walkShadowTree(root, visitor, { includeTextNodes = false, maxDepth = Infinity } = {}) {
+  if (!root || typeof visitor !== 'function') return;
+  const useDepth = Number.isFinite(maxDepth);
+  const stack = useDepth ? [{ node: root, depth: 0 }] : [root];
+
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const node = useDepth ? item.node : item;
+    const depth = useDepth ? item.depth : 0;
+    if (!node || (useDepth && depth > maxDepth)) continue;
+
+    const action = visitor(node, depth);
+    if (action === WALK_ACTIONS.STOP) return;
+    if (action === WALK_ACTIONS.SKIP_SUBTREE) continue;
+
+    if (node.nodeType === 1 && node.shadowRoot) {
+      stack.push(useDepth ? { node: node.shadowRoot, depth: depth + 1 } : node.shadowRoot);
+    }
+
+    const children = includeTextNodes ? node.childNodes : node.children || node.childNodes;
+    if (children && children.length > 0) {
+      for (let i = children.length - 1; i >= 0; i--) {
+        const child = children[i];
+        if (!child) continue;
+        if (includeTextNodes || child.nodeType === 1 || child.nodeType === 11) {
+          stack.push(useDepth ? { node: child, depth } : child);
+        }
+      }
+    }
+  }
 }
 
 export function isExcludedSubtreeNode(el) {
@@ -104,27 +140,22 @@ export function isExcludedSubtreeNode(el) {
   const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
   if (role === 'navigation') return true;
 
-  const testId = typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
+  const testId =
+    typeof el.getAttribute === 'function' ? (el.getAttribute('data-test-id') || '').toLowerCase() : '';
   if (
     testId &&
-    (EXCLUDED_TEST_IDS.has(testId) ||
-      testId.includes('sidenav') ||
-      testId.includes('suggestion'))
+    (EXCLUDED_TEST_IDS.has(testId) || testId.includes('sidenav') || testId.includes('suggestion'))
   ) {
     return true;
   }
 
   const cls = getClassStr(el);
-  if (
+  return Boolean(
     cls &&
-    (cls.includes('input-area-container') ||
-      cls.includes('suggestion-chip') ||
-      cls.includes('starter-prompt'))
-  ) {
-    return true;
-  }
-
-  return false;
+      (cls.includes('input-area-container') ||
+        cls.includes('suggestion-chip') ||
+        cls.includes('starter-prompt')),
+  );
 }
 
 export function isIconOrHiddenElement(el) {
@@ -163,8 +194,7 @@ function collectCleanTextSegments(node, parts, visited) {
   visited.add(node);
 
   if (node.nodeType === 3) {
-    const val = node.nodeValue;
-    if (val) parts.push(val);
+    if (node.nodeValue) parts.push(node.nodeValue);
     return;
   }
 
@@ -191,7 +221,6 @@ function collectCleanTextSegments(node, parts, visited) {
     }
   }
 
-  // Fallback into open shadowRoot whenever THIS node's light-DOM subtree yielded only whitespace/empty nodes
   let nodeYieldedVisibleText = false;
   for (let i = startLen; i < parts.length; i++) {
     if (parts[i].trim().length > 0) {
@@ -213,8 +242,7 @@ export function extractCleanButtonLabel(btn) {
   }
 
   const parts = [];
-  const visited = new Set();
-  collectCleanTextSegments(labelRoot, parts, visited);
+  collectCleanTextSegments(labelRoot, parts, new Set());
 
   const cleaned = parts.join(' ').replace(/\s+/g, ' ').trim();
   if (cleaned) return cleaned;
@@ -229,41 +257,30 @@ export function extractCleanButtonLabel(btn) {
 export function resolveClickableTarget(btn) {
   if (!btn) return null;
   if ((btn.tagName || '').toUpperCase() === 'BUTTON') return btn;
+  if (!btn.shadowRoot) return btn;
 
-  // Multi-layer Shadow DOM piercing to find the innermost native <button> or [role="button"]
-  let deepestClickable = null;
-  const stack = btn.shadowRoot ? [{ node: btn.shadowRoot, depth: 1 }] : [];
+  let nativeButton = null;
+  let deepestRoleButton = null;
 
-  while (stack.length > 0) {
-    const { node, depth } = stack.pop();
-    if (!node || depth > 8) continue;
-
-    if (node.nodeType === 1) {
+  walkShadowTree(
+    btn.shadowRoot,
+    (node) => {
+      if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
       const tag = (node.tagName || '').toUpperCase();
-      const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
       if (tag === 'BUTTON') {
-        return node;
+        nativeButton = node;
+        return WALK_ACTIONS.STOP;
       }
+      const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
       if (role === 'button') {
-        deepestClickable = node;
+        deepestRoleButton = node;
       }
-      if (node.shadowRoot) {
-        stack.push({ node: node.shadowRoot, depth: depth + 1 });
-      }
-    }
+      return WALK_ACTIONS.CONTINUE;
+    },
+    { maxDepth: 8 },
+  );
 
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push({ node: child, depth });
-        }
-      }
-    }
-  }
-
-  return deepestClickable || btn;
+  return nativeButton || deepestRoleButton || btn;
 }
 
 export function isDisabledElement(el) {
@@ -301,11 +318,9 @@ function isExitingElement(el) {
 function isUnslottedLightDomChild(el) {
   const parent = el?.parentNode;
   if (!parent || parent.nodeType !== 1 || !parent.shadowRoot) return false;
-  // In real browsers, assignedSlot is null when a direct child of a Shadow host matches no <slot>
   if ('assignedSlot' in el) {
     return el.assignedSlot === null;
   }
-  // In lightweight DOM mocks without assignedSlot, verify whether the host's shadowRoot contains any <slot>
   if (typeof parent.shadowRoot.querySelector === 'function') {
     return parent.shadowRoot.querySelector('slot') === null;
   }
@@ -339,17 +354,68 @@ export function findAncestorAcrossShadow(startEl, predicate) {
   return null;
 }
 
+function hasPositiveCssDuration(durationStr) {
+  if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
+  return durationStr
+    .split(',')
+    .some((part) => Number.parseFloat(part.trim()) > 0);
+}
+
+/**
+ * Distinguishes a genuinely frozen background CSS enter transition/animation from a statically hidden
+ * `opacity: 0; pointer-events: none` trap when the browser provides Web Animations (`getAnimations`)
+ * or explicit computed transition/animation metadata.
+ */
+function canTolerateHiddenZeroOpacity(btn, win) {
+  let sawAnimationApi = false;
+  let cur = btn;
+  let depth = 0;
+
+  while (cur && depth < 24) {
+    if (cur.nodeType === 1) {
+      if (typeof cur.getAnimations === 'function') {
+        sawAnimationApi = true;
+        try {
+          const anims = cur.getAnimations();
+          if (
+            Array.isArray(anims) &&
+            anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+          ) {
+            return true;
+          }
+        } catch {
+          // ignore restricted animation inspection
+        }
+      }
+      if (win && typeof win.getComputedStyle === 'function') {
+        const st = win.getComputedStyle(cur);
+        if (st) {
+          if (
+            hasPositiveCssDuration(st.transitionDuration) ||
+            (st.animationName && st.animationName !== 'none' && hasPositiveCssDuration(st.animationDuration))
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    cur = getParentAcrossShadow(cur);
+    depth += 1;
+  }
+
+  // In real Chromium (`getAnimations` exists on Element.prototype), an element with 0 running animations
+  // and 0s transition/animation duration is statically invisible, NOT frozen at frame 0!
+  // In lightweight Node DOM mocks without `getAnimations`, preserve frame-0 tolerance by default.
+  return !sawAnimationApi;
+}
+
 export function isElementVisibleAndEnabled(btn) {
-  if (!btn) return false;
-  if (btn.isConnected === false) return false;
-  if (isDisabledElement(btn)) return false;
+  if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
   const doc = btn.ownerDocument || globalThis.document;
   const isHiddenTab = doc?.hidden === true;
   const win = doc?.defaultView || globalThis.window;
 
-  // 1. Native Chrome 105+ flat-tree layout visibility check when available (checks ancestor display:none,
-  //    visibility:hidden, content-visibility:hidden, and unslotted nodes while allowing hidden-tab opacity:0)
   const hasNativeCheckVisibility = typeof btn.checkVisibility === 'function';
   if (hasNativeCheckVisibility) {
     const isFlatTreeVisible = btn.checkVisibility({
@@ -360,8 +426,6 @@ export function isElementVisibleAndEnabled(btn) {
     if (!isFlatTreeVisible) return false;
   }
 
-  // 2. Cross-Shadow ancestor guard: blocks inert, [hidden], aria-hidden="true", fieldset[disabled],
-  //    closing animations, unslotted light-DOM nodes, and (when checkVisibility is absent) ancestor display:none
   const blockedAncestor = findAncestorAcrossShadow(btn, (el) => {
     if (el.inert === true) return true;
     if (typeof el.getAttribute === 'function') {
@@ -395,18 +459,15 @@ export function isElementVisibleAndEnabled(btn) {
   });
   if (blockedAncestor) return false;
 
-  // 3. Foreground vs Hidden-tab CSS transition check:
-  //    In foreground tabs, reject pointer-events:none and opacity:0 during enter/exit animations.
-  //    In hidden background tabs, Chromium freezes CSS enter-transitions at frame 0 (opacity:0, pointer-events:none),
-  //    so tolerate frame-0 enter styles while exiting containers were already rejected above.
-  if (!isHiddenTab && win && typeof win.getComputedStyle === 'function') {
+  if (win && typeof win.getComputedStyle === 'function') {
     const style = win.getComputedStyle(btn);
     if (style) {
-      if (
-        style.pointerEvents === 'none' ||
-        Number.parseFloat(style.opacity ?? '1') === 0
-      ) {
-        return false;
+      const isTransparentOrUnclickable =
+        style.pointerEvents === 'none' || Number.parseFloat(style.opacity ?? '1') === 0;
+      if (isTransparentOrUnclickable) {
+        if (!isHiddenTab || !canTolerateHiddenZeroOpacity(btn, win)) {
+          return false;
+        }
       }
     }
   }
@@ -418,7 +479,6 @@ export function isElementVisibleAndEnabled(btn) {
     }
   }
 
-  // 4. Verify pierced inner <button> inside Shadow DOM is not independently disabled
   const innerTarget = resolveClickableTarget(btn);
   if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) {
     return false;
@@ -429,91 +489,94 @@ export function isElementVisibleAndEnabled(btn) {
 
 export function hasEditableTextInputsDeep(container) {
   if (!container) return false;
-  const stack = [container];
+  let found = false;
 
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
+  walkShadowTree(container, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    const tag = (node.tagName || '').toUpperCase();
+    let isTextControl = false;
 
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      let isTextControl = false;
-
-      if (tag === 'TEXTAREA') {
+    if (tag === 'TEXTAREA') {
+      isTextControl = true;
+    } else if (tag === 'INPUT') {
+      const type = (
+        typeof node.getAttribute === 'function' ? node.getAttribute('type') || 'text' : 'text'
+      ).toLowerCase();
+      if (!NON_TEXT_INPUT_TYPES.has(type)) {
         isTextControl = true;
-      } else if (tag === 'INPUT') {
-        const type = (typeof node.getAttribute === 'function' ? (node.getAttribute('type') || 'text') : 'text').toLowerCase();
-        if (!NON_TEXT_INPUT_TYPES.has(type)) {
-          isTextControl = true;
-        }
-      } else if (typeof node.getAttribute === 'function') {
-        const ce = node.getAttribute('contenteditable');
-        if (ce === 'true' || ce === '') {
-          isTextControl = true;
-        }
       }
-
-      if (isTextControl) {
-        const isReadOnly =
-          node.readOnly === true ||
-          (typeof node.hasAttribute === 'function' && node.hasAttribute('readonly')) ||
-          (typeof node.getAttribute === 'function' && node.getAttribute('readonly') !== null);
-        if (!isReadOnly && isElementVisibleAndEnabled(node)) {
-          return true;
-        }
-      }
-
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
+    } else if (typeof node.getAttribute === 'function') {
+      const ce = node.getAttribute('contenteditable');
+      if (ce === 'true' || ce === '') {
+        isTextControl = true;
       }
     }
 
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
+    if (isTextControl) {
+      const isReadOnly =
+        node.readOnly === true ||
+        (typeof node.hasAttribute === 'function' && node.hasAttribute('readonly')) ||
+        (typeof node.getAttribute === 'function' && node.getAttribute('readonly') !== null);
+      if (!isReadOnly && isElementVisibleAndEnabled(node)) {
+        found = true;
+        return WALK_ACTIONS.STOP;
       }
     }
+    return WALK_ACTIONS.CONTINUE;
+  });
+
+  return found;
+}
+
+function isMarkdownProsePanel(el) {
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'MESSAGE-CONTENT') return true;
+  const cls = getClassStr(el);
+  if (!cls) return false;
+  for (let i = 0; i < PROSE_MARKDOWN_CLASS_TOKENS.length; i++) {
+    if (cls.includes(PROSE_MARKDOWN_CLASS_TOKENS[i])) return true;
   }
-
   return false;
 }
 
-export function extractFullTextDeep(container, { excludeCode = false } = {}) {
+export function extractFullTextDeep(
+  container,
+  { excludeCode = false, excludeBlockquotes = false, excludeMarkdownProse = false, skipNode = null } = {},
+) {
   if (!container) return '';
   const parts = [];
-  const stack = [container];
   const visited = new Set();
 
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node || visited.has(node)) continue;
-    visited.add(node);
+  walkShadowTree(
+    container,
+    (node) => {
+      if (visited.has(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+      visited.add(node);
 
-    if (node.nodeType === 3) {
-      if (node.nodeValue) parts.push(node.nodeValue);
-      continue;
-    }
-
-    if (node.nodeType === 1) {
-      const tag = (node.tagName || '').toUpperCase();
-      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
-      if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
+      if (node.nodeType === 3) {
+        if (node.nodeValue) parts.push(node.nodeValue);
+        return WALK_ACTIONS.CONTINUE;
       }
-    }
-
-    const children = node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        stack.push(children[i]);
+      if (node.nodeType === 1) {
+        if (skipNode && node === skipNode) return WALK_ACTIONS.SKIP_SUBTREE;
+        const tag = (node.tagName || '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
+        if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) {
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
+        if (excludeBlockquotes && tag === 'BLOCKQUOTE') {
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
+        if (excludeMarkdownProse && isMarkdownProsePanel(node)) {
+          return WALK_ACTIONS.SKIP_SUBTREE;
+        }
       }
-    }
-  }
+      return WALK_ACTIONS.CONTINUE;
+    },
+    { includeTextNodes: true },
+  );
 
   return parts.join(' ').replace(/\s+/g, ' ').trim();
 }
@@ -521,39 +584,20 @@ export function extractFullTextDeep(container, { excludeCode = false } = {}) {
 export function collectCandidateButtonsFast(root, out = []) {
   if (!root) return out;
 
-  const stack = [root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-
-    if (node.nodeType === 1) {
-      if (isExcludedSubtreeNode(node)) {
-        continue;
-      }
-
-      if (isButtonCandidateElement(node)) {
-        out.push(node);
-        const tag = (node.tagName || '').toUpperCase();
-        if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-          continue;
-        }
-      }
-
-      if (node.shadowRoot) {
-        stack.push(node.shadowRoot);
+  walkShadowTree(root, (node) => {
+    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+    if (isExcludedSubtreeNode(node)) {
+      return WALK_ACTIONS.SKIP_SUBTREE;
+    }
+    if (isButtonCandidateElement(node)) {
+      out.push(node);
+      const tag = (node.tagName || '').toUpperCase();
+      if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+        return WALK_ACTIONS.SKIP_SUBTREE;
       }
     }
-
-    const children = node.children || node.childNodes;
-    if (children && children.length > 0) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        const child = children[i];
-        if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-          stack.push(child);
-        }
-      }
-    }
-  }
+    return WALK_ACTIONS.CONTINUE;
+  });
 
   return out;
 }
