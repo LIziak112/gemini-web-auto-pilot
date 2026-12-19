@@ -5,7 +5,7 @@ Last Updated: 2026-12-19
 ## Store Listing Summary
 
 - **Extension Name**: Gemini Web Auto-Pilot
-- **Version**: 0.1.3
+- **Version**: 0.2.0
 - **Category**: Productivity / Developer Tools
 - **Short Description**: Auto-approves bilingual (CN/EN) tool permissions and advances Task Mode & Agent workflows across background Gemini tabs.
 
@@ -40,6 +40,7 @@ Automatically approves user-configured permission and continuation prompts on `h
 
 ## Version History
 
+- **v0.2.0 (2026-12-19)**: Clean modular rewrite & single-pass performance engine — decoupled lexical rules, single-pass `collectPageScanSnapshot` DOM snapshotter (~17x faster / -94% main-thread CPU on 150-turn conversations), streaming pure-text mutation bypass, dirty-generation `WAKE_TICK` O(1) short-circuit, token-aware lexical-closure bundler, Web Animations `getAnimations()` background enter-animation verification, Markdown prose vs. control-surface isolation, isolated single-tab resume from global-off state, paused-mode zero-overhead native `rAF` passthrough, and 51/51 regression & adversarial test suite.
 - **v0.1.3 (2026-12-19)**: Full adversarial security & MV3 lifecycle hardening — removed broad `"tabs"` permission, added Custom Gem (`/gem/*`) route support, upgraded flat-tree `checkVisibility` + `inert`/closing-animation/modal-backdrop barriers while preserving frame-0 hidden enter-animation unfreezing, unpruned `<input-area>` `Stop` button detection, eliminated code-block false quota trips, hardened Traditional Chinese & typographic-quote guards, prevented Angular Zone.js macrotask overhead & rescued `visible -> hidden` in-flight `rAF` callbacks, added zombie content-script self-destruction on extension update, enforced strict global kill-switch semantics, added 6-turn cyclic fingerprint loop detection, and introduced 3-tier adaptive SW polling (`1.5s -> 10s -> sleep`).
 - **v0.1.2 (2026-12-19)**: Added 3 Chrome background-tab freeze breakers (MAIN-world hidden `rAF` fallback, frozen CSS enter-animation `opacity: 0` tolerance, and unthrottled SW `WAKE_TICK` pulse).
 - **v0.1.1 (2026-12-19)**: Fixed extension ZIP archive root layout (`manifest.json` directly at archive root), added 16/48/128 PNG icons, added `chrome.storage.session` state persistence across service worker restarts, added automatic activation on already-open Gemini tabs upon installation, and aligned alarm intervals with Chrome 120+ standards.

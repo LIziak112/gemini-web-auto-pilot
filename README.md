@@ -6,8 +6,8 @@
 
 ### 方式一：解压到固定文件夹加载（推荐，重启电脑不丢失）
 
-1. 下载 Release 中的 **`gemini-web-auto-pilot-v0.1.3.zip`**（或直接 `git clone` 本仓库，仓库已内置预构建好的 `dist/` 与 `icons/`）。
-2. 右键压缩包选择 **解压到 `gemini-web-auto-pilot-v0.1.3\`**（解压后打开该文件夹，应能直接看到顶层的 `manifest.json`）。
+1. 下载 Release 中的 **`gemini-web-auto-pilot-v0.2.0.zip`**（或直接 `git clone` 本仓库，仓库已内置预构建好的 `dist/` 与 `icons/`）。
+2. 右键压缩包选择 **解压到 `gemini-web-auto-pilot-v0.2.0\`**（解压后打开该文件夹，应能直接看到顶层的 `manifest.json`）。
 3. 浏览器打开 `chrome://extensions`（或 `edge://extensions`），开启右上角 **开发者模式（Developer mode）**。
 4. 点击左上角 **加载已解压的扩展程序（Load unpacked）**，直接选中刚才包含 `manifest.json` 的文件夹即可（已打开的 `gemini.google.com` 标签页会自动平滑升级生效，旧实例自动销毁，无需手动刷新）。
 
@@ -19,7 +19,11 @@
 
 在使用本扩展前，建议先打开 Gemini 官方连接器设置页 `https://gemini.google.com/customize/connectors`，将常用连接器的总开关设为 **Always allow（始终允许）**（切勿只在聊天流的单张卡片上点单次允许，否则会退回逐工具弹窗）。配置好官方总开关后，本扩展负责自动处理官方无法跳过的任务确认、自动浏览、Workspace 写操作、Deep Research 与流式续跑确认。
 
-## 核心特性与官方规范对齐（v0.1.3）
+## 核心特性与架构亮点（v0.2.0 模块化单遍架构重写）
+
+- **高内聚模块化与词法闭包隔离打包**：拆解为 `rules`（纯词法策略）、`scan-context`（单遍页面快照）、`dom-observer`（结构/流式变更分离监听）、`keepalive-port`（MV3 传输与 Web Lock 保活）及 `chrome-bridge`（统一存储与 RPC），通过零外部依赖的 Token 级词法依赖图打包器实现模块私有作用域完全隔离。
+- **单遍 DOM 快照与 ~17x 主线程性能提速**：将原先单次 6 遍全树 DFS 遍历合并为单遍零闭包 `collectPageScanSnapshot`，配合流式纯文本吐字旁路与后台空闲 `WAKE_TICK` O(1) 脏世代短路，在 150 轮重负载长对话下主线程耗时降低 **94.1%**（`159.5ms → 9.4ms`）。
+- **更少 Hack、更准边界**：采用原生 Web Animations `getAnimations()` 精准区分后台第 0 帧入场动画与静态 `opacity: 0` / `pointer-events: none` 隐藏陷阱；物理隔离 AI Markdown 聊天正文与工具确认卡片风控；全局关闭下恢复单标签页自动隔离兄弟标签页；暂停态下 `MAIN` 世界 `rAF` 零包装原生直通。
 
 1. **双语（简/繁/英）权限与任务推进自动化**：自动识别并点击中英文权限卡片（`Always allow` / `始终允许` / `始終允許` / `允许在此对话中使用` / `允许一次`）、任务计划确认（`Start task` / `开始任务` / `Continue task` / `继续任务` / `开始研究`）及长输出分段续跑（`Continue` / `继续`），原生支持 `/app/*`、`/harness/*` 与 `/gem/*` 自定义 Gem 会话。
 2. **后台多标签页解冻与三档自适应省电调度**：
@@ -43,6 +47,6 @@ npm run pack
 
 ## English Quick Start
 
-1. Extract **`gemini-web-auto-pilot-v0.1.3.zip`** to a permanent local folder (where `manifest.json` sits directly inside that folder) or `git clone` this repository (`dist/` and `icons/` are pre-built and included).
+1. Extract **`gemini-web-auto-pilot-v0.2.0.zip`** to a permanent local folder (where `manifest.json` sits directly inside that folder) or `git clone` this repository (`dist/` and `icons/` are pre-built and included).
 2. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json` (already-open `gemini.google.com` tabs activate immediately without refreshing).
-3. Run `npm test` to execute all 44 unit, CSP, 3-tab background E2E marathon, adversarial audit regression, and official `chrome-extensions` compliance checks.
+3. Run `npm test` to execute all 51 unit, CSP, 3-tab background E2E marathon, adversarial audit regression, and official `chrome-extensions` compliance checks.
