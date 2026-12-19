@@ -59,35 +59,77 @@
       return Math.min(max, Math.max(min, Math.round(num)));
     }
 
+    function parseCustomAllowLabels(rawLabels) {
+      const items = Array.isArray(rawLabels)
+        ? rawLabels
+        : typeof rawLabels === 'string'
+          ? rawLabels.split(/[,，\n]/)
+          : [];
+      if (items.length === 0) return [];
+
+      const out = [];
+      const seen = new Set();
+      for (let i = 0; i < items.length && out.length < 50; i++) {
+        const trimmed = String(items[i] ?? '').trim();
+        if (!trimmed || trimmed.length > 48) continue;
+        const dedupeKey = trimmed.toLowerCase();
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push(trimmed);
+      }
+      return out;
+    }
+
     function normalizePolicyConfig(raw = {}) {
       const src = raw && typeof raw === 'object' ? raw : {};
-      let customAllowLabels = [];
-      if (Array.isArray(src.customAllowLabels)) {
-        customAllowLabels = src.customAllowLabels
-          .map((item) => String(item ?? '').trim())
-          .filter((item) => item.length > 0 && item.length <= 48)
-          .slice(0, 50);
-      } else if (typeof src.customAllowLabels === 'string') {
-        customAllowLabels = src.customAllowLabels
-          .split(/[,，\n]/)
-          .map((item) => item.trim())
-          .filter((item) => item.length > 0 && item.length <= 48)
-          .slice(0, 50);
-      }
-
       return {
-        globalEnabled: typeof src.globalEnabled === 'boolean' ? src.globalEnabled : DEFAULT_POLICY_CONFIG.globalEnabled,
-        approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
-        autoAdvanceTask: typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
-        autoClickContinue: typeof src.autoClickContinue === 'boolean' ? src.autoClickContinue : DEFAULT_POLICY_CONFIG.autoClickContinue,
-        allowQuickYesChips: typeof src.allowQuickYesChips === 'boolean' ? src.allowQuickYesChips : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
-        showInPageHud: typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
+        globalEnabled:
+          typeof src.globalEnabled === 'boolean'
+            ? src.globalEnabled
+            : DEFAULT_POLICY_CONFIG.globalEnabled,
+        approvalTier: VALID_TIERS.has(src.approvalTier)
+          ? src.approvalTier
+          : DEFAULT_POLICY_CONFIG.approvalTier,
+        autoAdvanceTask:
+          typeof src.autoAdvanceTask === 'boolean'
+            ? src.autoAdvanceTask
+            : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
+        autoClickContinue:
+          typeof src.autoClickContinue === 'boolean'
+            ? src.autoClickContinue
+            : DEFAULT_POLICY_CONFIG.autoClickContinue,
+        allowQuickYesChips:
+          typeof src.allowQuickYesChips === 'boolean'
+            ? src.allowQuickYesChips
+            : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
+        showInPageHud:
+          typeof src.showInPageHud === 'boolean'
+            ? src.showInPageHud
+            : DEFAULT_POLICY_CONFIG.showInPageHud,
         clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
         settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
-        elementCooldownMs: clampInt(src.elementCooldownMs, 500, 60_000, DEFAULT_POLICY_CONFIG.elementCooldownMs),
-        maxConsecutiveContinues: clampInt(src.maxConsecutiveContinues, 1, 200, DEFAULT_POLICY_CONFIG.maxConsecutiveContinues),
-        customAllowLabels,
+        elementCooldownMs: clampInt(
+          src.elementCooldownMs,
+          500,
+          60_000,
+          DEFAULT_POLICY_CONFIG.elementCooldownMs,
+        ),
+        maxConsecutiveContinues: clampInt(
+          src.maxConsecutiveContinues,
+          1,
+          200,
+          DEFAULT_POLICY_CONFIG.maxConsecutiveContinues,
+        ),
+        customAllowLabels: parseCustomAllowLabels(src.customAllowLabels),
       };
+    }
+
+    function normalizeTabOverride(enabledOrNull, globalEnabled = true) {
+      const normalized = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
+      if (normalized === true && globalEnabled === true) {
+        return null;
+      }
+      return normalized;
     }
 
     let fallbackSeq = 0;
@@ -126,11 +168,112 @@
       };
     }
 
-    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, computeEffectiveEnabled, createTabSessionState });
+    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, computeEffectiveEnabled, createTabSessionState });
+  })();
+
+  // --- src/shared/chrome-bridge.mjs ---
+  const __gwap_m1_chrome_bridge = (() => {
+    const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
+
+    async function safeAsync(fn) {
+      try {
+        return await fn();
+      } catch {
+        return undefined;
+      }
+    }
+
+    function safePortPost(port, payload) {
+      if (!port || typeof port.postMessage !== 'function') return false;
+      try {
+        port.postMessage(payload);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function invokeChromeMethod(target, method, ...args) {
+      if (!target || typeof method !== 'function') return undefined;
+      try {
+        if (method.length > args.length) {
+          return await new Promise((resolve) => {
+            method.call(target, ...args, (val) => {
+              void globalThis.chrome?.runtime?.lastError;
+              resolve(val);
+            });
+          });
+        }
+        return await method.call(target, ...args);
+      } catch {
+        return undefined;
+      }
+    }
+
+    async function readPolicyStorage(chromeApi) {
+      const local = chromeApi?.storage?.local;
+      if (!local || typeof local.get !== 'function') {
+        return normalizePolicyConfig();
+      }
+      try {
+        let items;
+        if (local.get.length >= 2) {
+          items = await new Promise((resolve) => {
+            local.get([STORAGE_KEY_POLICY], (val) => {
+              void chromeApi?.runtime?.lastError;
+              resolve(val ?? {});
+            });
+          });
+        } else {
+          items = await local.get([STORAGE_KEY_POLICY]);
+        }
+        if (items && typeof items === 'object' && STORAGE_KEY_POLICY in items) {
+          return normalizePolicyConfig(items[STORAGE_KEY_POLICY]);
+        }
+        return normalizePolicyConfig();
+      } catch {
+        return normalizePolicyConfig();
+      }
+    }
+
+    async function writePolicyStorage(chromeApi, policy) {
+      const local = chromeApi?.storage?.local;
+      if (!local || typeof local.set !== 'function') return false;
+      const normalized = normalizePolicyConfig(policy);
+      try {
+        await local.set({ [STORAGE_KEY_POLICY]: normalized });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    async function sendRuntimeRpc(chromeApi, msg) {
+      const runtime = chromeApi?.runtime;
+      const fn = runtime?.sendMessage;
+      if (typeof fn !== 'function') return null;
+      try {
+        if (fn.length >= 2) {
+          const res = await new Promise((resolve) => {
+            fn.call(runtime, msg, (val) => {
+              void chromeApi?.runtime?.lastError;
+              resolve(val ?? null);
+            });
+          });
+          return res;
+        }
+        const res = await fn.call(runtime, msg);
+        return res ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    return Object.freeze({ safeAsync, safePortPost, invokeChromeMethod, readPolicyStorage, writePolicyStorage, sendRuntimeRpc });
   })();
 
   // --- src/shared/dom-walker.mjs ---
-  const __gwap_m1_dom_walker = (() => {
+  const __gwap_m2_dom_walker = (() => {
     const EXCLUDED_TAG_NAMES = new Set([
       'MAT-SIDENAV',
       'BARD-SIDENAV',
@@ -695,9 +838,9 @@
   })();
 
   // --- src/shared/matcher.mjs ---
-  const __gwap_m2_matcher = (() => {
+  const __gwap_m3_matcher = (() => {
     const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget } = __gwap_m1_dom_walker;
+    const { collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget } = __gwap_m2_dom_walker;
 
     function normalizeTypographicText(raw = '') {
       return String(raw ?? '')
@@ -1254,10 +1397,10 @@
   })();
 
   // --- src/content/circuit-breaker.mjs ---
-  const __gwap_m3_circuit_breaker = (() => {
+  const __gwap_m4_circuit_breaker = (() => {
     const { ACTION_TIERS, BREAKER_STATES } = __gwap_m0_contracts;
-    const { extractFullTextDeep, getClassStr, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m1_dom_walker;
-    const { detectQuotaOrFatalError } = __gwap_m2_matcher;
+    const { extractFullTextDeep, getClassStr, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { detectQuotaOrFatalError } = __gwap_m3_matcher;
 
     const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
 
@@ -1629,8 +1772,8 @@
   })();
 
   // --- src/content/click-dispatcher.mjs ---
-  const __gwap_m4_click_dispatcher = (() => {
-    const { isDisabledElement } = __gwap_m1_dom_walker;
+  const __gwap_m5_click_dispatcher = (() => {
+    const { isDisabledElement } = __gwap_m2_dom_walker;
 
     /**
      * Framework-compatible human-like click sequence dispatcher.
@@ -1768,12 +1911,12 @@
   })();
 
   // --- src/content/engine.mjs ---
-  const __gwap_m5_engine = (() => {
+  const __gwap_m6_engine = (() => {
     const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m1_dom_walker;
-    const { isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m2_matcher;
-    const { evaluateCandidateWithBreaker, isStreamingIndicatorPresent, recordResponseFingerprint, resetTabBreaker } = __gwap_m3_circuit_breaker;
-    const { dispatchHumanClickSequence } = __gwap_m4_click_dispatcher;
+    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m3_matcher;
+    const { evaluateCandidateWithBreaker, isStreamingIndicatorPresent, recordResponseFingerprint, resetTabBreaker } = __gwap_m4_circuit_breaker;
+    const { dispatchHumanClickSequence } = __gwap_m5_click_dispatcher;
 
     const DEBOUNCE_MS = 120;
     const PORT_RECONNECT_DELAY_MS = 60;
@@ -2619,7 +2762,7 @@
   })();
 
   // --- src/content/hud.mjs ---
-  const __gwap_m6_hud = (() => {
+  const __gwap_m7_hud = (() => {
     const { BREAKER_STATES } = __gwap_m0_contracts;
 
     const HUD_HOST_ID = 'gwap-hud-host';
@@ -3080,9 +3223,10 @@
 
   // --- src/content/index.mjs ---
   (() => {
-    const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { createContentAutoPilot } = __gwap_m5_engine;
-    const { createInPageHud } = __gwap_m6_hud;
+    const { MSG_TYPES, STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
+    const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
+    const { createContentAutoPilot } = __gwap_m6_engine;
+    const { createInPageHud } = __gwap_m7_hud;
 
     function bootContentScript(globalEnv = globalThis) {
       const { window: win, document: doc, chrome, navigator: nav, location } = globalEnv;
@@ -3101,32 +3245,22 @@
       let currentPolicy = normalizePolicyConfig();
       let lastPathname = location?.pathname || '/app';
 
-      const persistGlobalEnabledAndOverride = async (nextGlobalEnabled) => {
-        currentPolicy = normalizePolicyConfig({ ...currentPolicy, globalEnabled: nextGlobalEnabled });
-        if (chrome?.storage?.local && typeof chrome.storage.local.set === 'function') {
-          try {
-            await chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
-          } catch {
-            // Ignore storage write errors in restricted contexts
-          }
-        }
-      };
-
-      const persistTier = async (nextTier) => {
-        currentPolicy = normalizePolicyConfig({ ...currentPolicy, approvalTier: nextTier });
-        if (chrome?.storage?.local && typeof chrome.storage.local.set === 'function') {
-          try {
-            await chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
-          } catch {
-            // Ignore storage write errors in restricted contexts
-          }
-        }
+      const syncMainWorldEnableHint = (active) => {
+        const rootEl = doc?.documentElement;
+        if (!rootEl?.dataset) return;
+        rootEl.dataset.gwapActive = active ? '1' : '0';
       };
 
       const syncHudFromEngine = () => {
         if (!hud || destroyed) return;
         const snap = engine ? engine.getStateSnapshot() : {};
+        syncMainWorldEnableHint(snap.effectiveEnabled !== false);
         hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+      };
+
+      const commitPolicy = async (patch) => {
+        currentPolicy = normalizePolicyConfig({ ...currentPolicy, ...patch });
+        await writePolicyStorage(chrome, currentPolicy);
       };
 
       const handleRouteCheck = () => {
@@ -3142,12 +3276,9 @@
       };
 
       const onStorageChanged = (changes, areaName) => {
-        if (destroyed) return;
-        if (areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
+        if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
         currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
-        if (engine) {
-          engine.updatePolicy(currentPolicy);
-        }
+        engine?.updatePolicy(currentPolicy);
         syncHudFromEngine();
       };
 
@@ -3159,6 +3290,7 @@
       const teardown = () => {
         if (destroyed) return;
         destroyed = true;
+        syncMainWorldEnableHint(false);
         engine?.stop();
         hud?.destroy();
         win.removeEventListener?.('popstate', handleRouteCheck);
@@ -3177,9 +3309,15 @@
           if (!engine) return;
           const snap = engine.getStateSnapshot();
           if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
-            // When global kill-switch is OFF, clicking resume on HUD re-enables global policy cleanly
+            // Isolate resume via SW so sibling tabs stay paused when global kill-switch was OFF
             engine.setTabOverride(null);
-            void persistGlobalEnabledAndOverride(true);
+            void sendRuntimeRpc(chrome, {
+              type: MSG_TYPES.SET_TAB_OVERRIDE,
+              sessionId: snap.sessionId,
+              enabled: null,
+              isolateOthers: true,
+            });
+            void commitPolicy({ globalEnabled: true });
             return;
           }
           const nextOverride = snap.effectiveEnabled ? false : null;
@@ -3188,18 +3326,17 @@
         onCycleTier: () => {
           if (!engine) return;
           const nextTier = engine.cycleApprovalTier();
-          void persistTier(nextTier);
+          void commitPolicy({ approvalTier: nextTier });
           syncHudFromEngine();
         },
         onResetBreaker: () => {
-          if (!engine) return;
-          engine.resetBreaker();
+          engine?.resetBreaker();
         },
       });
 
-      const startWithPolicy = (rawPolicy) => {
+      const startWithPolicy = (resolvedPolicy) => {
         if (engine || destroyed) return;
-        currentPolicy = normalizePolicyConfig(rawPolicy);
+        currentPolicy = normalizePolicyConfig(resolvedPolicy);
         hud.mount();
         engine = createContentAutoPilot({
           document: doc,
@@ -3210,6 +3347,7 @@
           initialPolicy: currentPolicy,
           onStateChange: (snap) => {
             if (!destroyed) {
+              syncMainWorldEnableHint(snap.effectiveEnabled !== false);
               hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
             }
           },
@@ -3219,35 +3357,14 @@
         syncHudFromEngine();
       };
 
-      const initFromStorage = async () => {
-        if (!chrome?.storage?.local || typeof chrome.storage.local.get !== 'function') {
-          startWithPolicy(undefined);
-          return;
-        }
-        try {
-          if (chrome.storage.local.get.length >= 2) {
-            const items = await new Promise((resolve) => {
-              chrome.storage.local.get([STORAGE_KEY_POLICY], resolve);
-            });
-            startWithPolicy(items?.[STORAGE_KEY_POLICY]);
-          } else {
-            const items = await chrome.storage.local.get([STORAGE_KEY_POLICY]);
-            startWithPolicy(items?.[STORAGE_KEY_POLICY]);
-          }
-        } catch {
-          startWithPolicy(undefined);
-        }
-      };
-
-      void initFromStorage();
+      void (async () => {
+        const storedPolicy = await readPolicyStorage(chrome);
+        startWithPolicy(storedPolicy);
+      })();
 
       chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
       chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
-
-      if (typeof win.addEventListener === 'function') {
-        win.addEventListener('popstate', handleRouteCheck);
-      }
-      // Chrome 102+ Navigation API catches SPA history.pushState/replaceState transitions cleanly
+      win.addEventListener?.('popstate', handleRouteCheck);
       win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);
 
       const instance = {

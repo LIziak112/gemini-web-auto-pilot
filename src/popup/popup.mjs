@@ -1,10 +1,14 @@
 import {
   BREAKER_STATES,
   MSG_TYPES,
-  STORAGE_KEY_POLICY,
   computeEffectiveEnabled,
   normalizePolicyConfig,
 } from '../shared/contracts.mjs';
+import {
+  readPolicyStorage,
+  sendRuntimeRpc,
+  writePolicyStorage,
+} from '../shared/chrome-bridge.mjs';
 
 const CUSTOM_LABELS_DEBOUNCE_MS = 250;
 
@@ -17,61 +21,6 @@ function clearChildren(el) {
 
 function isEffectiveEnabled(tab, globalEnabled) {
   return computeEffectiveEnabled(globalEnabled, tab?.tabEnabledOverride ?? null);
-}
-
-async function sendRuntimeMessage(chromeApi, msg) {
-  const fn = chromeApi?.runtime?.sendMessage;
-  if (typeof fn !== 'function') return null;
-
-  try {
-    if (fn.length >= 2) {
-      const res = await new Promise((resolve) => {
-        fn.call(chromeApi.runtime, msg, (val) => {
-          // Always read chrome.runtime.lastError so Chrome never logs an unchecked runtime error
-          void chromeApi?.runtime?.lastError;
-          resolve(val ?? null);
-        });
-      });
-      return res;
-    }
-    const res = await fn.call(chromeApi.runtime, msg);
-    return res ?? null;
-  } catch {
-    return null;
-  }
-}
-
-async function readPolicyFromStorage(chromeApi) {
-  const fn = chromeApi?.storage?.local?.get;
-  if (typeof fn !== 'function') return normalizePolicyConfig();
-
-  try {
-    let items;
-    if (fn.length >= 2) {
-      items = await new Promise((resolve) => {
-        fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY], (val) => {
-          void chromeApi?.runtime?.lastError;
-          resolve(val ?? {});
-        });
-      });
-    } else {
-      items = await fn.call(chromeApi.storage.local, [STORAGE_KEY_POLICY]);
-    }
-    return normalizePolicyConfig(items?.[STORAGE_KEY_POLICY]);
-  } catch {
-    return normalizePolicyConfig();
-  }
-}
-
-async function writePolicyToStorage(chromeApi, policy) {
-  const fn = chromeApi?.storage?.local?.set;
-  if (typeof fn !== 'function') return;
-
-  try {
-    await fn.call(chromeApi.storage.local, { [STORAGE_KEY_POLICY]: policy });
-  } catch {
-    // Ignore storage write failures
-  }
 }
 
 function formatTabDisplayName(tab) {
@@ -89,12 +38,14 @@ export function initPopup(env = globalThis) {
   const timerApi = env.timerApi || globalThis;
   if (!doc) return null;
 
-  const setTimer = typeof timerApi?.setTimeout === 'function'
-    ? timerApi.setTimeout.bind(timerApi)
-    : setTimeout;
-  const clearTimer = typeof timerApi?.clearTimeout === 'function'
-    ? timerApi.clearTimeout.bind(timerApi)
-    : clearTimeout;
+  const setTimer =
+    typeof timerApi?.setTimeout === 'function'
+      ? timerApi.setTimeout.bind(timerApi)
+      : setTimeout;
+  const clearTimer =
+    typeof timerApi?.clearTimeout === 'function'
+      ? timerApi.clearTimeout.bind(timerApi)
+      : clearTimeout;
 
   const globalEnabledEl = doc.getElementById('globalEnabled');
   const approvalTierEl = doc.getElementById('approvalTier');
@@ -122,6 +73,40 @@ export function initPopup(env = globalThis) {
     }
   };
 
+  const commitPolicyPatch = (patch) => {
+    policy = normalizePolicyConfig({ ...policy, ...patch });
+    void writePolicyStorage(chromeApi, policy);
+    renderTabs(lastTabs);
+  };
+
+  const handleToggleSingleTab = async (tab, effectiveEnabled) => {
+    const resumingFromGlobalOff = !policy.globalEnabled && !effectiveEnabled;
+    if (resumingFromGlobalOff) {
+      // Isolate resume: pause all sibling tabs before flipping globalEnabled ON so only THIS tab resumes!
+      for (let k = 0; k < lastTabs.length; k++) {
+        const sibling = lastTabs[k];
+        if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
+          await sendRuntimeRpc(chromeApi, {
+            type: MSG_TYPES.SET_TAB_OVERRIDE,
+            tabId: sibling.tabId,
+            enabled: false,
+          });
+        }
+      }
+      commitPolicyPatch({ globalEnabled: true });
+      syncForm();
+    }
+
+    const nextOverride = effectiveEnabled ? false : null;
+    await sendRuntimeRpc(chromeApi, {
+      type: MSG_TYPES.SET_TAB_OVERRIDE,
+      tabId: tab.tabId,
+      enabled: nextOverride,
+      ...(resumingFromGlobalOff ? { isolateOthers: true } : {}),
+    });
+    await refreshTabs();
+  };
+
   const renderTabs = (tabs = []) => {
     lastTabs = Array.isArray(tabs) ? tabs : [];
     if (!tabsListEl) return;
@@ -141,7 +126,9 @@ export function initPopup(env = globalThis) {
 
       const tripped = Boolean(tab.breakerState && tab.breakerState !== BREAKER_STATES.CLOSED);
       const effectiveEnabled = isEffectiveEnabled(tab, policy.globalEnabled);
-      const approvedCount = Number.isFinite(Number(tab.approvedCount)) ? Number(tab.approvedCount) : 0;
+      const approvedCount = Number.isFinite(Number(tab.approvedCount))
+        ? Number(tab.approvedCount)
+        : 0;
 
       const row = doc.createElement('div');
       row.className = 'tab-row';
@@ -177,9 +164,10 @@ export function initPopup(env = globalThis) {
 
       const sub = doc.createElement('div');
       sub.className = 'tab-sub';
-      sub.textContent = tripped && tab.breakerReason
-        ? `已放行 ${approvedCount} · ${tab.breakerReason}`
-        : `已放行 ${approvedCount}`;
+      sub.textContent =
+        tripped && tab.breakerReason
+          ? `已放行 ${approvedCount} · ${tab.breakerReason}`
+          : `已放行 ${approvedCount}`;
 
       meta.appendChild(title);
       meta.appendChild(sub);
@@ -193,20 +181,7 @@ export function initPopup(env = globalThis) {
       toggleBtn.setAttribute?.('data-action', 'toggle-tab');
       toggleBtn.setAttribute?.('data-tab-id', String(tab.tabId));
       toggleBtn.textContent = effectiveEnabled ? '暂停' : '恢复';
-      toggleBtn.addEventListener?.('click', async () => {
-        if (!policy.globalEnabled && !effectiveEnabled) {
-          // Resuming when global kill-switch is OFF turns globalEnabled back ON and clears override
-          commitPolicyPatch({ globalEnabled: true });
-          syncForm();
-        }
-        const nextOverride = effectiveEnabled ? false : null;
-        await sendRuntimeMessage(chromeApi, {
-          type: MSG_TYPES.SET_TAB_OVERRIDE,
-          tabId: tab.tabId,
-          enabled: nextOverride,
-        });
-        await refreshTabs();
-      });
+      toggleBtn.addEventListener?.('click', () => handleToggleSingleTab(tab, effectiveEnabled));
       actions.appendChild(toggleBtn);
 
       if (tripped) {
@@ -217,7 +192,7 @@ export function initPopup(env = globalThis) {
         resetBtn.setAttribute?.('data-tab-id', String(tab.tabId));
         resetBtn.textContent = '重置熔断';
         resetBtn.addEventListener?.('click', async () => {
-          await sendRuntimeMessage(chromeApi, {
+          await sendRuntimeRpc(chromeApi, {
             type: MSG_TYPES.RESET_TAB_BREAKER,
             tabId: tab.tabId,
           });
@@ -233,16 +208,10 @@ export function initPopup(env = globalThis) {
   };
 
   const refreshTabs = async () => {
-    const res = await sendRuntimeMessage(chromeApi, { type: MSG_TYPES.QUERY_ALL_TABS });
+    const res = await sendRuntimeRpc(chromeApi, { type: MSG_TYPES.QUERY_ALL_TABS });
     const tabs = Array.isArray(res?.tabs) ? res.tabs : [];
     renderTabs(tabs);
     return tabs;
-  };
-
-  const commitPolicyPatch = (patch) => {
-    policy = normalizePolicyConfig({ ...policy, ...patch });
-    void writePolicyToStorage(chromeApi, policy);
-    renderTabs(lastTabs);
   };
 
   globalEnabledEl?.addEventListener?.('change', () => {
@@ -281,7 +250,7 @@ export function initPopup(env = globalThis) {
   });
 
   const ready = (async () => {
-    policy = await readPolicyFromStorage(chromeApi);
+    policy = await readPolicyStorage(chromeApi);
     syncForm();
     await refreshTabs();
   })();

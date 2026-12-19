@@ -1,4 +1,13 @@
-import { STORAGE_KEY_POLICY, normalizePolicyConfig } from '../shared/contracts.mjs';
+import {
+  MSG_TYPES,
+  STORAGE_KEY_POLICY,
+  normalizePolicyConfig,
+} from '../shared/contracts.mjs';
+import {
+  readPolicyStorage,
+  sendRuntimeRpc,
+  writePolicyStorage,
+} from '../shared/chrome-bridge.mjs';
 import { createContentAutoPilot } from './engine.mjs';
 import { createInPageHud } from './hud.mjs';
 
@@ -19,32 +28,22 @@ export function bootContentScript(globalEnv = globalThis) {
   let currentPolicy = normalizePolicyConfig();
   let lastPathname = location?.pathname || '/app';
 
-  const persistGlobalEnabledAndOverride = async (nextGlobalEnabled) => {
-    currentPolicy = normalizePolicyConfig({ ...currentPolicy, globalEnabled: nextGlobalEnabled });
-    if (chrome?.storage?.local && typeof chrome.storage.local.set === 'function') {
-      try {
-        await chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
-      } catch {
-        // Ignore storage write errors in restricted contexts
-      }
-    }
-  };
-
-  const persistTier = async (nextTier) => {
-    currentPolicy = normalizePolicyConfig({ ...currentPolicy, approvalTier: nextTier });
-    if (chrome?.storage?.local && typeof chrome.storage.local.set === 'function') {
-      try {
-        await chrome.storage.local.set({ [STORAGE_KEY_POLICY]: currentPolicy });
-      } catch {
-        // Ignore storage write errors in restricted contexts
-      }
-    }
+  const syncMainWorldEnableHint = (active) => {
+    const rootEl = doc?.documentElement;
+    if (!rootEl?.dataset) return;
+    rootEl.dataset.gwapActive = active ? '1' : '0';
   };
 
   const syncHudFromEngine = () => {
     if (!hud || destroyed) return;
     const snap = engine ? engine.getStateSnapshot() : {};
+    syncMainWorldEnableHint(snap.effectiveEnabled !== false);
     hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+  };
+
+  const commitPolicy = async (patch) => {
+    currentPolicy = normalizePolicyConfig({ ...currentPolicy, ...patch });
+    await writePolicyStorage(chrome, currentPolicy);
   };
 
   const handleRouteCheck = () => {
@@ -60,12 +59,9 @@ export function bootContentScript(globalEnv = globalThis) {
   };
 
   const onStorageChanged = (changes, areaName) => {
-    if (destroyed) return;
-    if (areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
+    if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
     currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
-    if (engine) {
-      engine.updatePolicy(currentPolicy);
-    }
+    engine?.updatePolicy(currentPolicy);
     syncHudFromEngine();
   };
 
@@ -77,6 +73,7 @@ export function bootContentScript(globalEnv = globalThis) {
   const teardown = () => {
     if (destroyed) return;
     destroyed = true;
+    syncMainWorldEnableHint(false);
     engine?.stop();
     hud?.destroy();
     win.removeEventListener?.('popstate', handleRouteCheck);
@@ -95,9 +92,15 @@ export function bootContentScript(globalEnv = globalThis) {
       if (!engine) return;
       const snap = engine.getStateSnapshot();
       if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
-        // When global kill-switch is OFF, clicking resume on HUD re-enables global policy cleanly
+        // Isolate resume via SW so sibling tabs stay paused when global kill-switch was OFF
         engine.setTabOverride(null);
-        void persistGlobalEnabledAndOverride(true);
+        void sendRuntimeRpc(chrome, {
+          type: MSG_TYPES.SET_TAB_OVERRIDE,
+          sessionId: snap.sessionId,
+          enabled: null,
+          isolateOthers: true,
+        });
+        void commitPolicy({ globalEnabled: true });
         return;
       }
       const nextOverride = snap.effectiveEnabled ? false : null;
@@ -106,18 +109,17 @@ export function bootContentScript(globalEnv = globalThis) {
     onCycleTier: () => {
       if (!engine) return;
       const nextTier = engine.cycleApprovalTier();
-      void persistTier(nextTier);
+      void commitPolicy({ approvalTier: nextTier });
       syncHudFromEngine();
     },
     onResetBreaker: () => {
-      if (!engine) return;
-      engine.resetBreaker();
+      engine?.resetBreaker();
     },
   });
 
-  const startWithPolicy = (rawPolicy) => {
+  const startWithPolicy = (resolvedPolicy) => {
     if (engine || destroyed) return;
-    currentPolicy = normalizePolicyConfig(rawPolicy);
+    currentPolicy = normalizePolicyConfig(resolvedPolicy);
     hud.mount();
     engine = createContentAutoPilot({
       document: doc,
@@ -128,6 +130,7 @@ export function bootContentScript(globalEnv = globalThis) {
       initialPolicy: currentPolicy,
       onStateChange: (snap) => {
         if (!destroyed) {
+          syncMainWorldEnableHint(snap.effectiveEnabled !== false);
           hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
         }
       },
@@ -137,35 +140,14 @@ export function bootContentScript(globalEnv = globalThis) {
     syncHudFromEngine();
   };
 
-  const initFromStorage = async () => {
-    if (!chrome?.storage?.local || typeof chrome.storage.local.get !== 'function') {
-      startWithPolicy(undefined);
-      return;
-    }
-    try {
-      if (chrome.storage.local.get.length >= 2) {
-        const items = await new Promise((resolve) => {
-          chrome.storage.local.get([STORAGE_KEY_POLICY], resolve);
-        });
-        startWithPolicy(items?.[STORAGE_KEY_POLICY]);
-      } else {
-        const items = await chrome.storage.local.get([STORAGE_KEY_POLICY]);
-        startWithPolicy(items?.[STORAGE_KEY_POLICY]);
-      }
-    } catch {
-      startWithPolicy(undefined);
-    }
-  };
-
-  void initFromStorage();
+  void (async () => {
+    const storedPolicy = await readPolicyStorage(chrome);
+    startWithPolicy(storedPolicy);
+  })();
 
   chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
   chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
-
-  if (typeof win.addEventListener === 'function') {
-    win.addEventListener('popstate', handleRouteCheck);
-  }
-  // Chrome 102+ Navigation API catches SPA history.pushState/replaceState transitions cleanly
+  win.addEventListener?.('popstate', handleRouteCheck);
   win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);
 
   const instance = {

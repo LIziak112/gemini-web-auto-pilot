@@ -9,6 +9,39 @@ function clampDelayMs(value) {
   return Math.min(MAX_TICK_DELAY_MS, Math.max(MIN_TICK_DELAY_MS, Math.round(num)));
 }
 
+function createEmptyEntry(tabId, now, meta = {}) {
+  return {
+    tabId,
+    sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : '',
+    port: null,
+    url: typeof meta.url === 'string' ? meta.url : '',
+    title: typeof meta.title === 'string' ? meta.title : '',
+    routePath: typeof meta.routePath === 'string' && meta.routePath ? meta.routePath : '/app',
+    approvedCount:
+      typeof meta.approvedCount === 'number' && Number.isFinite(meta.approvedCount)
+        ? Math.max(0, Math.floor(meta.approvedCount))
+        : 0,
+    breakerState:
+      typeof meta.breakerState === 'string' && meta.breakerState.length > 0
+        ? meta.breakerState
+        : BREAKER_STATES.CLOSED,
+    breakerReason: typeof meta.breakerReason === 'string' ? meta.breakerReason : '',
+    tabEnabledOverride:
+      meta.tabEnabledOverride === null || typeof meta.tabEnabledOverride === 'boolean'
+        ? meta.tabEnabledOverride
+        : null,
+    isStreamingActive: meta.isStreamingActive === true,
+    isHidden: typeof meta.isHidden === 'boolean' ? meta.isHidden : null,
+    lastDomMutationAt: typeof meta.lastDomMutationAt === 'number' ? meta.lastDomMutationAt : now,
+    lastActivityAt: typeof meta.lastActivityAt === 'number' ? meta.lastActivityAt : now,
+    connectedAt: typeof meta.connectedAt === 'number' ? meta.connectedAt : now,
+    lastSeenAt: typeof meta.lastSeenAt === 'number' ? meta.lastSeenAt : now,
+    pendingSyncOverride: false,
+    pendingSyncReset: false,
+    timers: new Map(),
+  };
+}
+
 export class TabRegistry {
   constructor({ timerApi = globalThis, nowFn = () => Date.now() } = {}) {
     this.timerApi = timerApi;
@@ -24,6 +57,14 @@ export class TabRegistry {
     return this.tabs.get(tabId) ?? null;
   }
 
+  findTabIdBySessionId(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') return null;
+    for (const entry of this.tabs.values()) {
+      if (entry.sessionId === sessionId) return entry.tabId;
+    }
+    return null;
+  }
+
   hydrateFromSession(snapshots = []) {
     if (!Array.isArray(snapshots)) return 0;
     let restored = 0;
@@ -36,6 +77,9 @@ export class TabRegistry {
       if (existing) {
         if (!existing.url && typeof snap.url === 'string') existing.url = snap.url;
         if (!existing.title && typeof snap.title === 'string') existing.title = snap.title;
+        if (!existing.sessionId && typeof snap.sessionId === 'string') {
+          existing.sessionId = snap.sessionId;
+        }
         if (
           typeof snap.approvedCount === 'number' &&
           Number.isFinite(snap.approvedCount) &&
@@ -51,7 +95,6 @@ export class TabRegistry {
         ) {
           existing.breakerState = snap.breakerState;
           existing.breakerReason = typeof snap.breakerReason === 'string' ? snap.breakerReason : '';
-          existing.pendingSyncReset = false;
         }
         if (
           !existing.pendingSyncOverride &&
@@ -64,34 +107,7 @@ export class TabRegistry {
         continue;
       }
 
-      this.tabs.set(snap.tabId, {
-        tabId: snap.tabId,
-        port: null,
-        url: typeof snap.url === 'string' ? snap.url : '',
-        title: typeof snap.title === 'string' ? snap.title : '',
-        routePath: typeof snap.routePath === 'string' ? snap.routePath : '/app',
-        approvedCount:
-          typeof snap.approvedCount === 'number' && Number.isFinite(snap.approvedCount)
-            ? Math.max(0, Math.floor(snap.approvedCount))
-            : 0,
-        breakerState:
-          typeof snap.breakerState === 'string' && snap.breakerState.length > 0
-            ? snap.breakerState
-            : BREAKER_STATES.CLOSED,
-        breakerReason: typeof snap.breakerReason === 'string' ? snap.breakerReason : '',
-        tabEnabledOverride:
-          snap.tabEnabledOverride === null || typeof snap.tabEnabledOverride === 'boolean'
-            ? snap.tabEnabledOverride
-            : null,
-        isStreamingActive: snap.isStreamingActive === true,
-        lastDomMutationAt: typeof snap.lastDomMutationAt === 'number' ? snap.lastDomMutationAt : now,
-        lastActivityAt: typeof snap.lastActivityAt === 'number' ? snap.lastActivityAt : now,
-        connectedAt: typeof snap.connectedAt === 'number' ? snap.connectedAt : now,
-        lastSeenAt: typeof snap.lastSeenAt === 'number' ? snap.lastSeenAt : now,
-        pendingSyncOverride: false,
-        pendingSyncReset: false,
-        timers: new Map(),
-      });
+      this.tabs.set(snap.tabId, createEmptyEntry(snap.tabId, now, snap));
       restored += 1;
     }
     return restored;
@@ -109,33 +125,15 @@ export class TabRegistry {
       return existing;
     }
 
-    const entry = {
-      tabId,
-      port,
-      url: typeof meta.url === 'string' ? meta.url : '',
-      title: typeof meta.title === 'string' ? meta.title : '',
-      routePath: '/app',
-      approvedCount: 0,
-      breakerState: BREAKER_STATES.CLOSED,
-      breakerReason: '',
-      tabEnabledOverride: null,
-      isStreamingActive: false,
-      lastDomMutationAt: now,
-      lastActivityAt: now,
-      connectedAt: now,
-      lastSeenAt: now,
-      pendingSyncOverride: false,
-      pendingSyncReset: false,
-      timers: new Map(),
-    };
+    const entry = createEmptyEntry(tabId, now, meta);
+    entry.port = port;
     this.tabs.set(tabId, entry);
     return entry;
   }
 
   detachPort(tabId, disconnectedPort) {
     const entry = this.tabs.get(tabId);
-    if (!entry) return false;
-    if (entry.port !== disconnectedPort) return false;
+    if (!entry || entry.port !== disconnectedPort) return false;
 
     this.clearTabTimers(tabId);
     entry.port = null;
@@ -152,9 +150,17 @@ export class TabRegistry {
         ? { ...rawPatch, ...rawPatch.payload }
         : rawPatch || {};
 
+    if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
+      entry.sessionId = patch.sessionId;
+    }
     if (typeof patch.url === 'string' && patch.url.length > 0) entry.url = patch.url;
     if (typeof patch.title === 'string' && patch.title.length > 0) entry.title = patch.title;
-    if (typeof patch.routePath === 'string' && patch.routePath.length > 0) entry.routePath = patch.routePath;
+    if (typeof patch.routePath === 'string' && patch.routePath.length > 0) {
+      entry.routePath = patch.routePath;
+    }
+    if (typeof patch.isHidden === 'boolean') {
+      entry.isHidden = patch.isHidden;
+    }
     if (typeof patch.approvedCount === 'number' && Number.isFinite(patch.approvedCount)) {
       const nextCount = Math.max(0, Math.floor(patch.approvedCount));
       if (nextCount !== entry.approvedCount) {
@@ -267,6 +273,7 @@ export class TabRegistry {
       .sort((a, b) => a.tabId - b.tabId)
       .map((entry) => ({
         tabId: entry.tabId,
+        sessionId: entry.sessionId,
         url: entry.url,
         title: entry.title,
         routePath: entry.routePath,
@@ -275,6 +282,7 @@ export class TabRegistry {
         breakerReason: entry.breakerReason,
         tabEnabledOverride: entry.tabEnabledOverride,
         isStreamingActive: entry.isStreamingActive,
+        isHidden: entry.isHidden,
         lastDomMutationAt: entry.lastDomMutationAt,
         lastActivityAt: entry.lastActivityAt,
         connectedAt: entry.connectedAt,

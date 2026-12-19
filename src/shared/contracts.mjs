@@ -54,35 +54,77 @@ function clampInt(val, min, max, fallback) {
   return Math.min(max, Math.max(min, Math.round(num)));
 }
 
+function parseCustomAllowLabels(rawLabels) {
+  const items = Array.isArray(rawLabels)
+    ? rawLabels
+    : typeof rawLabels === 'string'
+      ? rawLabels.split(/[,，\n]/)
+      : [];
+  if (items.length === 0) return [];
+
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < items.length && out.length < 50; i++) {
+    const trimmed = String(items[i] ?? '').trim();
+    if (!trimmed || trimmed.length > 48) continue;
+    const dedupeKey = trimmed.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 export function normalizePolicyConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  let customAllowLabels = [];
-  if (Array.isArray(src.customAllowLabels)) {
-    customAllowLabels = src.customAllowLabels
-      .map((item) => String(item ?? '').trim())
-      .filter((item) => item.length > 0 && item.length <= 48)
-      .slice(0, 50);
-  } else if (typeof src.customAllowLabels === 'string') {
-    customAllowLabels = src.customAllowLabels
-      .split(/[,，\n]/)
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0 && item.length <= 48)
-      .slice(0, 50);
-  }
-
   return {
-    globalEnabled: typeof src.globalEnabled === 'boolean' ? src.globalEnabled : DEFAULT_POLICY_CONFIG.globalEnabled,
-    approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
-    autoAdvanceTask: typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
-    autoClickContinue: typeof src.autoClickContinue === 'boolean' ? src.autoClickContinue : DEFAULT_POLICY_CONFIG.autoClickContinue,
-    allowQuickYesChips: typeof src.allowQuickYesChips === 'boolean' ? src.allowQuickYesChips : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
-    showInPageHud: typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
+    globalEnabled:
+      typeof src.globalEnabled === 'boolean'
+        ? src.globalEnabled
+        : DEFAULT_POLICY_CONFIG.globalEnabled,
+    approvalTier: VALID_TIERS.has(src.approvalTier)
+      ? src.approvalTier
+      : DEFAULT_POLICY_CONFIG.approvalTier,
+    autoAdvanceTask:
+      typeof src.autoAdvanceTask === 'boolean'
+        ? src.autoAdvanceTask
+        : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
+    autoClickContinue:
+      typeof src.autoClickContinue === 'boolean'
+        ? src.autoClickContinue
+        : DEFAULT_POLICY_CONFIG.autoClickContinue,
+    allowQuickYesChips:
+      typeof src.allowQuickYesChips === 'boolean'
+        ? src.allowQuickYesChips
+        : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
+    showInPageHud:
+      typeof src.showInPageHud === 'boolean'
+        ? src.showInPageHud
+        : DEFAULT_POLICY_CONFIG.showInPageHud,
     clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
     settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
-    elementCooldownMs: clampInt(src.elementCooldownMs, 500, 60_000, DEFAULT_POLICY_CONFIG.elementCooldownMs),
-    maxConsecutiveContinues: clampInt(src.maxConsecutiveContinues, 1, 200, DEFAULT_POLICY_CONFIG.maxConsecutiveContinues),
-    customAllowLabels,
+    elementCooldownMs: clampInt(
+      src.elementCooldownMs,
+      500,
+      60_000,
+      DEFAULT_POLICY_CONFIG.elementCooldownMs,
+    ),
+    maxConsecutiveContinues: clampInt(
+      src.maxConsecutiveContinues,
+      1,
+      200,
+      DEFAULT_POLICY_CONFIG.maxConsecutiveContinues,
+    ),
+    customAllowLabels: parseCustomAllowLabels(src.customAllowLabels),
   };
+}
+
+export function normalizeTabOverride(enabledOrNull, globalEnabled = true) {
+  const normalized = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
+  if (normalized === true && globalEnabled === true) {
+    return null;
+  }
+  return normalized;
 }
 
 let fallbackSeq = 0;
