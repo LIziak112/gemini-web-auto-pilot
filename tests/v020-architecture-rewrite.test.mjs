@@ -22,7 +22,8 @@ import { evaluateCandidateWithBreaker } from '../src/content/circuit-breaker.mjs
 import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
 import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
 import { initPopup } from '../src/popup/popup.mjs';
-import { bundleEntry } from '../scripts/build.mjs';
+import { analyzeModuleSource, bundleEntry, maskNonCodeRegions } from '../scripts/build.mjs';
+import { createDomMutationMonitor } from '../src/content/dom-observer.mjs';
 import { createMockDocument } from './e2e/harness-fixture.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -470,4 +471,191 @@ test('v0.2.0 [Perf-6]: Single-pass collectPageScanSnapshot, streaming pure-text 
   assert.equal(roleBtnClicks, 1);
 
   engine.stop();
+});
+
+test('v0.2.0 [Interrogate-7]: Resolves all 7 adversarial interrogate findings (lexer ++/regex, stop-attr hide, cooldown wake, reload badge reset, pointer-events:none, ASCII-quoted quota, and user-query/nested-alert parity)', async () => {
+  // 1. Lexer disambiguates postfix `a++ / b` division vs `if (cond) /foo'bar/` and `{ foo(); }\n/re/`
+  const divMasked = maskNonCodeRegions('const x = a++ / b + c / d;\nconst z = 1;');
+  assert.ok(divMasked.includes('a++ / b + c / d;'), 'Postfix ++ division must not be masked as regex');
+  const postBlockParsed = analyzeModuleSource(
+    "if (ok) { foo(); }\n/export const fake = 0;/.test(s);\nif (cond) /foo'bar/.test(s);\nexport const real = 1;",
+    'lexer-edge.mjs',
+  );
+  assert.deepEqual(postBlockParsed.exports, [{ local: 'real', exported: 'real' }]);
+
+  // 2. Stop button hidden via style/hidden/class/disabled attributes inside <input-area> wakes monitor
+  const { doc, win, body, main } = createMockDocument('/app/interrogate', true);
+  let stopWakes = 0;
+  let observerInstance = null;
+  const monitor = createDomMutationMonitor({
+    window: {
+      MutationObserver: class {
+        constructor(cb) {
+          this.cb = cb;
+          observerInstance = this;
+        }
+        observe(_t, opts) {
+          this.opts = opts;
+        }
+        disconnect() {}
+      },
+    },
+    observedShadowRoots: new WeakSet(),
+    onStopIndicatorRemoved: () => {
+      stopWakes += 1;
+    },
+  });
+  monitor.start(body);
+  assert.ok(observerInstance.opts.attributeFilter.includes('style'));
+  const inputArea = el(doc, 'input-area', {}, []);
+  const stopBtn = el(doc, 'button', { 'data-test-id': 'stop-button' }, ['Stop']);
+  inputArea.appendChild(stopBtn);
+  body.appendChild(inputArea);
+  observerInstance.cb([{ type: 'attributes', attributeName: 'style', target: stopBtn }]);
+  assert.equal(stopWakes, 1, 'Attribute hide on Stop button inside <input-area> must fire onStopIndicatorRemoved');
+  monitor.stop();
+  inputArea.remove();
+
+  // 3. WAKE_TICK re-scans after elementCooldownMs expires on persistent PERMISSION_ALLOW button
+  let nowMs = 1000;
+  let portListener = null;
+  const persistentBtn = el(doc, 'button', {}, ['Always allow']);
+  main.appendChild(el(doc, 'div', { class: 'tool-confirmation-card' }, [persistentBtn]));
+  const engine = createContentAutoPilot({
+    document: doc,
+    window: win,
+    chrome: {
+      runtime: {
+        id: 'ext',
+        connect: () => ({
+          postMessage() {},
+          disconnect() {},
+          onMessage: {
+            addListener(fn) {
+              portListener = fn;
+            },
+          },
+          onDisconnect: { addListener() {} },
+        }),
+      },
+    },
+    navigator: {},
+    location: win.location,
+    timerApi: {
+      now: () => nowMs,
+      setTimeout: () => 1,
+      clearTimeout() {},
+    },
+  });
+  engine.start();
+  assert.equal(persistentBtn.clickCount, 1);
+  nowMs += 3000; // Past 2500ms elementCooldownMs with zero DOM mutations
+  portListener({ type: MSG_TYPES.WAKE_TICK });
+  assert.equal(persistentBtn.clickCount, 2, 'WAKE_TICK after cooldown expiry must not be permanently short-circuited');
+  engine.stop();
+  main.childNodes = [];
+
+  // 4. Hidden-tab pointer-events:none with opacity:1 OR opacity:0 with getAnimations:[] + transitionDuration:0.2s is rejected
+  const idleTransBtn = el(doc, 'button', {}, ['Always allow']);
+  idleTransBtn._style.opacity = '0';
+  idleTransBtn._style.transitionDuration = '0.2s';
+  idleTransBtn.getAnimations = () => [];
+  body.appendChild(idleTransBtn);
+  assert.equal(isElementVisibleAndEnabled(idleTransBtn), false);
+
+  const ptrNoneBtn = el(doc, 'button', {}, ['Always allow']);
+  ptrNoneBtn._style.opacity = '1';
+  ptrNoneBtn._style.pointerEvents = 'none';
+  ptrNoneBtn.getAnimations = () => [{ playState: 'running' }];
+  body.appendChild(ptrNoneBtn);
+  assert.equal(isElementVisibleAndEnabled(ptrNoneBtn), false);
+  idleTransBtn.remove();
+  ptrNoneBtn.remove();
+
+  // 5. Genuine English quota error wrapped in ASCII quotes still trips TRIPPED_QUOTA
+  const quotedQuotaResp = el(doc, 'model-response', { 'data-message-id': 'q-1' }, [
+    '"You have reached your daily limit. Please try again later."',
+  ]);
+  main.appendChild(quotedQuotaResp);
+  const qState = createTabSessionState('/app/interrogate', 1000);
+  const qEval = evaluateCandidateWithBreaker({
+    root: body,
+    candidate: { tier: ACTION_TIERS.PERMISSION_ALLOW },
+    policyConfig: DEFAULT_POLICY_CONFIG,
+    tabState: qState,
+    nowMs: 5000,
+  });
+  assert.equal(qEval.decision, 'TRIPPED');
+  assert.equal(qState.breakerState, BREAKER_STATES.TRIPPED_QUOTA);
+  quotedQuotaResp.remove();
+
+  // 6. <user-query> child [data-message-id] never leaks into latestResponseEl, and nested alerts never duplicate
+  const uqWithId = el(doc, 'user-query', {}, [
+    el(doc, 'div', { 'data-message-id': 'user-msg-1' }, ['Prompt']),
+  ]);
+  const nestedAlert = el(doc, 'div', { role: 'alert' }, [
+    el(doc, 'div', { class: 'error-banner' }, ['Rate limit exceeded']),
+  ]);
+  main.appendChild(uqWithId);
+  body.appendChild(nestedAlert);
+  const snap = collectPageScanSnapshot(body);
+  assert.equal(snap.latestResponseEl, null);
+  assert.equal(snap.alertNodes.length, 1);
+
+  // 7. Full-page reload (new sessionId on TAB_READY) invalidates cached SW badge and re-applies OFF badge
+  const badgeCalls = [];
+  let swOnConnect = null;
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onConnect: {
+          addListener(fn) {
+            swOnConnect = fn;
+          },
+          removeListener() {},
+        },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      storage: {
+        local: {
+          get(k) {
+            return Promise.resolve({ [k]: { globalEnabled: false } });
+          },
+        },
+        onChanged: { addListener() {}, removeListener() {} },
+      },
+      action: {
+        setBadgeText(arg) {
+          badgeCalls.push(arg);
+          return Promise.resolve();
+        },
+        setBadgeBackgroundColor: () => Promise.resolve(),
+      },
+    },
+  });
+  const makePort = () => {
+    let onMsg = null;
+    return {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { tab: { id: 42, url: 'https://gemini.google.com/app/42', title: 'T42' } },
+      postMessage() {},
+      onMessage: {
+        addListener(fn) {
+          onMsg = fn;
+        },
+      },
+      onDisconnect: { addListener() {} },
+      emit: (m) => onMsg(m),
+    };
+  };
+  await sw.ready;
+  const p1 = makePort();
+  swOnConnect(p1);
+  p1.emit({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sess-1', approvedCount: 0 } });
+  const countBeforeReload = badgeCalls.length;
+  const p2 = makePort();
+  swOnConnect(p2);
+  p2.emit({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sess-2', approvedCount: 0 } });
+  assert.ok(badgeCalls.length > countBeforeReload, 'New sessionId on TAB_READY must re-apply badge after page reload');
+  sw.dispose();
 });

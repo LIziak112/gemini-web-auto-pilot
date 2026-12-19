@@ -996,9 +996,16 @@ const __gwap_m3_service_worker = (() => {
         switch (msg.type) {
           case MSG_TYPES.TAB_READY:
           case MSG_TYPES.TAB_TELEMETRY: {
+            const prevSessionId = registry.get(tabId)?.sessionId || '';
             const updated = registry.updateTelemetry(tabId, msg);
             if (updated) {
-              if (msg.type === MSG_TYPES.TAB_READY) flushPendingCommandsToPort(updated);
+              if (msg.type === MSG_TYPES.TAB_READY) {
+                // Full-page reloads reset Chrome's per-tab action badge; invalidate cached side-effects on new session!
+                if (prevSessionId && updated.sessionId && updated.sessionId !== prevSessionId) {
+                  lastBadgeByTab.delete(tabId);
+                }
+                flushPendingCommandsToPort(updated);
+              }
               syncTabSideEffects(updated);
               ensureActivePoll();
               void persistSessionSnapshots();

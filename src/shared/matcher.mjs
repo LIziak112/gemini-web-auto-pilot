@@ -307,12 +307,17 @@ export function selectBestActions(
 
   const results = [];
   let nextCooldownRemainingMs = 0;
+  let earliestCooldownExpiryMs = 0;
   for (const winner of bestByGroup.values()) {
     if (tabState?.clickedCooldownMap) {
       const lastClickedAt = tabState.clickedCooldownMap.get(winner.button);
       if (lastClickedAt !== undefined) {
         const elapsed = nowMs - lastClickedAt;
         if (elapsed < cfg.elementCooldownMs) {
+          const expiresAt = lastClickedAt + cfg.elementCooldownMs;
+          if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
+            earliestCooldownExpiryMs = expiresAt;
+          }
           if (
             winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
             typeof tabState.lastDomMutationAt === 'number' &&
@@ -331,6 +336,9 @@ export function selectBestActions(
   }
 
   results.sort((a, b) => b.score - a.score);
+  if (earliestCooldownExpiryMs > 0) {
+    results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
+  }
   if (results.length === 0 && nextCooldownRemainingMs > 0) {
     results.cooldownRetryMs = nextCooldownRemainingMs;
   }

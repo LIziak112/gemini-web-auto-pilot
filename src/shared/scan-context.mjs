@@ -24,6 +24,12 @@ const STREAMING_PRUNE_TAGS = new Set([
   'SVG',
 ]);
 
+// Subtree state bitflags propagated down the single-pass DFS stack:
+const FLAG_EXCLUDED_FOR_ACTIONS = 1; // Inside <input-area> (only scanned for Stop button)
+const FLAG_INSIDE_USER_QUERY = 2; // Inside <user-query> (excluded from latestResponseEl fallback)
+const FLAG_INSIDE_ALERT = 4; // Inside an already-captured alert banner (prevents nested alert duplication)
+const FLAG_INSIDE_MODEL_RESPONSE = 8; // Inside <model-response> (prevents nested elements overwriting enclosing turn)
+
 function isDescendantAcrossShadow(node, ancestor) {
   let cur = node;
   let depth = 0;
@@ -42,12 +48,6 @@ function isDescendantAcrossShadow(node, ancestor) {
   return false;
 }
 
-/**
- * Single-pass flat-tree DOM snapshot collector.
- * Replaces 6 separate full-document DFS walks (`isStreamingIndicatorPresent` x2,
- * `findTopmostBlockingModal` x2, `collectCandidateButtonsFast`, `extractSystemQuotaCandidateText`,
- * and `findLatestResponseElement` x2) with ONE iterative zero-closure pass.
- */
 export function collectPageScanSnapshot(root) {
   const snapshot = {
     isStreaming: false,
@@ -65,7 +65,6 @@ export function collectPageScanSnapshot(root) {
   let lastFallbackMsg = null;
   const allCandidates = [];
 
-  // Bitmask flags per stack item: 1 = insideExcludedForButtons (e.g., <input-area> where Stop button lives)
   const stackNodes = [root];
   const stackFlags = [0];
 
@@ -82,29 +81,29 @@ export function collectPageScanSnapshot(root) {
         continue;
       }
 
-      // 1. Streaming indicator check (runs even inside <input-area>!)
       if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
         snapshot.isStreaming = true;
       }
 
-      // 2. Determine whether subtree is excluded from action button / modal / response collection
-      if ((nextFlags & 1) === 0 && isExcludedSubtreeNode(node, tag)) {
-        // Only descend into <input-area> / .input-area-container if we haven't found a streaming indicator yet
+      if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0 && isExcludedSubtreeNode(node, tag)) {
         if (
           !snapshot.isStreaming &&
           (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))
         ) {
-          nextFlags |= 1;
+          nextFlags |= FLAG_EXCLUDED_FOR_ACTIONS;
         } else {
           continue;
         }
       }
 
-      if ((nextFlags & 1) === 0) {
+      if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
         const cls = getClassStr(node);
         const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
 
-        // 3. Blocking modal & CDK backdrop tracking
+        if (tag === 'USER-QUERY') {
+          nextFlags |= FLAG_INSIDE_USER_QUERY;
+        }
+
         if (
           cls &&
           cls.includes('cdk-overlay-backdrop') &&
@@ -123,32 +122,36 @@ export function collectPageScanSnapshot(root) {
           lastOverlayDialog = node;
         }
 
-        // 4. System alert / quota banner tracking
         if (
-          role === 'alert' ||
-          tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-          (cls &&
-            (cls.includes('error-banner') ||
-              cls.includes('quota-banner') ||
-              cls.includes('rate-limit')))
+          (nextFlags & FLAG_INSIDE_ALERT) === 0 &&
+          (role === 'alert' ||
+            tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+            (cls &&
+              (cls.includes('error-banner') ||
+                cls.includes('quota-banner') ||
+                cls.includes('rate-limit'))))
         ) {
           if (isElementVisibleAndEnabled(node)) {
             snapshot.alertNodes.push(node);
+            nextFlags |= FLAG_INSIDE_ALERT;
           }
         }
 
-        // 5. Latest response element tracking
-        if (tag === 'MODEL-RESPONSE') {
-          lastModelResponse = node;
-        } else if (
-          tag !== 'USER-QUERY' &&
-          typeof node.getAttribute === 'function' &&
-          node.getAttribute('data-message-id')
-        ) {
-          lastFallbackMsg = node;
+        if ((nextFlags & FLAG_INSIDE_USER_QUERY) === 0) {
+          if (tag === 'MODEL-RESPONSE') {
+            if ((nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0) {
+              lastModelResponse = node;
+              nextFlags |= FLAG_INSIDE_MODEL_RESPONSE;
+            }
+          } else if (
+            (nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0 &&
+            typeof node.getAttribute === 'function' &&
+            node.getAttribute('data-message-id')
+          ) {
+            lastFallbackMsg = node;
+          }
         }
 
-        // 6. Action button candidate collection
         if (isButtonCandidateElement(node, tag, role, cls)) {
           allCandidates.push(node);
           if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {

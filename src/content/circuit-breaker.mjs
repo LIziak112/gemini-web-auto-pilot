@@ -29,7 +29,7 @@ const STREAMING_SCAN_SKIP_TAGS = new Set([
 
 const MAX_RECENT_FINGERPRINTS = 6;
 const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
-const ENCLOSED_QUOTATION_REGEX = /^(?:["'“”‘’「」『』]).*(?:["'“”‘’「」『』])[.。!！]?$/s;
+const ENCLOSED_CJK_QUOTATION_REGEX = /^(?:“[^”]+”|「[^」]+」|『[^』]+』)[.。!！]?$/s;
 
 export function computeTextFingerprint(text) {
   const norm = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -159,7 +159,7 @@ export function buildQuotaCandidateTextFromSnapshot(pageSnapshot) {
     if (
       prose &&
       prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS &&
-      !ENCLOSED_QUOTATION_REGEX.test(prose)
+      !ENCLOSED_CJK_QUOTATION_REGEX.test(prose)
     ) {
       segments.push(prose);
     }

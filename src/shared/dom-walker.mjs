@@ -389,48 +389,32 @@ export function findAncestorAcrossShadow(startEl, predicate) {
   return null;
 }
 
-function hasPositiveCssDuration(durationStr) {
-  if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
-  return durationStr.split(',').some((part) => Number.parseFloat(part.trim()) > 0);
-}
-
-function canTolerateHiddenZeroOpacity(btn, win) {
+function canTolerateHiddenEnterAnimation(btn) {
   let sawAnimationApi = false;
   let cur = btn;
   let depth = 0;
 
   while (cur && depth < 24) {
-    if (cur.nodeType === 1) {
-      if (typeof cur.getAnimations === 'function') {
-        sawAnimationApi = true;
-        try {
-          const anims = cur.getAnimations();
-          if (
-            Array.isArray(anims) &&
-            anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-          ) {
-            return true;
-          }
-        } catch {
-          // ignore restricted animation inspection
+    if (cur.nodeType === 1 && typeof cur.getAnimations === 'function') {
+      sawAnimationApi = true;
+      try {
+        const anims = cur.getAnimations();
+        if (
+          Array.isArray(anims) &&
+          anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+        ) {
+          return true;
         }
-      }
-      if (win && typeof win.getComputedStyle === 'function') {
-        const st = win.getComputedStyle(cur);
-        if (st) {
-          if (
-            hasPositiveCssDuration(st.transitionDuration) ||
-            (st.animationName && st.animationName !== 'none' && hasPositiveCssDuration(st.animationDuration))
-          ) {
-            return true;
-          }
-        }
+      } catch {
+        // ignore restricted animation inspection
       }
     }
     cur = getParentAcrossShadow(cur);
     depth += 1;
   }
 
+  // When Web Animations API is present (real Chromium), require an actual active/pending enter animation;
+  // do NOT fall back to static CSS transition-duration (which Material buttons declare even at rest!).
   return !sawAnimationApi;
 }
 
@@ -487,10 +471,12 @@ export function isElementVisibleAndEnabled(btn) {
   if (win && typeof win.getComputedStyle === 'function') {
     const style = win.getComputedStyle(btn);
     if (style) {
-      const isTransparentOrUnclickable =
-        style.pointerEvents === 'none' || Number.parseFloat(style.opacity ?? '1') === 0;
-      if (isTransparentOrUnclickable) {
-        if (!isHiddenTab || !canTolerateHiddenZeroOpacity(btn, win)) {
+      const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
+      const isPointerNone = style.pointerEvents === 'none';
+      if (isZeroOpacity || isPointerNone) {
+        // Frame-0 enter animations freeze at opacity: 0 (sometimes accompanied by pointer-events: none).
+        // Non-zero opacity with pointer-events: none is NEVER a frame-0 fade-in and is always unclickable!
+        if (!isHiddenTab || !isZeroOpacity || !canTolerateHiddenEnterAnimation(btn)) {
           return false;
         }
       }

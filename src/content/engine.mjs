@@ -68,6 +68,7 @@ export function createContentAutoPilot(env = {}) {
   let debounceTimer = null;
   let deferTimer = null;
   let hasPendingDeferredScan = false;
+  let pendingCooldownExpiresAtMs = 0;
   let needsHistoricalCapture = false;
   let domGeneration = 1;
   let lastScannedGeneration = 0;
@@ -99,6 +100,7 @@ export function createContentAutoPilot(env = {}) {
     clearTimer(deferTimer);
     deferTimer = null;
     hasPendingDeferredScan = false;
+    pendingCooldownExpiresAtMs = 0;
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
     }
@@ -138,8 +140,11 @@ export function createContentAutoPilot(env = {}) {
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
       if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+        const cooldownExpired =
+          pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
         if (
           !hasPendingDeferredScan &&
+          !cooldownExpired &&
           !tabState.isStreamingActive &&
           domGeneration === lastScannedGeneration &&
           (location?.pathname || tabState.routePath) === tabState.routePath
@@ -334,6 +339,7 @@ export function createContentAutoPilot(env = {}) {
 
     const nowMs = getNow();
     const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
+    pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
     if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
       scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
       lastScannedGeneration = scanStartGen;
@@ -379,7 +385,9 @@ export function createContentAutoPilot(env = {}) {
       if (evalResult.decision === 'EXECUTE_NOW') {
         tabState.isStreamingActive = false;
         tabState.hasLiveSessionActivity = true;
-        tabState.clickedCooldownMap.set(candidate.button, getNow());
+        const clickedAt = getNow();
+        tabState.clickedCooldownMap.set(candidate.button, clickedAt);
+        pendingCooldownExpiresAtMs = clickedAt + policy.elementCooldownMs;
         markDirty();
         executed += 1;
 

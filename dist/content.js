@@ -665,48 +665,32 @@
       return null;
     }
 
-    function hasPositiveCssDuration(durationStr) {
-      if (typeof durationStr !== 'string' || !durationStr.trim()) return false;
-      return durationStr.split(',').some((part) => Number.parseFloat(part.trim()) > 0);
-    }
-
-    function canTolerateHiddenZeroOpacity(btn, win) {
+    function canTolerateHiddenEnterAnimation(btn) {
       let sawAnimationApi = false;
       let cur = btn;
       let depth = 0;
 
       while (cur && depth < 24) {
-        if (cur.nodeType === 1) {
-          if (typeof cur.getAnimations === 'function') {
-            sawAnimationApi = true;
-            try {
-              const anims = cur.getAnimations();
-              if (
-                Array.isArray(anims) &&
-                anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-              ) {
-                return true;
-              }
-            } catch {
-              // ignore restricted animation inspection
+        if (cur.nodeType === 1 && typeof cur.getAnimations === 'function') {
+          sawAnimationApi = true;
+          try {
+            const anims = cur.getAnimations();
+            if (
+              Array.isArray(anims) &&
+              anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+            ) {
+              return true;
             }
-          }
-          if (win && typeof win.getComputedStyle === 'function') {
-            const st = win.getComputedStyle(cur);
-            if (st) {
-              if (
-                hasPositiveCssDuration(st.transitionDuration) ||
-                (st.animationName && st.animationName !== 'none' && hasPositiveCssDuration(st.animationDuration))
-              ) {
-                return true;
-              }
-            }
+          } catch {
+            // ignore restricted animation inspection
           }
         }
         cur = getParentAcrossShadow(cur);
         depth += 1;
       }
 
+      // When Web Animations API is present (real Chromium), require an actual active/pending enter animation;
+      // do NOT fall back to static CSS transition-duration (which Material buttons declare even at rest!).
       return !sawAnimationApi;
     }
 
@@ -763,10 +747,12 @@
       if (win && typeof win.getComputedStyle === 'function') {
         const style = win.getComputedStyle(btn);
         if (style) {
-          const isTransparentOrUnclickable =
-            style.pointerEvents === 'none' || Number.parseFloat(style.opacity ?? '1') === 0;
-          if (isTransparentOrUnclickable) {
-            if (!isHiddenTab || !canTolerateHiddenZeroOpacity(btn, win)) {
+          const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
+          const isPointerNone = style.pointerEvents === 'none';
+          if (isZeroOpacity || isPointerNone) {
+            // Frame-0 enter animations freeze at opacity: 0 (sometimes accompanied by pointer-events: none).
+            // Non-zero opacity with pointer-events: none is NEVER a frame-0 fade-in and is always unclickable!
+            if (!isHiddenTab || !isZeroOpacity || !canTolerateHiddenEnterAnimation(btn)) {
               return false;
             }
           }
@@ -1421,12 +1407,17 @@
 
       const results = [];
       let nextCooldownRemainingMs = 0;
+      let earliestCooldownExpiryMs = 0;
       for (const winner of bestByGroup.values()) {
         if (tabState?.clickedCooldownMap) {
           const lastClickedAt = tabState.clickedCooldownMap.get(winner.button);
           if (lastClickedAt !== undefined) {
             const elapsed = nowMs - lastClickedAt;
             if (elapsed < cfg.elementCooldownMs) {
+              const expiresAt = lastClickedAt + cfg.elementCooldownMs;
+              if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
+                earliestCooldownExpiryMs = expiresAt;
+              }
               if (
                 winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
                 typeof tabState.lastDomMutationAt === 'number' &&
@@ -1445,6 +1436,9 @@
       }
 
       results.sort((a, b) => b.score - a.score);
+      if (earliestCooldownExpiryMs > 0) {
+        results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
+      }
       if (results.length === 0 && nextCooldownRemainingMs > 0) {
         results.cooldownRetryMs = nextCooldownRemainingMs;
       }
@@ -1479,7 +1473,7 @@
 
     const MAX_RECENT_FINGERPRINTS = 6;
     const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
-    const ENCLOSED_QUOTATION_REGEX = /^(?:["'“”‘’「」『』]).*(?:["'“”‘’「」『』])[.。!！]?$/s;
+    const ENCLOSED_CJK_QUOTATION_REGEX = /^(?:“[^”]+”|「[^」]+」|『[^』]+』)[.。!！]?$/s;
 
     function computeTextFingerprint(text) {
       const norm = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -1609,7 +1603,7 @@
         if (
           prose &&
           prose.length <= SHORT_QUOTA_RESPONSE_MAX_CHARS &&
-          !ENCLOSED_QUOTATION_REGEX.test(prose)
+          !ENCLOSED_CJK_QUOTATION_REGEX.test(prose)
         ) {
           segments.push(prose);
         }
@@ -1823,6 +1817,12 @@
       'SVG',
     ]);
 
+    // Subtree state bitflags propagated down the single-pass DFS stack:
+    const FLAG_EXCLUDED_FOR_ACTIONS = 1; // Inside <input-area> (only scanned for Stop button)
+    const FLAG_INSIDE_USER_QUERY = 2; // Inside <user-query> (excluded from latestResponseEl fallback)
+    const FLAG_INSIDE_ALERT = 4; // Inside an already-captured alert banner (prevents nested alert duplication)
+    const FLAG_INSIDE_MODEL_RESPONSE = 8; // Inside <model-response> (prevents nested elements overwriting enclosing turn)
+
     function isDescendantAcrossShadow(node, ancestor) {
       let cur = node;
       let depth = 0;
@@ -1841,12 +1841,6 @@
       return false;
     }
 
-    /**
-     * Single-pass flat-tree DOM snapshot collector.
-     * Replaces 6 separate full-document DFS walks (`isStreamingIndicatorPresent` x2,
-     * `findTopmostBlockingModal` x2, `collectCandidateButtonsFast`, `extractSystemQuotaCandidateText`,
-     * and `findLatestResponseElement` x2) with ONE iterative zero-closure pass.
-     */
     function collectPageScanSnapshot(root) {
       const snapshot = {
         isStreaming: false,
@@ -1864,7 +1858,6 @@
       let lastFallbackMsg = null;
       const allCandidates = [];
 
-      // Bitmask flags per stack item: 1 = insideExcludedForButtons (e.g., <input-area> where Stop button lives)
       const stackNodes = [root];
       const stackFlags = [0];
 
@@ -1881,29 +1874,29 @@
             continue;
           }
 
-          // 1. Streaming indicator check (runs even inside <input-area>!)
           if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
             snapshot.isStreaming = true;
           }
 
-          // 2. Determine whether subtree is excluded from action button / modal / response collection
-          if ((nextFlags & 1) === 0 && isExcludedSubtreeNode(node, tag)) {
-            // Only descend into <input-area> / .input-area-container if we haven't found a streaming indicator yet
+          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0 && isExcludedSubtreeNode(node, tag)) {
             if (
               !snapshot.isStreaming &&
               (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))
             ) {
-              nextFlags |= 1;
+              nextFlags |= FLAG_EXCLUDED_FOR_ACTIONS;
             } else {
               continue;
             }
           }
 
-          if ((nextFlags & 1) === 0) {
+          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
             const cls = getClassStr(node);
             const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
 
-            // 3. Blocking modal & CDK backdrop tracking
+            if (tag === 'USER-QUERY') {
+              nextFlags |= FLAG_INSIDE_USER_QUERY;
+            }
+
             if (
               cls &&
               cls.includes('cdk-overlay-backdrop') &&
@@ -1922,32 +1915,36 @@
               lastOverlayDialog = node;
             }
 
-            // 4. System alert / quota banner tracking
             if (
-              role === 'alert' ||
-              tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-              (cls &&
-                (cls.includes('error-banner') ||
-                  cls.includes('quota-banner') ||
-                  cls.includes('rate-limit')))
+              (nextFlags & FLAG_INSIDE_ALERT) === 0 &&
+              (role === 'alert' ||
+                tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+                (cls &&
+                  (cls.includes('error-banner') ||
+                    cls.includes('quota-banner') ||
+                    cls.includes('rate-limit'))))
             ) {
               if (isElementVisibleAndEnabled(node)) {
                 snapshot.alertNodes.push(node);
+                nextFlags |= FLAG_INSIDE_ALERT;
               }
             }
 
-            // 5. Latest response element tracking
-            if (tag === 'MODEL-RESPONSE') {
-              lastModelResponse = node;
-            } else if (
-              tag !== 'USER-QUERY' &&
-              typeof node.getAttribute === 'function' &&
-              node.getAttribute('data-message-id')
-            ) {
-              lastFallbackMsg = node;
+            if ((nextFlags & FLAG_INSIDE_USER_QUERY) === 0) {
+              if (tag === 'MODEL-RESPONSE') {
+                if ((nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0) {
+                  lastModelResponse = node;
+                  nextFlags |= FLAG_INSIDE_MODEL_RESPONSE;
+                }
+              } else if (
+                (nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0 &&
+                typeof node.getAttribute === 'function' &&
+                node.getAttribute('data-message-id')
+              ) {
+                lastFallbackMsg = node;
+              }
             }
 
-            // 6. Action button candidate collection
             if (isButtonCandidateElement(node, tag, role, cls)) {
               allCandidates.push(node);
               if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
@@ -2142,7 +2139,7 @@
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class'],
+      attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
     };
 
     const PURE_PROSE_LEAF_TAGS = new Set([
@@ -2277,6 +2274,9 @@
             if (!m) continue;
 
             const isAttrMutation = m.type === 'attributes';
+            if (isAttrMutation && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
+              stopRemoved = true;
+            }
             if (m.removedNodes && m.removedNodes.length > 0) {
               for (let r = 0; r < m.removedNodes.length; r++) {
                 const rem = m.removedNodes[r];
@@ -2709,6 +2709,7 @@
       let debounceTimer = null;
       let deferTimer = null;
       let hasPendingDeferredScan = false;
+      let pendingCooldownExpiresAtMs = 0;
       let needsHistoricalCapture = false;
       let domGeneration = 1;
       let lastScannedGeneration = 0;
@@ -2740,6 +2741,7 @@
         clearTimer(deferTimer);
         deferTimer = null;
         hasPendingDeferredScan = false;
+        pendingCooldownExpiresAtMs = 0;
         for (const handle of pendingClickTimers) {
           clearTimer(handle);
         }
@@ -2779,8 +2781,11 @@
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
           if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+            const cooldownExpired =
+              pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
             if (
               !hasPendingDeferredScan &&
+              !cooldownExpired &&
               !tabState.isStreamingActive &&
               domGeneration === lastScannedGeneration &&
               (location?.pathname || tabState.routePath) === tabState.routePath
@@ -2975,6 +2980,7 @@
 
         const nowMs = getNow();
         const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
+        pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
         if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
           scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
           lastScannedGeneration = scanStartGen;
@@ -3020,7 +3026,9 @@
           if (evalResult.decision === 'EXECUTE_NOW') {
             tabState.isStreamingActive = false;
             tabState.hasLiveSessionActivity = true;
-            tabState.clickedCooldownMap.set(candidate.button, getNow());
+            const clickedAt = getNow();
+            tabState.clickedCooldownMap.set(candidate.button, clickedAt);
+            pendingCooldownExpiresAtMs = clickedAt + policy.elementCooldownMs;
             markDirty();
             executed += 1;
 

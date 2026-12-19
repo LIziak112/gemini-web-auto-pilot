@@ -9,7 +9,7 @@ const OBSERVER_OPTIONS = {
   childList: true,
   subtree: true,
   attributes: true,
-  attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class'],
+  attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
 };
 
 const PURE_PROSE_LEAF_TAGS = new Set([
@@ -144,6 +144,9 @@ export function createDomMutationMonitor({
         if (!m) continue;
 
         const isAttrMutation = m.type === 'attributes';
+        if (isAttrMutation && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
+          stopRemoved = true;
+        }
         if (m.removedNodes && m.removedNodes.length > 0) {
           for (let r = 0; r < m.removedNodes.length; r++) {
             const rem = m.removedNodes[r];
