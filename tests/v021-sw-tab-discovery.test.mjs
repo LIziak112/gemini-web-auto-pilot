@@ -201,8 +201,8 @@ test('v0.2.1 [Repro-1]: Pre-existing open Gemini tabs are discovered via chrome.
       2,
       'Unreachable non-discarded Gemini tab 801 must be lazily injected with MAIN + ISOLATED content scripts',
     );
-    assert.deepEqual(executedScripts[0].target, { tabId: 801 });
-    assert.deepEqual(executedScripts[1].target, { tabId: 801 });
+    assert.deepEqual(executedScripts[0].target, { tabId: 801, allFrames: true });
+    assert.deepEqual(executedScripts[1].target, { tabId: 801, allFrames: true });
   } finally {
     sw.dispose();
   }

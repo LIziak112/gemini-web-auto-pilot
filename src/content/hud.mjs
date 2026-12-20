@@ -1,4 +1,5 @@
 import { BREAKER_STATES } from '../shared/contracts.mjs';
+import { isEligibleChatRoute } from '../shared/rules.mjs';
 
 const HUD_HOST_ID = 'gwap-hud-host';
 const DRAG_DEADZONE_PX = 4;
@@ -94,7 +95,9 @@ function formatHudState(state = {}) {
   const effectiveEnabled = state.effectiveEnabled !== false;
   const tier = state.approvalTier || 'always';
   const tierText = TIER_LABELS[tier] || tier;
-  const count = Number.isFinite(Number(state.approvedCount)) ? Number(state.approvedCount) : 0;
+  const rawCount =
+    state.displayApprovedCount !== undefined ? state.displayApprovedCount : state.approvedCount;
+  const count = Number.isFinite(Number(rawCount)) ? Number(rawCount) : 0;
 
   if (isTripped) {
     const reason = BREAKER_LABELS[breakerState] || state.breakerReason || '异常';
@@ -109,6 +112,14 @@ function formatHudState(state = {}) {
     return {
       visualState: 'paused',
       label: count > 0 ? `已暂停 · ${count}` : '已暂停',
+      isTripped: false,
+    };
+  }
+
+  if (typeof state.routePath === 'string' && state.routePath.length > 0 && !isEligibleChatRoute(state.routePath)) {
+    return {
+      visualState: 'paused',
+      label: count > 0 ? `非对话页 · ${count}` : '非对话页',
       isTripped: false,
     };
   }

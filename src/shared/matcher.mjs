@@ -95,16 +95,43 @@ function isNonActionOverlayElement(el) {
   return false;
 }
 
+export function isSemanticConfirmationCard(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const cls = getClassStr(el);
+  if (cls && (cls.includes('tool-confirmation-card') || cls.includes('confirmation-card'))) {
+    return true;
+  }
+  if (typeof el.getAttribute === 'function') {
+    const rawTestId = el.getAttribute('data-test-id');
+    if (rawTestId) {
+      const testId = rawTestId.toLowerCase();
+      if (
+        testId === 'confirmation-action-card' ||
+        testId === 'confirmation-card' ||
+        testId.includes('confirmation-action-card') ||
+        testId.includes('tool-confirmation') ||
+        testId.includes('approval-card')
+      ) {
+        return true;
+      }
+    }
+    const rawCardStyle = el.getAttribute('data-card-style');
+    if (rawCardStyle) {
+      const cardStyle = rawCardStyle.toLowerCase();
+      if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isDedicatedConfirmationCard(el) {
   if (!el || el.nodeType !== 1) return false;
+  if (isSemanticConfirmationCard(el)) return true;
   const tag = getUpperTag(el);
   if (tag === 'MAT-CARD') return true;
-  const cls = getClassStr(el);
-  return (
-    cls.includes('mat-mdc-card') ||
-    cls.includes('tool-confirmation-card') ||
-    cls.includes('confirmation-card')
-  );
+  return getClassStr(el).includes('mat-mdc-card');
 }
 
 function isResponseTurnContainer(el) {
@@ -116,8 +143,25 @@ function isResponseTurnContainer(el) {
 function isMainChatWorkspace(el) {
   const tag = getUpperTag(el);
   if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
-  const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
-  if (role === 'main') return true;
+  if (typeof el.getAttribute === 'function') {
+    const role = el.getAttribute('role');
+    if (role === 'main' || role === 'log') return true;
+    if (el.getAttribute('data-message-id')) return true;
+    const rawTestId = el.getAttribute('data-test-id');
+    if (rawTestId) {
+      const testId = rawTestId.toLowerCase();
+      if (
+        testId.includes('chat') ||
+        testId.includes('conversation') ||
+        testId.includes('thread') ||
+        testId.includes('agent') ||
+        testId.includes('response') ||
+        testId.includes('turn')
+      ) {
+        return true;
+      }
+    }
+  }
   return getClassStr(el).includes('chat-container');
 }
 
@@ -172,6 +216,15 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
   if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
+  const semanticCard = findAncestorAcrossShadow(btn, isSemanticConfirmationCard);
+  if (semanticCard && matchInfo.tier !== ACTION_TIERS.CONTINUE_STREAM) {
+    const enclosingBlockingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
+    if (enclosingBlockingModal && !isSafeControlSurface(enclosingBlockingModal)) {
+      return false;
+    }
+    return isSafeControlSurface(semanticCard);
+  }
+
   const dialog = findAncestorAcrossShadow(btn, isAnyDialogElement);
   if (dialog) {
     if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
@@ -223,6 +276,7 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
 
 export function resolveActionGroupContainer(btn) {
   const group = findAncestorAcrossShadow(btn, (el) => {
+    if (isDedicatedConfirmationCard(el)) return true;
     const tag = getUpperTag(el);
     if (
       tag === 'MAT-DIALOG-ACTIONS' ||

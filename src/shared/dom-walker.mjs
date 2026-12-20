@@ -160,7 +160,10 @@ export function isExcludedSubtreeNode(el, precomputedTag) {
       if (
         EXCLUDED_TEST_IDS.has(testId) ||
         testId.includes('sidenav') ||
-        testId.includes('suggestion')
+        testId.includes('suggestion') ||
+        testId.includes('input-area') ||
+        testId.includes('composer') ||
+        testId.includes('prompt-input')
       ) {
         return true;
       }
@@ -590,10 +593,15 @@ export function hasEditableTextInputsDeep(container) {
       if (!NON_TEXT_INPUT_TYPES.has(type)) {
         isTextControl = true;
       }
+    } else if (node.isContentEditable === true) {
+      isTextControl = true;
     } else if (typeof node.getAttribute === 'function') {
       const ce = node.getAttribute('contenteditable');
-      if (ce === 'true' || ce === '') {
-        isTextControl = true;
+      if (ce !== null) {
+        const ceNorm = ce.trim().toLowerCase();
+        if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') {
+          isTextControl = true;
+        }
       }
     }
 

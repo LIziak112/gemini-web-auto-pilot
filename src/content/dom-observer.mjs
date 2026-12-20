@@ -1,6 +1,7 @@
 import {
   findAncestorAcrossShadow,
   getUpperTag,
+  isButtonCandidateElement,
   isExcludedSubtreeNode,
 } from '../shared/dom-walker.mjs';
 import { isStopOrStreamingElement } from './circuit-breaker.mjs';
@@ -8,6 +9,7 @@ import { isStopOrStreamingElement } from './circuit-breaker.mjs';
 const OBSERVER_OPTIONS = {
   childList: true,
   subtree: true,
+  characterData: true,
   attributes: true,
   attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
 };
@@ -46,9 +48,17 @@ function containsUserQueryElement(node) {
   return false;
 }
 
+function isInsideInteractiveControl(node) {
+  if (!node) return false;
+  const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+  if (!el) return false;
+  return Boolean(findAncestorAcrossShadow(el, (anc) => isButtonCandidateElement(anc)));
+}
+
 function isPureProseElementAddition(el) {
   const tag = getUpperTag(el);
   if (!PURE_PROSE_LEAF_TAGS.has(tag) || el.shadowRoot) return false;
+  if (isInsideInteractiveControl(el)) return false;
   if (typeof el.getAttribute === 'function' && el.getAttribute('role') !== null) {
     return false;
   }
@@ -188,10 +198,21 @@ export function createDomMutationMonitor({
               }
             } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
               hasContentMutation = true;
+              if (isInsideInteractiveControl(m.target)) {
+                sawOnlyTextOrPureProse = false;
+                hasStructuralOrControlMutation = true;
+              }
             }
           }
           if (!sawOnlyTextOrPureProse && !isExcludedOrHudTarget(m.target)) {
             hasStructuralOrControlMutation = true;
+          }
+        } else if (m.type === 'characterData') {
+          if (m.target && !isExcludedOrHudTarget(m.target)) {
+            hasContentMutation = true;
+            if (isInsideInteractiveControl(m.target)) {
+              hasStructuralOrControlMutation = true;
+            }
           }
         } else if (m.target && !isExcludedOrHudTarget(m.target)) {
           hasContentMutation = true;

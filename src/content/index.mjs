@@ -24,6 +24,14 @@ export function bootContentScript(globalEnv = globalThis) {
     return win.__GWAP_BOOTED__;
   }
 
+  const isTopFrame = (() => {
+    try {
+      return !win.top || win === win.top;
+    } catch {
+      return false;
+    }
+  })();
+
   const instanceOwnerToken = generateRuntimeId('owner');
   let engine = null;
   let hud = null;
@@ -57,10 +65,10 @@ export function bootContentScript(globalEnv = globalThis) {
   claimMainWorldOwnership();
 
   const syncHudFromEngine = () => {
-    if (!hud || destroyed) return;
+    if (destroyed) return;
     const snap = engine ? engine.getStateSnapshot() : {};
     syncMainWorldEnableHint(snap.effectiveEnabled !== false);
-    hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+    hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
   };
 
   const commitPolicy = async (patch) => {
@@ -120,7 +128,7 @@ export function bootContentScript(globalEnv = globalThis) {
     }
   };
 
-  hud = createInPageHud({
+  hud = isTopFrame ? createInPageHud({
     document: doc,
     window: win,
     onToggleEnabled: () => {
@@ -147,14 +155,20 @@ export function bootContentScript(globalEnv = globalThis) {
       syncHudFromEngine();
     },
     onResetBreaker: () => {
-      engine?.resetBreaker();
+      if (!engine) return;
+      const snap = engine.getStateSnapshot();
+      engine.resetBreaker();
+      void sendRuntimeRpc(chrome, {
+        type: MSG_TYPES.RESET_TAB_BREAKER,
+        sessionId: snap.sessionId,
+      });
     },
-  });
+  }) : null;
 
   const startWithPolicy = (resolvedPolicy) => {
     if (engine || destroyed) return;
     currentPolicy = normalizePolicyConfig(resolvedPolicy);
-    hud.mount();
+    hud?.mount();
     engine = createContentAutoPilot({
       document: doc,
       window: win,
@@ -165,7 +179,7 @@ export function bootContentScript(globalEnv = globalThis) {
       onStateChange: (snap) => {
         if (!destroyed) {
           syncMainWorldEnableHint(snap.effectiveEnabled !== false);
-          hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+          hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
         }
       },
       onContextInvalidated: teardown,

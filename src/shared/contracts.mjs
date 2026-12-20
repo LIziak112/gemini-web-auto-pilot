@@ -31,6 +31,7 @@ export const MSG_TYPES = Object.freeze({
   QUERY_ALL_TABS: 'QUERY_ALL_TABS',
   RESET_TAB_BREAKER: 'RESET_TAB_BREAKER',
   SET_TAB_OVERRIDE: 'SET_TAB_OVERRIDE',
+  SYNC_APPROVED_COUNT: 'SYNC_APPROVED_COUNT',
 });
 
 export const DEFAULT_POLICY_CONFIG = Object.freeze({
@@ -156,11 +157,14 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     hasLiveSessionActivity: false,
     consecutiveContinues: 0,
     approvedCount: 0,
+    subframeApprovedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',
     recentResponseFingerprints: [],
     lastResponseLength: 0,
     breakerState: BREAKER_STATES.CLOSED,
     breakerReason: '',
+    subframeBreakerState: BREAKER_STATES.CLOSED,
+    subframeBreakerReason: '',
   };
 }

@@ -33,6 +33,7 @@ const __gwap_m0_contracts = (() => {
     QUERY_ALL_TABS: 'QUERY_ALL_TABS',
     RESET_TAB_BREAKER: 'RESET_TAB_BREAKER',
     SET_TAB_OVERRIDE: 'SET_TAB_OVERRIDE',
+    SYNC_APPROVED_COUNT: 'SYNC_APPROVED_COUNT',
   });
 
   const DEFAULT_POLICY_CONFIG = Object.freeze({
@@ -158,12 +159,15 @@ const __gwap_m0_contracts = (() => {
       hasLiveSessionActivity: false,
       consecutiveContinues: 0,
       approvedCount: 0,
+      subframeApprovedCount: 0,
       lastActionLabel: '',
       lastResponseFingerprint: '',
       recentResponseFingerprints: [],
       lastResponseLength: 0,
       breakerState: BREAKER_STATES.CLOSED,
       breakerReason: '',
+      subframeBreakerState: BREAKER_STATES.CLOSED,
+      subframeBreakerReason: '',
     };
   }
 

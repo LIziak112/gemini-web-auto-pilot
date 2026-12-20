@@ -411,3 +411,225 @@ test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate H
 
   sw.dispose();
 });
+
+
+test('v0.2.3 [Interrogate-1]: isEligibleChatRoute blocks query/hash-suffixed disallowed routes and protocol-relative // paths', () => {
+  assert.equal(isEligibleChatRoute('/settings?tab=privacy'), false);
+  assert.equal(isEligibleChatRoute('/settings#section'), false);
+  assert.equal(isEligibleChatRoute('/u/0/customize?ref=1'), false);
+  assert.equal(isEligibleChatRoute('//evil.com/app'), false);
+  assert.equal(isEligibleChatRoute('/agent/c_96c87de4896aaf5f?hl=zh-CN'), true);
+});
+
+test('v0.2.3 [Interrogate-2]: hasEditableTextInputsDeep blocks contenteditable="plaintext-only" inside confirmation-action-card', () => {
+  const { doc } = createMockDocument('/agent/plaintext-ce', false);
+  doc.body.childNodes.length = 0;
+  const root = doc.createElement('div', { id: 'root' });
+  const { section } = buildRealAgentModeConfirmationCard(doc);
+  const inlineEditor = doc.createElement('div', { contenteditable: 'plaintext-only' });
+  inlineEditor.textContent = 'editable command override';
+  section.appendChild(inlineEditor);
+  root.appendChild(section);
+  doc.body.appendChild(root);
+
+  const actions = selectBestActions(doc.body, DEFAULT_POLICY, { routePath: '/agent/plaintext-ce' }, Date.now());
+  assert.equal(actions.length, 0, 'Card containing contenteditable="plaintext-only" must never be auto-clicked');
+});
+
+test('v0.2.3 [Interrogate-3]: Subframe 240s port rotation is idempotent by sessionId (zero double-counting), and top-frame reload/route-change clears stale subframe counts', async () => {
+  const connectListeners = new Set();
+  const topPosted = [];
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onConnect: { addListener: (fn) => connectListeners.add(fn), removeListener: (fn) => connectListeners.delete(fn) },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      tabs: { onRemoved: { addListener() {}, removeListener() {} }, update: async () => ({}) },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      alarms: { create() {}, onAlarm: { addListener() {}, removeListener() {} } },
+    },
+  });
+  await sw.ready;
+
+  const makePort = (frameId, url) => {
+    const msgListeners = new Set();
+    const discListeners = new Set();
+    const posted = [];
+    return {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { frameId, tab: { id: 88, url, title: 'Tab 88' } },
+      posted,
+      postMessage: (m) => {
+        posted.push(m);
+        if (frameId === 0) topPosted.push(m);
+      },
+      onMessage: { addListener: (fn) => msgListeners.add(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.add(fn) },
+      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
+      emitDisc: () => { for (const fn of discListeners) fn(); },
+    };
+  };
+
+  const top1 = makePort(0, 'https://gemini.google.com/agent/1');
+  for (const fn of connectListeners) fn(top1);
+  top1.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'top-1', routePath: '/agent/1', approvedCount: 0 } });
+
+  // Subframe connects, approves 1 card, then rotates port twice with the SAME sessionId
+  const sub1 = makePort(5, 'https://gemini.google.com/agent/frame');
+  for (const fn of connectListeners) fn(sub1);
+  sub1.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sf-same', routePath: '/agent/frame', approvedCount: 1 } });
+  assert.equal(sw.registry.get(88).approvedCount, 1);
+
+  sub1.emitDisc();
+  const sub2 = makePort(5, 'https://gemini.google.com/agent/frame');
+  for (const fn of connectListeners) fn(sub2);
+  sub2.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sf-same', routePath: '/agent/frame', approvedCount: 1 } });
+  assert.equal(sw.registry.get(88).approvedCount, 1, 'Port rotation with same subframe sessionId must stay 1 (not 2)');
+
+  sub2.emitDisc();
+  // Now top frame reloads to a new document (top-2 on /agent/2) -> stale subframe count must reset to 0
+  top1.emitDisc();
+  const top2 = makePort(0, 'https://gemini.google.com/agent/2');
+  for (const fn of connectListeners) fn(top2);
+  top2.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'top-2', routePath: '/agent/2', approvedCount: 0 } });
+  assert.equal(sw.registry.get(88).approvedCount, 0, 'Top-frame reload with new sessionId must reset stale subframe count to 0');
+  assert.equal(sw.registry.get(88).subframeApprovedCount, 0);
+
+  sw.dispose();
+});
+
+test('v0.2.3 [Interrogate-4]: Top-frame HUD pause and SPA navigation to /settings propagate SET_TAB_OVERRIDE(false) to subframes, and multiple subframes do not collide on SCHEDULE_TICK timers', async () => {
+  const clock = createVirtualClock(10_000);
+  const connectListeners = new Set();
+  const sw = initBackgroundServiceWorker({
+    timerApi: clock.createUnthrottledTimerApi('sw-sf'),
+    chromeApi: {
+      runtime: {
+        onConnect: { addListener: (fn) => connectListeners.add(fn), removeListener: (fn) => connectListeners.delete(fn) },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      tabs: { onRemoved: { addListener() {}, removeListener() {} }, update: async () => ({}) },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      alarms: { create() {}, onAlarm: { addListener() {}, removeListener() {} } },
+    },
+  });
+  await sw.ready;
+
+  const makePort = (frameId) => {
+    const msgListeners = new Set();
+    const posted = [];
+    return {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { frameId, tab: { id: 99, url: 'https://gemini.google.com/agent/run', title: 'Agent' } },
+      posted,
+      postMessage: (m) => posted.push(m),
+      onMessage: { addListener: (fn) => msgListeners.add(fn) },
+      onDisconnect: { addListener() {} },
+      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
+    };
+  };
+
+  const top = makePort(0);
+  const subA = makePort(10);
+  const subB = makePort(11);
+  for (const p of [top, subA, subB]) {
+    for (const fn of connectListeners) fn(p);
+  }
+  top.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 't-99', routePath: '/agent/run', approvedCount: 0 } });
+  subA.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sa-99', routePath: '/agent/f1', approvedCount: 0 } });
+  subB.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sb-99', routePath: '/agent/f2', approvedCount: 0 } });
+
+  // Both subframes schedule animation_settle simultaneously -> neither must overwrite the other!
+  subA.emitMsg({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 150, reason: 'animation_settle' });
+  subB.emitMsg({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 150, reason: 'animation_settle' });
+  clock.advanceBy(200);
+  assert.equal(subA.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).length, 1, 'subA must receive WAKE_TICK');
+  assert.equal(subB.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).length, 1, 'subB must receive WAKE_TICK');
+
+  // Top-frame HUD pause (TAB_TELEMETRY with tabEnabledOverride: false) propagates to both subframes
+  subA.posted.length = 0;
+  top.emitMsg({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { sessionId: 't-99', routePath: '/agent/run', tabEnabledOverride: false, approvedCount: 0 },
+  });
+  assert.ok(
+    subA.posted.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
+    'Top-frame HUD pause must send SET_TAB_OVERRIDE(false) to subframes',
+  );
+
+  // Resume top frame, then SPA-navigate top frame to /settings -> subframes must be paused!
+  top.emitMsg({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { sessionId: 't-99', routePath: '/agent/run', tabEnabledOverride: null, approvedCount: 0 },
+  });
+  subA.posted.length = 0;
+  top.emitMsg({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { sessionId: 't-99', routePath: '/settings', tabEnabledOverride: null, approvedCount: 0 },
+  });
+  assert.ok(
+    subA.posted.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
+    'Top-frame SPA navigation to /settings must pause subframes',
+  );
+
+  sw.dispose();
+});
+
+test('v0.2.3 [Interrogate-5]: Subframe circuit-breaker trip propagates to top frame and survives routine top-frame CLOSED telemetry until explicit reset', async () => {
+  const connectListeners = new Set();
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onConnect: { addListener: (fn) => connectListeners.add(fn), removeListener: (fn) => connectListeners.delete(fn) },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      tabs: { onRemoved: { addListener() {}, removeListener() {} }, update: async () => ({}) },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+      alarms: { create() {}, onAlarm: { addListener() {}, removeListener() {} } },
+    },
+  });
+  await sw.ready;
+
+  const makePort = (frameId) => {
+    const msgListeners = new Set();
+    const posted = [];
+    return {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { frameId, tab: { id: 105, url: 'https://gemini.google.com/agent/q', title: 'Quota' } },
+      posted,
+      postMessage: (m) => posted.push(m),
+      onMessage: { addListener: (fn) => msgListeners.add(fn) },
+      onDisconnect: { addListener() {} },
+      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
+    };
+  };
+
+  const top = makePort(0);
+  const sub = makePort(7);
+  for (const p of [top, sub]) {
+    for (const fn of connectListeners) fn(p);
+  }
+  top.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 't-105', routePath: '/agent/q', breakerState: 'CLOSED' } });
+  sub.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 's-105', routePath: '/agent/sub', breakerState: 'CLOSED' } });
+
+  // Subframe trips TRIPPED_QUOTA
+  sub.emitMsg({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { sessionId: 's-105', breakerState: 'TRIPPED_QUOTA', breakerReason: 'quota exceeded' },
+  });
+  assert.equal(sw.registry.get(105).breakerState, 'TRIPPED_QUOTA');
+  assert.ok(
+    top.posted.some((m) => m.type === MSG_TYPES.SYNC_APPROVED_COUNT && m.subframeBreakerState === 'TRIPPED_QUOTA'),
+    'Top frame must be notified when a subframe trips a circuit breaker',
+  );
+
+  // Routine top-frame telemetry with localBreakerState: CLOSED must NOT overwrite active subframe trip
+  top.emitMsg({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { sessionId: 't-105', localBreakerState: 'CLOSED', breakerState: 'TRIPPED_QUOTA' },
+  });
+  assert.equal(sw.registry.get(105).breakerState, 'TRIPPED_QUOTA');
+
+  sw.dispose();
+});

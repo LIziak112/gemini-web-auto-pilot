@@ -36,6 +36,7 @@
       QUERY_ALL_TABS: 'QUERY_ALL_TABS',
       RESET_TAB_BREAKER: 'RESET_TAB_BREAKER',
       SET_TAB_OVERRIDE: 'SET_TAB_OVERRIDE',
+      SYNC_APPROVED_COUNT: 'SYNC_APPROVED_COUNT',
     });
 
     const DEFAULT_POLICY_CONFIG = Object.freeze({
@@ -161,12 +162,15 @@
         hasLiveSessionActivity: false,
         consecutiveContinues: 0,
         approvedCount: 0,
+        subframeApprovedCount: 0,
         lastActionLabel: '',
         lastResponseFingerprint: '',
         recentResponseFingerprints: [],
         lastResponseLength: 0,
         breakerState: BREAKER_STATES.CLOSED,
         breakerReason: '',
+        subframeBreakerState: BREAKER_STATES.CLOSED,
+        subframeBreakerReason: '',
       };
     }
 
@@ -503,7 +507,10 @@
           if (
             EXCLUDED_TEST_IDS.has(testId) ||
             testId.includes('sidenav') ||
-            testId.includes('suggestion')
+            testId.includes('suggestion') ||
+            testId.includes('input-area') ||
+            testId.includes('composer') ||
+            testId.includes('prompt-input')
           ) {
             return true;
           }
@@ -933,10 +940,15 @@
           if (!NON_TEXT_INPUT_TYPES.has(type)) {
             isTextControl = true;
           }
+        } else if (node.isContentEditable === true) {
+          isTextControl = true;
         } else if (typeof node.getAttribute === 'function') {
           const ce = node.getAttribute('contenteditable');
-          if (ce === 'true' || ce === '') {
-            isTextControl = true;
+          if (ce !== null) {
+            const ceNorm = ce.trim().toLowerCase();
+            if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') {
+              isTextControl = true;
+            }
           }
         }
 
@@ -1159,10 +1171,7 @@
       /^(always allow|allow|authorize|approve)\s+(gemini|chrome|browser|agent|tool|mcp|access|this action|this task|this tool|to\s+\w+).{0,28}$/i;
 
     const DISALLOWED_ROUTE_SEGMENT_REGEX =
-      /(?:^|\/)(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
-
-    const ELIGIBLE_CHAT_ROUTE_REGEX =
-      /^\/(?:u\/\d+\/?)?(?:$|app(?:\/|$)|harness(?:\/|$)|gem(?:\/|$))/i;
+      /(?:^|\/)(?:gems|extensions|customize|settings|saved-info|sharing|updates|faq|policies|about|pricing|scheduled-actions)(?:\/|$)/i;
 
     const TIER_WEIGHTS = Object.freeze({
       always: Object.freeze({ always: 100, session: 90, once: 80, allow: 75 }),
@@ -1171,9 +1180,11 @@
     });
 
     function isEligibleChatRoute(pathname = '/app') {
-      const clean = String(pathname || '').trim() || '/';
-      if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(clean)) return false;
-      return ELIGIBLE_CHAT_ROUTE_REGEX.test(clean);
+      const raw = String(pathname || '').trim() || '/';
+      if (!raw.startsWith('/') || raw.startsWith('//')) return false;
+      const cleanPath = raw.split(/[?#]/, 1)[0] || '/';
+      if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(cleanPath)) return false;
+      return true;
     }
 
     function hasDestructiveActionText(rawText = '') {
@@ -1335,16 +1346,43 @@
       return false;
     }
 
+    function isSemanticConfirmationCard(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const cls = getClassStr(el);
+      if (cls && (cls.includes('tool-confirmation-card') || cls.includes('confirmation-card'))) {
+        return true;
+      }
+      if (typeof el.getAttribute === 'function') {
+        const rawTestId = el.getAttribute('data-test-id');
+        if (rawTestId) {
+          const testId = rawTestId.toLowerCase();
+          if (
+            testId === 'confirmation-action-card' ||
+            testId === 'confirmation-card' ||
+            testId.includes('confirmation-action-card') ||
+            testId.includes('tool-confirmation') ||
+            testId.includes('approval-card')
+          ) {
+            return true;
+          }
+        }
+        const rawCardStyle = el.getAttribute('data-card-style');
+        if (rawCardStyle) {
+          const cardStyle = rawCardStyle.toLowerCase();
+          if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
     function isDedicatedConfirmationCard(el) {
       if (!el || el.nodeType !== 1) return false;
+      if (isSemanticConfirmationCard(el)) return true;
       const tag = getUpperTag(el);
       if (tag === 'MAT-CARD') return true;
-      const cls = getClassStr(el);
-      return (
-        cls.includes('mat-mdc-card') ||
-        cls.includes('tool-confirmation-card') ||
-        cls.includes('confirmation-card')
-      );
+      return getClassStr(el).includes('mat-mdc-card');
     }
 
     function isResponseTurnContainer(el) {
@@ -1356,8 +1394,25 @@
     function isMainChatWorkspace(el) {
       const tag = getUpperTag(el);
       if (tag === 'MAIN' || tag === 'CHAT-WINDOW' || tag === 'MODEL-RESPONSE') return true;
-      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : null;
-      if (role === 'main') return true;
+      if (typeof el.getAttribute === 'function') {
+        const role = el.getAttribute('role');
+        if (role === 'main' || role === 'log') return true;
+        if (el.getAttribute('data-message-id')) return true;
+        const rawTestId = el.getAttribute('data-test-id');
+        if (rawTestId) {
+          const testId = rawTestId.toLowerCase();
+          if (
+            testId.includes('chat') ||
+            testId.includes('conversation') ||
+            testId.includes('thread') ||
+            testId.includes('agent') ||
+            testId.includes('response') ||
+            testId.includes('turn')
+          ) {
+            return true;
+          }
+        }
+      }
       return getClassStr(el).includes('chat-container');
     }
 
@@ -1412,6 +1467,15 @@
       if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
       if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
+      const semanticCard = findAncestorAcrossShadow(btn, isSemanticConfirmationCard);
+      if (semanticCard && matchInfo.tier !== ACTION_TIERS.CONTINUE_STREAM) {
+        const enclosingBlockingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
+        if (enclosingBlockingModal && !isSafeControlSurface(enclosingBlockingModal)) {
+          return false;
+        }
+        return isSafeControlSurface(semanticCard);
+      }
+
       const dialog = findAncestorAcrossShadow(btn, isAnyDialogElement);
       if (dialog) {
         if (matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
@@ -1463,6 +1527,7 @@
 
     function resolveActionGroupContainer(btn) {
       const group = findAncestorAcrossShadow(btn, (el) => {
+        if (isDedicatedConfirmationCard(el)) return true;
         const tag = getUpperTag(el);
         if (
           tag === 'MAT-DIALOG-ACTIONS' ||
@@ -1611,7 +1676,7 @@
       return results;
     }
 
-    return Object.freeze({ isBlockingModalElement, isAnyDialogElement, findTopmostBlockingModal, isSafeActionContext, resolveActionGroupContainer, selectBestActions, detectQuotaOrFatalError, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel });
+    return Object.freeze({ isBlockingModalElement, isAnyDialogElement, isSemanticConfirmationCard, findTopmostBlockingModal, isSafeActionContext, resolveActionGroupContainer, selectBestActions, detectQuotaOrFatalError, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel });
   })();
 
   // --- src/content/circuit-breaker.mjs ---
@@ -2301,12 +2366,13 @@
 
   // --- src/content/dom-observer.mjs ---
   const __gwap_m8_dom_observer = (() => {
-    const { findAncestorAcrossShadow, getUpperTag, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
     const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
 
     const OBSERVER_OPTIONS = {
       childList: true,
       subtree: true,
+      characterData: true,
       attributes: true,
       attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
     };
@@ -2345,9 +2411,17 @@
       return false;
     }
 
+    function isInsideInteractiveControl(node) {
+      if (!node) return false;
+      const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+      if (!el) return false;
+      return Boolean(findAncestorAcrossShadow(el, (anc) => isButtonCandidateElement(anc)));
+    }
+
     function isPureProseElementAddition(el) {
       const tag = getUpperTag(el);
       if (!PURE_PROSE_LEAF_TAGS.has(tag) || el.shadowRoot) return false;
+      if (isInsideInteractiveControl(el)) return false;
       if (typeof el.getAttribute === 'function' && el.getAttribute('role') !== null) {
         return false;
       }
@@ -2487,10 +2561,21 @@
                   }
                 } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
                   hasContentMutation = true;
+                  if (isInsideInteractiveControl(m.target)) {
+                    sawOnlyTextOrPureProse = false;
+                    hasStructuralOrControlMutation = true;
+                  }
                 }
               }
               if (!sawOnlyTextOrPureProse && !isExcludedOrHudTarget(m.target)) {
                 hasStructuralOrControlMutation = true;
+              }
+            } else if (m.type === 'characterData') {
+              if (m.target && !isExcludedOrHudTarget(m.target)) {
+                hasContentMutation = true;
+                if (isInsideInteractiveControl(m.target)) {
+                  hasStructuralOrControlMutation = true;
+                }
               }
             } else if (m.target && !isExcludedOrHudTarget(m.target)) {
               hasContentMutation = true;
@@ -2934,9 +3019,18 @@
           tabEnabledOverride: tabState.tabEnabledOverride,
           effectiveEnabled: isEffectiveEnabled(),
           approvalTier: policy.approvalTier,
-          breakerState: tabState.breakerState,
-          breakerReason: tabState.breakerReason,
+          breakerState:
+            tabState.breakerState !== BREAKER_STATES.CLOSED
+              ? tabState.breakerState
+              : tabState.subframeBreakerState || BREAKER_STATES.CLOSED,
+          breakerReason:
+            tabState.breakerState !== BREAKER_STATES.CLOSED
+              ? tabState.breakerReason
+              : tabState.subframeBreakerReason || '',
+          localBreakerState: tabState.breakerState,
+          localBreakerReason: tabState.breakerReason,
           approvedCount: tabState.approvedCount,
+          displayApprovedCount: tabState.approvedCount + (tabState.subframeApprovedCount || 0),
           consecutiveContinues: tabState.consecutiveContinues,
           lastActionLabel: tabState.lastActionLabel,
           lastDomMutationAt: tabState.lastDomMutationAt,
@@ -2971,6 +3065,27 @@
             resetBreaker();
           } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
             setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
+          } else if (msg.type === MSG_TYPES.SYNC_APPROVED_COUNT) {
+            let changed = false;
+            const nextSubCount =
+              typeof msg.subframeApprovedCount === 'number' && Number.isFinite(msg.subframeApprovedCount)
+                ? Math.max(0, Math.floor(msg.subframeApprovedCount))
+                : Math.max(0, Math.floor((Number(msg.approvedCount) || 0) - tabState.approvedCount));
+            if (nextSubCount !== tabState.subframeApprovedCount) {
+              tabState.subframeApprovedCount = nextSubCount;
+              changed = true;
+            }
+            if (typeof msg.subframeBreakerState === 'string' && msg.subframeBreakerState.length > 0) {
+              if (msg.subframeBreakerState !== tabState.subframeBreakerState) {
+                tabState.subframeBreakerState = msg.subframeBreakerState;
+                tabState.subframeBreakerReason =
+                  typeof msg.subframeBreakerReason === 'string' ? msg.subframeBreakerReason : '';
+                changed = true;
+              }
+            }
+            if (changed) {
+              onStateChange?.(getStateSnapshot());
+            }
           }
         },
         onContextInvalidated: () => {
@@ -3333,6 +3448,8 @@
 
       function resetBreaker() {
         resetTabBreaker(tabState);
+        tabState.subframeBreakerState = BREAKER_STATES.CLOSED;
+        tabState.subframeBreakerReason = '';
         markDirty();
         syncKeepaliveState();
         emitState({ force: true });
@@ -3429,6 +3546,7 @@
   // --- src/content/hud.mjs ---
   const __gwap_m11_hud = (() => {
     const { BREAKER_STATES } = __gwap_m0_contracts;
+    const { isEligibleChatRoute } = __gwap_m3_rules;
 
     const HUD_HOST_ID = 'gwap-hud-host';
     const DRAG_DEADZONE_PX = 4;
@@ -3524,7 +3642,9 @@
       const effectiveEnabled = state.effectiveEnabled !== false;
       const tier = state.approvalTier || 'always';
       const tierText = TIER_LABELS[tier] || tier;
-      const count = Number.isFinite(Number(state.approvedCount)) ? Number(state.approvedCount) : 0;
+      const rawCount =
+        state.displayApprovedCount !== undefined ? state.displayApprovedCount : state.approvedCount;
+      const count = Number.isFinite(Number(rawCount)) ? Number(rawCount) : 0;
 
       if (isTripped) {
         const reason = BREAKER_LABELS[breakerState] || state.breakerReason || '异常';
@@ -3539,6 +3659,14 @@
         return {
           visualState: 'paused',
           label: count > 0 ? `已暂停 · ${count}` : '已暂停',
+          isTripped: false,
+        };
+      }
+
+      if (typeof state.routePath === 'string' && state.routePath.length > 0 && !isEligibleChatRoute(state.routePath)) {
+        return {
+          visualState: 'paused',
+          label: count > 0 ? `非对话页 · ${count}` : '非对话页',
           isTripped: false,
         };
       }
@@ -3904,6 +4032,14 @@
         return win.__GWAP_BOOTED__;
       }
 
+      const isTopFrame = (() => {
+        try {
+          return !win.top || win === win.top;
+        } catch {
+          return false;
+        }
+      })();
+
       const instanceOwnerToken = generateRuntimeId('owner');
       let engine = null;
       let hud = null;
@@ -3937,10 +4073,10 @@
       claimMainWorldOwnership();
 
       const syncHudFromEngine = () => {
-        if (!hud || destroyed) return;
+        if (destroyed) return;
         const snap = engine ? engine.getStateSnapshot() : {};
         syncMainWorldEnableHint(snap.effectiveEnabled !== false);
-        hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+        hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
       };
 
       const commitPolicy = async (patch) => {
@@ -4000,7 +4136,7 @@
         }
       };
 
-      hud = createInPageHud({
+      hud = isTopFrame ? createInPageHud({
         document: doc,
         window: win,
         onToggleEnabled: () => {
@@ -4027,14 +4163,20 @@
           syncHudFromEngine();
         },
         onResetBreaker: () => {
-          engine?.resetBreaker();
+          if (!engine) return;
+          const snap = engine.getStateSnapshot();
+          engine.resetBreaker();
+          void sendRuntimeRpc(chrome, {
+            type: MSG_TYPES.RESET_TAB_BREAKER,
+            sessionId: snap.sessionId,
+          });
         },
-      });
+      }) : null;
 
       const startWithPolicy = (resolvedPolicy) => {
         if (engine || destroyed) return;
         currentPolicy = normalizePolicyConfig(resolvedPolicy);
-        hud.mount();
+        hud?.mount();
         engine = createContentAutoPilot({
           document: doc,
           window: win,
@@ -4045,7 +4187,7 @@
           onStateChange: (snap) => {
             if (!destroyed) {
               syncMainWorldEnableHint(snap.effectiveEnabled !== false);
-              hud.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
+              hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
             }
           },
           onContextInvalidated: teardown,

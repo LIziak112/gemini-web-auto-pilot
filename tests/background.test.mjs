@@ -173,7 +173,7 @@ test('manifest.json conforms to MV3 and official chrome-extensions skill require
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, 'Gemini Web Auto-Pilot');
-  assert.equal(manifest.version, '0.2.2');
+  assert.equal(manifest.version, '0.2.3');
   assert.ok(manifest.description && manifest.description.length >= 20);
   assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'scripting']);
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
@@ -184,8 +184,8 @@ test('manifest.json conforms to MV3 and official chrome-extensions skill require
   });
   assert.deepEqual(manifest.background, { service_worker: 'dist/service-worker.js', type: 'module' });
   assert.deepEqual(manifest.content_scripts, [
-    { matches: ['https://gemini.google.com/*'], js: ['dist/raf-keepalive-main.js'], run_at: 'document_start', world: 'MAIN' },
-    { matches: ['https://gemini.google.com/*'], js: ['dist/content.js'], run_at: 'document_idle' },
+    { matches: ['https://gemini.google.com/*'], js: ['dist/raf-keepalive-main.js'], run_at: 'document_start', world: 'MAIN', all_frames: true, match_origin_as_fallback: true },
+    { matches: ['https://gemini.google.com/*'], js: ['dist/content.js'], run_at: 'document_idle', all_frames: true, match_origin_as_fallback: true },
   ]);
   assert.equal(manifest.action.default_popup, 'dist/popup.html');
   assert.equal(manifest.action.default_title, 'Gemini Web Auto-Pilot');

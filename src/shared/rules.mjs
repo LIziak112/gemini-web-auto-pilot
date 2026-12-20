@@ -109,10 +109,7 @@ const DYNAMIC_ALLOW_REGEX_EN =
   /^(always allow|allow|authorize|approve)\s+(gemini|chrome|browser|agent|tool|mcp|access|this action|this task|this tool|to\s+\w+).{0,28}$/i;
 
 const DISALLOWED_ROUTE_SEGMENT_REGEX =
-  /(?:^|\/)(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
-
-const ELIGIBLE_CHAT_ROUTE_REGEX =
-  /^\/(?:u\/\d+\/?)?(?:$|app(?:\/|$)|harness(?:\/|$)|gem(?:\/|$))/i;
+  /(?:^|\/)(?:gems|extensions|customize|settings|saved-info|sharing|updates|faq|policies|about|pricing|scheduled-actions)(?:\/|$)/i;
 
 const TIER_WEIGHTS = Object.freeze({
   always: Object.freeze({ always: 100, session: 90, once: 80, allow: 75 }),
@@ -121,9 +118,11 @@ const TIER_WEIGHTS = Object.freeze({
 });
 
 export function isEligibleChatRoute(pathname = '/app') {
-  const clean = String(pathname || '').trim() || '/';
-  if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(clean)) return false;
-  return ELIGIBLE_CHAT_ROUTE_REGEX.test(clean);
+  const raw = String(pathname || '').trim() || '/';
+  if (!raw.startsWith('/') || raw.startsWith('//')) return false;
+  const cleanPath = raw.split(/[?#]/, 1)[0] || '/';
+  if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(cleanPath)) return false;
+  return true;
 }
 
 export function hasDestructiveActionText(rawText = '') {

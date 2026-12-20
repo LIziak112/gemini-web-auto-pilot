@@ -20,6 +20,7 @@ import {
   safePortPost,
   sendTabRpc,
 } from '../shared/chrome-bridge.mjs';
+import { isEligibleChatRoute } from '../shared/rules.mjs';
 import { TabRegistry } from './tab-registry.mjs';
 
 export const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
@@ -108,15 +109,25 @@ export function initBackgroundServiceWorker({
     let hasWarmTab = false;
 
     for (const entry of registry.tabs.values()) {
-      if (!entry.port) continue;
+      const hasAnyPort = Boolean(entry.port || entry.subframePorts?.size > 0);
+      if (!hasAnyPort) continue;
       if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
       if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
       // Foreground visible tabs (isHidden === false) run native MutationObserver & timers unthrottled;
       // avoid spinning a no-op setInterval inside SW unless background/unknown tabs or scheduled timers exist.
       if (entry.isHidden === false && entry.timers.size === 0) continue;
 
+      let subframeStreaming = false;
+      if (entry.subframePorts?.size > 0) {
+        for (const sub of entry.subframePorts.values()) {
+          if (sub.isStreamingActive) {
+            subframeStreaming = true;
+            break;
+          }
+        }
+      }
       const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
-      if (entry.isStreamingActive || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
+      if (entry.isStreamingActive || subframeStreaming || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
         return SW_ACTIVE_POLL_INTERVAL_MS;
       }
       if (idleMs < COLD_IDLE_WINDOW_MS) {
@@ -154,12 +165,12 @@ export function initBackgroundServiceWorker({
       const sentAt = getNow();
       for (const entry of registry.tabs.values()) {
         if (
-          entry.port &&
+          (entry.port || entry.subframePorts?.size > 0) &&
           entry.isHidden !== false &&
           isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
           entry.breakerState === BREAKER_STATES.CLOSED
         ) {
-          safePortPost(entry.port, {
+          broadcastToTabPorts(entry, {
             type: MSG_TYPES.WAKE_TICK,
             reason: 'sw_active_poll',
             sentAt,
@@ -198,6 +209,43 @@ export function initBackgroundServiceWorker({
     await invokeChromeMethod(sessionArea, sessionArea.set, { [SESSION_KEY_TABS]: snapshots });
   };
 
+  const broadcastToTabPorts = (entry, payload) => {
+    if (!entry) return false;
+    let anyDelivered = false;
+    if (entry.port && safePortPost(entry.port, payload)) {
+      anyDelivered = true;
+    }
+    if (entry.subframePorts?.size > 0) {
+      for (const subPort of entry.subframePorts.keys()) {
+        if (safePortPost(subPort, payload)) {
+          anyDelivered = true;
+        }
+      }
+    }
+    return anyDelivered;
+  };
+
+  const syncTopFrameApprovedCount = (entry) => {
+    if (!entry?.port) return;
+    safePortPost(entry.port, {
+      type: MSG_TYPES.SYNC_APPROVED_COUNT,
+      approvedCount: entry.approvedCount,
+      subframeApprovedCount: entry.subframeApprovedCount || 0,
+      subframeBreakerState: entry.subframeBreakerState || BREAKER_STATES.CLOSED,
+      subframeBreakerReason: entry.subframeBreakerReason || '',
+    });
+  };
+
+  const syncSubframeEligibility = (entry) => {
+    if (!entry || !(entry.subframePorts?.size > 0)) return;
+    const desiredSubOverride = isEligibleChatRoute(entry.routePath)
+      ? entry.tabEnabledOverride
+      : false;
+    for (const subPort of entry.subframePorts.keys()) {
+      safePortPost(subPort, { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: desiredSubOverride });
+    }
+  };
+
   const refreshAllSideEffects = () => {
     for (const entry of registry.tabs.values()) {
       syncTabSideEffects(entry);
@@ -213,14 +261,14 @@ export function initBackgroundServiceWorker({
     }
     await safeAsync(() =>
       chromeApi.scripting.executeScript({
-        target: { tabId },
+        target: { tabId, allFrames: true },
         files: ['dist/raf-keepalive-main.js'],
         world: 'MAIN',
       }),
     );
     await safeAsync(() =>
       chromeApi.scripting.executeScript({
-        target: { tabId },
+        target: { tabId, allFrames: true },
         files: ['dist/content.js'],
       }),
     );
@@ -353,9 +401,9 @@ export function initBackgroundServiceWorker({
   };
 
   const flushPendingCommandsToPort = (entry, { clearFlags = true } = {}) => {
-    if (!entry?.port) return;
+    if (!entry || (!entry.port && !(entry.subframePorts?.size > 0))) return;
     if (entry.pendingSyncOverride) {
-      const ok = safePortPost(entry.port, {
+      const ok = broadcastToTabPorts(entry, {
         type: MSG_TYPES.SET_TAB_OVERRIDE,
         enabled: entry.tabEnabledOverride,
       });
@@ -364,7 +412,7 @@ export function initBackgroundServiceWorker({
       }
     }
     if (entry.pendingSyncReset) {
-      const ok = safePortPost(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
+      const ok = broadcastToTabPorts(entry, { type: MSG_TYPES.RESET_TAB_BREAKER });
       if (ok && clearFlags) {
         entry.pendingSyncReset = false;
       }
@@ -390,7 +438,7 @@ export function initBackgroundServiceWorker({
         if (other.tabEnabledOverride !== false) {
           registry.setTabOverride(other.tabId, false);
           syncTabSideEffects(other);
-          const pausedDelivered = safePortPost(other.port, {
+          const pausedDelivered = broadcastToTabPorts(other, {
             type: MSG_TYPES.SET_TAB_OVERRIDE,
             enabled: false,
           });
@@ -416,7 +464,7 @@ export function initBackgroundServiceWorker({
     syncTabSideEffects(entry);
     ensureActivePoll();
     const payload = { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: normalizedOverride };
-    const delivered = safePortPost(entry.port, payload);
+    const delivered = broadcastToTabPorts(entry, payload);
     if (!delivered) entry.pendingSyncOverride = true;
     void persistSessionSnapshots();
     return {
@@ -435,7 +483,7 @@ export function initBackgroundServiceWorker({
     syncTabSideEffects(entry);
     ensureActivePoll();
     const payload = { type: MSG_TYPES.RESET_TAB_BREAKER };
-    const delivered = safePortPost(entry.port, payload);
+    const delivered = broadcastToTabPorts(entry, payload);
     if (!delivered) entry.pendingSyncReset = true;
     void persistSessionSnapshots();
     return { ok: delivered, queued: !delivered, tabId: targetTabId, entry, payload };
@@ -466,6 +514,83 @@ export function initBackgroundServiceWorker({
     if (!port || port.name !== PORT_NAME_KEEPALIVE) return;
     const tabId = port.sender?.tab?.id;
     if (typeof tabId !== 'number' || !Number.isFinite(tabId)) return;
+    const isSubframe = typeof port.sender?.frameId === 'number' && port.sender.frameId > 0;
+
+    if (isSubframe) {
+      const entry = registry.attachSubframePort(tabId, port, {
+        url: port.sender?.tab?.url,
+        title: port.sender?.tab?.title,
+      });
+      if (entry.tabEnabledOverride !== null || !isEligibleChatRoute(entry.routePath)) {
+        const subEffectiveOverride = !isEligibleChatRoute(entry.routePath)
+          ? false
+          : entry.tabEnabledOverride;
+        safePortPost(port, { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: subEffectiveOverride });
+      }
+      ensureActivePoll();
+
+      const onSubframeMessage = (msg) => {
+        if (!msg || typeof msg !== 'object') return;
+        switch (msg.type) {
+          case MSG_TYPES.TAB_READY:
+          case MSG_TYPES.TAB_TELEMETRY: {
+            const priorEntry = registry.get(tabId);
+            const prevSubCount = priorEntry?.subframeApprovedCount ?? 0;
+            const prevSubBreaker = priorEntry?.subframeBreakerState ?? BREAKER_STATES.CLOSED;
+            const updated = registry.updateSubframeTelemetry(tabId, port, msg);
+            if (updated) {
+              if (
+                updated.subframeApprovedCount !== prevSubCount ||
+                updated.subframeBreakerState !== prevSubBreaker
+              ) {
+                syncTopFrameApprovedCount(updated);
+              }
+              syncTabSideEffects(updated);
+              ensureActivePoll();
+              void persistSessionSnapshots();
+            }
+            break;
+          }
+          case MSG_TYPES.SCHEDULE_TICK: {
+            const subInfo = registry.get(tabId)?.subframePorts?.get(port);
+            const subId = subInfo?.subId ?? 0;
+            const reason = `sf:${subId}:${msg.reason ?? 'tick'}`;
+            registry.scheduleTick(tabId, msg.delayMs, reason, () => {
+              safePortPost(port, {
+                type: MSG_TYPES.WAKE_TICK,
+                reason: msg.reason ?? 'tick',
+                sentAt: getNow(),
+              });
+            });
+            ensureActivePoll();
+            break;
+          }
+          case MSG_TYPES.PING: {
+            safePortPost(port, { type: MSG_TYPES.PONG, ts: getNow() });
+            break;
+          }
+          default:
+            break;
+        }
+      };
+
+      const onSubframeDisconnect = () => {
+        const prevSubBreaker = registry.get(tabId)?.subframeBreakerState ?? BREAKER_STATES.CLOSED;
+        if (registry.detachSubframePort(tabId, port)) {
+          const cur = registry.get(tabId);
+          if (cur && cur.subframeBreakerState !== prevSubBreaker) {
+            syncTopFrameApprovedCount(cur);
+            syncTabSideEffects(cur);
+          }
+          ensureActivePoll();
+          void persistSessionSnapshots();
+        }
+      };
+
+      port.onMessage?.addListener?.(onSubframeMessage);
+      port.onDisconnect?.addListener?.(onSubframeDisconnect);
+      return;
+    }
 
     const syncConnectedEntry = (targetEntry, { clearFlags = false } = {}) => {
       if (!targetEntry) return;
@@ -482,6 +607,9 @@ export function initBackgroundServiceWorker({
     // Keep pendingSync flags armed until TAB_READY is processed so an in-flight pre-connect TAB_READY
     // snapshot cannot overwrite an offline pause/reset command back to stale null/TRIPPED state!
     flushPendingCommandsToPort(entry, { clearFlags: false });
+    if (entry.subframeApprovedCount > 0 || entry.subframeBreakerState !== BREAKER_STATES.CLOSED) {
+      syncTopFrameApprovedCount(entry);
+    }
     syncTabSideEffects(entry);
     ensureActivePoll();
 
@@ -499,7 +627,11 @@ export function initBackgroundServiceWorker({
       switch (msg.type) {
         case MSG_TYPES.TAB_READY:
         case MSG_TYPES.TAB_TELEMETRY: {
-          const prevSessionId = registry.get(tabId)?.sessionId || '';
+          const priorEntry = registry.get(tabId);
+          const prevSessionId = priorEntry?.sessionId || '';
+          const prevRoutePath = priorEntry?.routePath || '';
+          const prevOverride = priorEntry?.tabEnabledOverride ?? null;
+          const prevSubCount = priorEntry?.subframeApprovedCount ?? 0;
           const updated = registry.updateTelemetry(tabId, msg);
           if (updated) {
             if (msg.type === MSG_TYPES.TAB_READY) {
@@ -507,10 +639,25 @@ export function initBackgroundServiceWorker({
                 lastBadgeByTab.delete(tabId);
               }
               flushPendingCommandsToPort(updated, { clearFlags: true });
-            } else if (
-              updated.pendingSyncOverride ||
-              updated.pendingSyncReset
-            ) {
+              if (
+                updated.subframeApprovedCount > 0 ||
+                updated.subframeApprovedCount !== prevSubCount ||
+                updated.subframeBreakerState !== BREAKER_STATES.CLOSED
+              ) {
+                syncTopFrameApprovedCount(updated);
+              }
+              syncSubframeEligibility(updated);
+            } else {
+              if (updated.subframeApprovedCount !== prevSubCount) {
+                syncTopFrameApprovedCount(updated);
+              }
+              if (
+                updated.tabEnabledOverride !== prevOverride ||
+                updated.routePath !== prevRoutePath
+              ) {
+                syncSubframeEligibility(updated);
+              }
+              if (updated.pendingSyncOverride || updated.pendingSyncReset) {
               const raw =
                 msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
               if (
@@ -519,11 +666,12 @@ export function initBackgroundServiceWorker({
               ) {
                 updated.pendingSyncOverride = false;
               }
-              if (
-                updated.pendingSyncReset &&
-                raw.breakerState === BREAKER_STATES.CLOSED
-              ) {
-                updated.pendingSyncReset = false;
+                if (
+                  updated.pendingSyncReset &&
+                  raw.breakerState === BREAKER_STATES.CLOSED
+                ) {
+                  updated.pendingSyncReset = false;
+                }
               }
             }
             syncTabSideEffects(updated);
@@ -535,7 +683,7 @@ export function initBackgroundServiceWorker({
         case MSG_TYPES.SCHEDULE_TICK: {
           const reason = msg.reason ?? 'tick';
           registry.scheduleTick(tabId, msg.delayMs, reason, (currentEntry) => {
-            safePortPost(currentEntry.port, {
+            broadcastToTabPorts(currentEntry, {
               type: MSG_TYPES.WAKE_TICK,
               reason,
               sentAt: getNow(),
@@ -686,8 +834,8 @@ export function initBackgroundServiceWorker({
   const broadcastAlarmPing = () => {
     const ts = getNow();
     for (const entry of registry.tabs.values()) {
-      if (entry.port) {
-        safePortPost(entry.port, {
+      if (entry.port || entry.subframePorts?.size > 0) {
+        broadcastToTabPorts(entry, {
           type: MSG_TYPES.PING,
           ts,
           rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,

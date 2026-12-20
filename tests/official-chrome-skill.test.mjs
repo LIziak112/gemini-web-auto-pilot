@@ -151,12 +151,12 @@ test('Official Chrome Skill Rule #7 & Install Injection: storage.session survive
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(executedScripts.length, 4);
   assert.deepEqual(executedScripts[0], {
-    target: { tabId: 401 },
+    target: { tabId: 401, allFrames: true },
     files: ['dist/raf-keepalive-main.js'],
     world: 'MAIN',
   });
   assert.deepEqual(executedScripts[1], {
-    target: { tabId: 401 },
+    target: { tabId: 401, allFrames: true },
     files: ['dist/content.js'],
   });
 

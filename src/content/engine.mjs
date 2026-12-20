@@ -115,9 +115,18 @@ export function createContentAutoPilot(env = {}) {
       tabEnabledOverride: tabState.tabEnabledOverride,
       effectiveEnabled: isEffectiveEnabled(),
       approvalTier: policy.approvalTier,
-      breakerState: tabState.breakerState,
-      breakerReason: tabState.breakerReason,
+      breakerState:
+        tabState.breakerState !== BREAKER_STATES.CLOSED
+          ? tabState.breakerState
+          : tabState.subframeBreakerState || BREAKER_STATES.CLOSED,
+      breakerReason:
+        tabState.breakerState !== BREAKER_STATES.CLOSED
+          ? tabState.breakerReason
+          : tabState.subframeBreakerReason || '',
+      localBreakerState: tabState.breakerState,
+      localBreakerReason: tabState.breakerReason,
       approvedCount: tabState.approvedCount,
+      displayApprovedCount: tabState.approvedCount + (tabState.subframeApprovedCount || 0),
       consecutiveContinues: tabState.consecutiveContinues,
       lastActionLabel: tabState.lastActionLabel,
       lastDomMutationAt: tabState.lastDomMutationAt,
@@ -152,6 +161,27 @@ export function createContentAutoPilot(env = {}) {
         resetBreaker();
       } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
         setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
+      } else if (msg.type === MSG_TYPES.SYNC_APPROVED_COUNT) {
+        let changed = false;
+        const nextSubCount =
+          typeof msg.subframeApprovedCount === 'number' && Number.isFinite(msg.subframeApprovedCount)
+            ? Math.max(0, Math.floor(msg.subframeApprovedCount))
+            : Math.max(0, Math.floor((Number(msg.approvedCount) || 0) - tabState.approvedCount));
+        if (nextSubCount !== tabState.subframeApprovedCount) {
+          tabState.subframeApprovedCount = nextSubCount;
+          changed = true;
+        }
+        if (typeof msg.subframeBreakerState === 'string' && msg.subframeBreakerState.length > 0) {
+          if (msg.subframeBreakerState !== tabState.subframeBreakerState) {
+            tabState.subframeBreakerState = msg.subframeBreakerState;
+            tabState.subframeBreakerReason =
+              typeof msg.subframeBreakerReason === 'string' ? msg.subframeBreakerReason : '';
+            changed = true;
+          }
+        }
+        if (changed) {
+          onStateChange?.(getStateSnapshot());
+        }
       }
     },
     onContextInvalidated: () => {
@@ -514,6 +544,8 @@ export function createContentAutoPilot(env = {}) {
 
   function resetBreaker() {
     resetTabBreaker(tabState);
+    tabState.subframeBreakerState = BREAKER_STATES.CLOSED;
+    tabState.subframeBreakerReason = '';
     markDirty();
     syncKeepaliveState();
     emitState({ force: true });
