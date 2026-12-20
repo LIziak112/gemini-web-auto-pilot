@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://liziak112.github.io/gemini-web-auto-pilot/sitemap.xml

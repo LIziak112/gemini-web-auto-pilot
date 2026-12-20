@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gemini Web Auto-Pilot — Google Gemini 网页版自动点击“始终允许”与后台多标签防休眠开源扩展</title>
+  <meta name="description" content="MIT 开源零依赖 Chrome / Edge（MV3）浏览器插件：为 Google Gemini 网页版自动点击中英双语“始终允许”工具与 MCP 授权卡片、自动推进任务模式（Task Mode）与 Deep Research，彻底解决后台标签页切换卡停。" />
+  <meta name="keywords" content="Gemini 自动点击始终允许, Gemini 网页版自动继续插件, Google Gemini Chrome 扩展, Gemini 任务模式后台暂停, Gemini Deep Research 自动确认, Gemini MCP 自动授权, Manifest V3 MIT 开源插件" />
+  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <meta name="theme-color" content="#090e1a" />
+
+  <link rel="canonical" href="https://liziak112.github.io/gemini-web-auto-pilot/zh/" />
+  <link rel="alternate" hreflang="en" href="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://liziak112.github.io/gemini-web-auto-pilot/zh/" />
+  <link rel="alternate" hreflang="x-default" href="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <link rel="icon" type="image/png" sizes="128x128" href="../icon-128.png" />
+  <link rel="icon" type="image/png" sizes="48x48" href="../icon-48.png" />
+
+  <!-- OpenGraph Metadata -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Gemini Web Auto-Pilot" />
+  <meta property="og:title" content="Gemini Web Auto-Pilot — Google Gemini 自动点击“始终允许”与后台多标签防休眠扩展" />
+  <meta property="og:description" content="告别反复盯屏点确认！MIT 开源、零联网零遥测的 Chrome/Edge MV3 扩展，支持中英双语工具授权、任务模式续跑与后台多标签并发解冻。" />
+  <meta property="og:url" content="https://liziak112.github.io/gemini-web-auto-pilot/zh/" />
+  <meta property="og:image" content="https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Gemini Web Auto-Pilot 中英双语自动放行与页面悬浮胶囊预览图" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:locale:alternate" content="en_US" />
+
+  <!-- Twitter Card Metadata -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Gemini Web Auto-Pilot — Google Gemini 自动点击“始终允许”与后台防休眠扩展" />
+  <meta name="twitter:description" content="MIT 开源 MV3 扩展：双语自动授权工具调用、推进任务模式与 Deep Research、解冻后台隐藏标签页，100% 本地运行零联网。" />
+  <meta name="twitter:image" content="https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png" />
+
+  <link rel="stylesheet" href="../styles.css" />
+
+  <!-- Schema.org SoftwareApplication + FAQPage JSON-LD -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Gemini Web Auto-Pilot",
+        "alternateName": "Gemini 网页版自动授权与后台防休眠扩展",
+        "description": "基于 MIT 协议开源的零依赖 Chrome / Edge Manifest V3 浏览器扩展，专为 Google Gemini 网页版（gemini.google.com）打造：支持简繁英双语工具与 MCP 权限自动点击放行、任务模式（Task Mode）与 Deep Research 自动续跑，以及多标签页后台无节流持续推进。",
+        "applicationCategory": "BrowserApplication",
+        "applicationSubCategory": "BrowserExtension",
+        "operatingSystem": "Chrome 116+, Microsoft Edge 116+, Brave, Arc, Chromium",
+        "softwareVersion": "0.2.1",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "inLanguage": ["zh-CN", "zh-TW", "en"],
+        "isAccessibleForFree": true,
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://liziak112.github.io/gemini-web-auto-pilot/zh/",
+        "downloadUrl": "https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip",
+        "installUrl": "https://github.com/LIziak112/gemini-web-auto-pilot/releases/tag/v0.2.1",
+        "codeRepository": "https://github.com/LIziak112/gemini-web-auto-pilot",
+        "image": "https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png",
+        "screenshot": "https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png",
+        "author": {
+          "@type": "Person",
+          "name": "LIziak112",
+          "url": "https://github.com/LIziak112"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD",
+          "availability": "https://schema.org/InStock"
+        },
+        "featureList": [
+          "简/繁/英双语权限卡片自动授权（始终允许 / 允许在此对话中使用 / 允许一次）",
+          "Task Mode 任务模式、Auto-Browse、自定义 Gem（/gem/*）与长输出分段自动续跑",
+          "MAIN 世界 rAF 按需解冻 + 事件驱动 MV3 真实标签对账，后台多标签并发不卡停",
+          "四层防误触安全屏障：严格拦截接管任务、删除确认框、含输入框弹窗与敏感硬件/支付权限",
+          "单标签独立熔断器：精准识别额度耗尽告警与 6 轮交替复读死循环",
+          "MIT 开源、100% 纯本地执行、0 外部网络请求、不申请宽泛 tabs 浏览历史权限"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "如何让 Google Gemini 网页版自动点击“始终允许”和任务确认按钮？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "安装 Gemini Web Auto-Pilot 扩展并选择授权优先级（始终允许 / 本次对话允许 / 仅允许一次）。扩展通过单遍 Shadow DOM 快照扫描识别 gemini.google.com 上的安全权限卡与任务推进按钮并自动完成点击，同时严格避开删除弹窗与表单输入框。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "为什么 Gemini 网页版切到后台标签页就会暂停卡住？本扩展如何解决？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Chromium 浏览器会冻结后台隐藏标签页的 requestAnimationFrame 并节流定时器，导致 Angular/Lit 确认卡片停留在第 0 帧无法渲染完成。本扩展结合隐藏态 MAIN 世界 rAF 解冻垫片、Web Animations getAnimations() 入场帧识别、autoDiscardable 内存保护与后台自适应脉冲，实现多标签后台并发推进。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "扩展会上传我的聊天内容或读取其他网站的浏览记录吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "绝不会。项目采用 MIT 协议完整开源，0 外部网络请求、0 遥测统计，且主动剔除了宽泛的 \"tabs\" 权限，主机权限严格限定在 https://gemini.google.com/*。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "为什么 chrome://extensions 里会显示“检查视图：Service Worker（无效）”？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "简体中文版 Chrome 将 MV3 规范中的空闲休眠态 service worker (Inactive) 直译成了“Service Worker（无效）”，并非报错。v0.2.1 顺应 MV3 事件驱动设计，前台空闲时归零定时器实现 0 内存休眠，并在页面出现新卡片或打开弹窗时通过 chrome.tabs.query 双向对账与按需自愈秒级唤醒。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="./">
+        <img src="../icon-128.png" alt="Gemini Web Auto-Pilot 图标" width="30" height="30" />
+        <span>Gemini Web Auto-Pilot</span>
+        <span class="version-pill">v0.2.1</span>
+      </a>
+      <nav class="nav-actions" aria-label="主导航">
+        <a class="nav-link" href="#features">核心特性</a>
+        <a class="nav-link" href="#safety">安全与隐私</a>
+        <a class="nav-link" href="#install">30 秒安装</a>
+        <a class="nav-link" href="#faq">常见问题</a>
+        <a class="nav-link" href="https://github.com/LIziak112/gemini-web-auto-pilot" rel="noopener">GitHub 源码</a>
+        <div class="lang-switch" aria-label="语言切换">
+          <a href="../" hreflang="en">EN</a>
+          <a class="active" href="./" aria-current="page">中文</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span>MIT 开源协议 · Chrome &amp; Edge Manifest V3</span>
+          </div>
+          <h1>告别在 Google Gemini 网页版反复盯屏点「始终允许」</h1>
+          <p class="hero-lead">
+            专为重度多步任务打造：自动放行<strong>简 / 繁 / 英</strong>工具与 MCP 权限确认卡片，自动推进
+            <strong>Task Mode（任务模式）</strong>与 <strong>Deep Research</strong>，让多个
+            <code>gemini.google.com</code> 后台标签页并行跑完长任务——零外部联网、四层防误触保护。
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip">
+              下载 v0.2.1 安装包 (.zip)
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/LIziak112/gemini-web-auto-pilot" rel="noopener">
+              查看 GitHub 开源仓库
+            </a>
+          </div>
+          <div class="trust-strip">
+            <span class="trust-badge">MIT 开源许可证</span>
+            <span class="trust-badge">0 外部网络请求</span>
+            <span class="trust-badge">无 "tabs" 浏览历史权限</span>
+            <span class="trust-badge">零第三方运行时依赖</span>
+          </div>
+        </div>
+
+        <aside class="preview-stack" aria-label="插件运行界面预览">
+          <div class="mock-window-bar">
+            <div class="window-dots"><span></span><span></span><span></span></div>
+            <span>gemini.google.com/app · 后台隐藏标签页</span>
+          </div>
+          <div class="mock-gemini-card">
+            <div class="mock-card-title">工具调用与工作区操作授权</div>
+            <div class="mock-card-desc">是否允许 Gemini 执行当前多步任务中的工具调用？</div>
+            <div class="mock-btn-row">
+              <span class="mock-allow-btn">始终允许 ✓</span>
+              <span class="mock-secondary-btn">允许一次</span>
+              <span class="mock-secondary-btn">取消</span>
+            </div>
+          </div>
+          <div class="mock-tab-list">
+            <div class="mock-tab-item">
+              <span>深度调研报告生成 (#101)</span>
+              <span class="mock-status-running">运行中 · 已放行 8</span>
+            </div>
+            <div class="mock-tab-item">
+              <span>代码架构审查 Gem (#102)</span>
+              <span class="mock-status-running">运行中 · 已放行 4</span>
+            </div>
+          </div>
+          <div class="mock-hud-pill">
+            <span class="eyebrow-dot"></span>
+            <span>自动推进 [始终] · 12</span>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="metrics" aria-label="核心性能指标">
+      <div class="container metrics-grid">
+        <div class="metric-card">
+          <div class="metric-value">~17x</div>
+          <div class="metric-label">单遍 DOM 快照扫描提速（150 轮长对话主线程耗时降低 94.1%）</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">0 联网</div>
+          <div class="metric-label">零第三方依赖、零遥测上报，所有配置 100% 存储在本地浏览器</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">58 / 58</div>
+          <div class="metric-label">全量单元测试、CSP 安全门禁、3 标签后台马拉松与对抗回归测试全绿</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">简 / 繁 / 英</div>
+          <div class="metric-label">原生支持中英双语策略分级与自定义放行按钮词条</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>从第一性原理重构的 MV3 多标签自动化架构</h2>
+          <p class="section-sub">摒弃脆弱的 XPath 硬编码与 24 小时死循环假心跳，在更清晰的结构上兼顾性能与后台可靠性。</p>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>三档授权优先级智能匹配</h3>
+            <p>穿透多层 Material Web Shadow DOM，按你设定的优先级精准点击 <code>始终允许</code>、<code>允许在此对话中使用</code> 或 <code>允许一次</code>。</p>
+          </article>
+          <article class="feature-card">
+            <h3>任务模式与分段流式续跑</h3>
+            <p>自动确认 <code>开始任务</code>、<code>继续任务</code>、<code>开始研究</code> 与长回复 <code>继续生成</code>，原生覆盖 <code>/app/*</code> 与 <code>/gem/*</code> 自定义 Gem。</p>
+          </article>
+          <article class="feature-card">
+            <h3>后台隐藏标签页解冻引擎</h3>
+            <p>通过暂停态零开销直通的 <code>MAIN</code> 世界 <code>rAF</code> 解冻垫片与 <code>getAnimations()</code> 首帧入场识别，解决切到后台后卡片卡死不渲染的问题。</p>
+          </article>
+          <article class="feature-card">
+            <h3>事件驱动真实标签对账</h3>
+            <p>前台空闲时后台定时器归零、顺应 MV3 0 内存休眠；唤醒时通过 <code>chrome.tabs.query</code> 并行对账与按需懒注入自愈，弹窗列表实时响应跳字。</p>
+          </article>
+          <article class="feature-card">
+            <h3>单标签独立防死循环熔断</h3>
+            <p>每个标签页拥有独立熔断器：检测到配额耗尽提示或 6 轮环形文本指纹复读时立即熔断该页并标红提醒，绝不波及其他正常运行的会话。</p>
+          </article>
+          <article class="feature-card">
+            <h3>可拖拽页内胶囊与全局面板</h3>
+            <p>页内悬浮球支持左键暂停/恢复、右键切换授权档位、拖拽吸附；工具栏弹窗支持多标签监控与单标签原子隔离恢复，100% 兼容 Trusted Types CSP。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="safety" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>四层纵深防误触与最小权限隐私边界</h2>
+          <p class="section-sub">自动化工具的底线是“绝不乱点危险按钮、绝不触碰用户隐私”。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>防护层级</th>
+                <th>严格拦截或物理隔离的对象</th>
+                <th>实际保护效果</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>硬黑名单与敏感权限拦截</strong></td>
+                <td><code>接管任务</code> / <code>Take over</code>、<code>不允许</code> / <code>Deny</code>、删除/覆盖/清空确认弹窗，以及摄像头、麦克风、定位、通知、支付授权。</td>
+                <td>绝不误触人工接管或替你同意硬件与扣费类敏感请求。</td>
+              </tr>
+              <tr>
+                <td><strong>可编辑表单与模态遮罩屏障</strong></td>
+                <td>任何包含可见可编辑 <code>&lt;input&gt;</code>、<code>&lt;textarea&gt;</code> 的弹窗（无论按钮得分多高），以及顶层模态框背后的底层页面按钮。</td>
+                <td>防止重命名、参数填写或反馈表单被抢先自动提交。</td>
+              </tr>
+              <tr>
+                <td><strong>聊天正文与控制卡片物理隔离</strong></td>
+                <td>代码块（<code>&lt;pre&gt;</code>/<code>&lt;code&gt;</code>）、引用块（<code>&lt;blockquote&gt;</code>）以及 AI 回复正文中讨论删除命令或报错译文的段落。</td>
+                <td>讨论 SQL 删除语句绝不阻塞正常“继续生成”，翻译配额报错文本也绝不触发假熔断。</td>
+              </tr>
+              <tr>
+                <td><strong>MV3 最小权限与 MIT 开源透明</strong></td>
+                <td>仅限 <code>https://gemini.google.com/*</code> 域名，不申请宽泛 <code>"tabs"</code> 权限，构建期静态扫描封禁 <code>innerHTML</code> / <code>eval</code>。</td>
+                <td>零跨站浏览历史访问权限，全部源码在 MIT 协议下公开可审计。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>30 秒完成安装（免编译开箱即用）</h2>
+          <p class="section-sub">压缩包根目录已内置预构建好的 <code>dist/</code> 与顶层 <code>manifest.json</code>，解压即用。</p>
+        </div>
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h3>下载并解压到固定目录</h3>
+            <p>下载 <a href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip"><code>gemini-web-auto-pilot-v0.2.1.zip</code></a> 并解压到本地固定文件夹（打开该文件夹应直接看到顶层的 <code>manifest.json</code>）。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h3>加载已解压的扩展程序</h3>
+            <p>打开 <code>chrome://extensions</code>（或 <code>edge://extensions</code>），开启右上角<strong>开发者模式</strong>，点击左上角<strong>加载已解压的扩展程序</strong>并选中该文件夹。</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h3>免刷新自动挂载生效</h3>
+            <p>已打开的 <code>gemini.google.com</code> 标签页会自动挂载激活。小贴士：建议同时在 <code>gemini.google.com/customize/connectors</code> 将常用官方连接器总开关设为“始终允许”。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>常见问题解答（FAQ）</h2>
+          <p class="section-sub">针对 Gemini 网页版后台断流、自动授权与 Chrome MV3 生命周期的高频疑问。</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>如何让 Google Gemini 网页版自动点击“始终允许”和任务确认按钮？</summary>
+            <p>安装 Gemini Web Auto-Pilot 扩展并选择授权优先级（<code>始终允许</code> / <code>本次对话允许</code> / <code>仅允许一次</code>）。扩展通过单遍 Shadow DOM 快照扫描识别 <code>gemini.google.com</code> 上的安全权限卡与任务推进按钮并自动完成点击，同时严格避开删除弹窗与表单输入框。</p>
+          </details>
+          <details class="faq-item">
+            <summary>为什么 Gemini 网页版切到后台标签页就会暂停卡住？本扩展如何解决？</summary>
+            <p>Chromium 浏览器会冻结后台隐藏标签页的 <code>requestAnimationFrame</code> 并节流定时器，导致 Angular/Lit 确认卡片停留在第 0 帧无法渲染完成。本扩展结合隐藏态 <code>MAIN</code> 世界 <code>rAF</code> 解冻垫片、Web Animations <code>getAnimations()</code> 入场帧识别、<code>autoDiscardable</code> 内存保护与后台自适应脉冲，实现多标签后台并发推进。</p>
+          </details>
+          <details class="faq-item">
+            <summary>扩展会上传我的聊天内容或读取其他网站的浏览记录吗？</summary>
+            <p>绝不会。项目采用 MIT 协议完整开源，0 外部网络请求、0 遥测统计，且主动剔除了宽泛的 <code>"tabs"</code> 权限，主机权限严格限定在 <code>https://gemini.google.com/*</code>。</p>
+          </details>
+          <details class="faq-item">
+            <summary>为什么 chrome://extensions 里会显示“检查视图：Service Worker（无效）”？</summary>
+            <p>简体中文版 Chrome 将 MV3 规范中的空闲休眠态 <code>service worker (Inactive)</code> 直译成了“Service Worker（无效）”，并非报错。v0.2.1 顺应 MV3 事件驱动设计，前台空闲时归零定时器实现 0 内存休眠，并在页面出现新卡片或打开弹窗时通过 <code>chrome.tabs.query</code> 双向对账与按需自愈秒级唤醒。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        基于 <a href="https://github.com/LIziak112/gemini-web-auto-pilot/blob/main/LICENSE">MIT 开源协议</a> 发布 · 独立开源工具项目，与 Google LLC 无隶属关系。
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/LIziak112/gemini-web-auto-pilot">GitHub 仓库</a>
+        <a href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/tag/v0.2.1">v0.2.1 下载</a>
+        <a href="../" hreflang="en">English Site</a>
+        <a href="../sitemap.xml">站点地图 (Sitemap)</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

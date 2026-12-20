@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gemini Web Auto-Pilot — Auto-Approve &amp; Background Keepalive Extension for Google Gemini</title>
+  <meta name="description" content="MIT open-source Chrome &amp; Edge MV3 extension for Google Gemini Web: auto-click Always allow tool &amp; MCP prompts, auto-continue Task Mode &amp; Deep Research, and prevent background tab freeze (EN/中文)." />
+  <meta name="keywords" content="Google Gemini Chrome extension, Gemini auto click Always allow, Gemini auto approve tool calls, Gemini Deep Research background tab freeze, Gemini Task Mode auto continue, Gemini MCP extension, Manifest V3 MIT open source" />
+  <meta name="robots" content="index, follow, max-image-preview:large" />
+  <meta name="theme-color" content="#090e1a" />
+
+  <link rel="canonical" href="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <link rel="alternate" hreflang="en" href="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://liziak112.github.io/gemini-web-auto-pilot/zh/" />
+  <link rel="alternate" hreflang="x-default" href="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <link rel="icon" type="image/png" sizes="128x128" href="./icon-128.png" />
+  <link rel="icon" type="image/png" sizes="48x48" href="./icon-48.png" />
+
+  <!-- OpenGraph Metadata -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Gemini Web Auto-Pilot" />
+  <meta property="og:title" content="Gemini Web Auto-Pilot — Auto-Approve &amp; Background Keepalive for Google Gemini" />
+  <meta property="og:description" content="Stop babysitting repetitive permission cards. MIT open-source Chrome/Edge MV3 extension that auto-approves tool prompts and keeps multi-tab Gemini tasks running in the background." />
+  <meta property="og:url" content="https://liziak112.github.io/gemini-web-auto-pilot/" />
+  <meta property="og:image" content="https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Gemini Web Auto-Pilot — MIT open-source MV3 extension preview showing Always allow auto-click and HUD status pill" />
+  <meta property="og:locale" content="en_US" />
+  <meta property="og:locale:alternate" content="zh_CN" />
+
+  <!-- Twitter Card Metadata -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Gemini Web Auto-Pilot — Auto-Approve &amp; Background Keepalive for Google Gemini" />
+  <meta name="twitter:description" content="MIT open-source MV3 extension for Google Gemini Web: auto-click Always allow, continue Task Mode &amp; Deep Research, and unfreeze background tabs. Zero telemetry." />
+  <meta name="twitter:image" content="https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png" />
+
+  <link rel="stylesheet" href="./styles.css" />
+
+  <!-- Schema.org SoftwareApplication + FAQPage JSON-LD -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Gemini Web Auto-Pilot",
+        "alternateName": "Gemini Auto-Pilot Chrome Extension",
+        "description": "MIT open-source Manifest V3 browser extension for Google Gemini Web (gemini.google.com) that automatically approves bilingual (English & Chinese) tool/MCP permission prompts, advances Task Mode and Deep Research workflows, and prevents background tab throttling.",
+        "applicationCategory": "BrowserApplication",
+        "applicationSubCategory": "BrowserExtension",
+        "operatingSystem": "Chrome 116+, Microsoft Edge 116+, Brave, Arc, Chromium",
+        "softwareVersion": "0.2.1",
+        "datePublished": "2026-12-19",
+        "dateModified": "2026-12-19",
+        "inLanguage": ["en", "zh-CN", "zh-TW"],
+        "isAccessibleForFree": true,
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://liziak112.github.io/gemini-web-auto-pilot/",
+        "downloadUrl": "https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip",
+        "installUrl": "https://github.com/LIziak112/gemini-web-auto-pilot/releases/tag/v0.2.1",
+        "codeRepository": "https://github.com/LIziak112/gemini-web-auto-pilot",
+        "image": "https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png",
+        "screenshot": "https://liziak112.github.io/gemini-web-auto-pilot/og-preview.png",
+        "author": {
+          "@type": "Person",
+          "name": "LIziak112",
+          "url": "https://github.com/LIziak112"
+        },
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD",
+          "availability": "https://schema.org/InStock"
+        },
+        "featureList": [
+          "Bilingual (English, Simplified Chinese, Traditional Chinese) tool & MCP permission auto-approval",
+          "Task Mode, Auto-Browse Agent, Custom Gems (/gem/*), and interrupted stream auto-continuation",
+          "Multi-tab background unfreezing with MAIN-world rAF fallback and event-driven MV3 reconciliation",
+          "4-layer anti-misclick safety barrier blocking destructive dialogs, editable inputs, and manual takeover buttons",
+          "Per-tab circuit breaker for quota exhaustion and repetitive output loops",
+          "100% local execution with zero external network requests, zero telemetry, and no broad tabs history permission"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How do I automatically click \"Always allow\" and tool confirmation cards in Google Gemini Web?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Install Gemini Web Auto-Pilot in Chrome or Edge and choose your preferred approval tier (Always allow, Allow for this chat, or Allow once). Its single-pass Shadow DOM scanner detects safe tool permission and Task Mode confirmation cards on gemini.google.com and clicks them automatically without touching destructive dialogs or text forms."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why does Google Gemini pause or freeze when I switch to another browser tab, and how does this extension fix it?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Chromium freezes requestAnimationFrame and throttles timers in hidden background tabs, stalling Angular/Lit UI updates before confirmation cards finish rendering. Gemini Web Auto-Pilot combines a zero-overhead MAIN-world rAF fallback when hidden, Web Animations getAnimations() frame-0 detection, autoDiscardable memory protection, and adaptive background wake pulses so multiple Gemini tabs progress concurrently."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does Gemini Web Auto-Pilot collect my chats or require browser history (\"tabs\") permission?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Gemini Web Auto-Pilot is 100% MIT open-source, makes zero external network requests, collects zero telemetry, and intentionally omits the broad \"tabs\" permission—scoping host access strictly to https://gemini.google.com/*."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Why does chrome://extensions show \"service worker (Inactive)\" (or \"Service Worker（无效）\" in Chinese Chrome)?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "In Manifest V3, Chrome suspends any idle service worker after 30 seconds to save RAM (translated literally as \"无效\" in Simplified Chinese Chrome). Version 0.2.1 embraces zero-memory idle sleep and reconciles live open Gemini tabs instantaneously via chrome.tabs.query and on-demand self-healing whenever a prompt appears or the popup opens."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <div id="zhHint" class="locale-hint" role="region" aria-label="Language suggestion">
+    检测到中文浏览器环境 — <a href="./zh/">切换至简体中文官网说明 →</a>
+  </div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="./">
+        <img src="./icon-128.png" alt="Gemini Web Auto-Pilot icon" width="30" height="30" />
+        <span>Gemini Web Auto-Pilot</span>
+        <span class="version-pill">v0.2.1</span>
+      </a>
+      <nav class="nav-actions" aria-label="Primary navigation">
+        <a class="nav-link" href="#features">Features</a>
+        <a class="nav-link" href="#safety">Safety &amp; Privacy</a>
+        <a class="nav-link" href="#install">Install</a>
+        <a class="nav-link" href="#faq">FAQ</a>
+        <a class="nav-link" href="https://github.com/LIziak112/gemini-web-auto-pilot" rel="noopener">GitHub</a>
+        <div class="lang-switch" aria-label="Language switcher">
+          <a class="active" href="./" aria-current="page">EN</a>
+          <a href="./zh/" hreflang="zh-CN">中文</a>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="eyebrow">
+            <span class="eyebrow-dot"></span>
+            <span>MIT Open Source · Chrome &amp; Edge Manifest V3</span>
+          </div>
+          <h1>Stop Babysitting Permission Cards on Google Gemini Web</h1>
+          <p class="hero-lead">
+            Automatically approve bilingual (<strong>EN / 中文</strong>) tool &amp; MCP confirmations, advance
+            <strong>Task Mode</strong> &amp; <strong>Deep Research</strong> plans, and keep multiple
+            <code>gemini.google.com</code> conversations moving across background tabs—with zero telemetry and strict anti-misclick guards.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip">
+              Download v0.2.1 (.zip)
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/LIziak112/gemini-web-auto-pilot" rel="noopener">
+              View Source on GitHub
+            </a>
+          </div>
+          <div class="trust-strip">
+            <span class="trust-badge">MIT Licensed</span>
+            <span class="trust-badge">0 External Network Requests</span>
+            <span class="trust-badge">No "tabs" History Permission</span>
+            <span class="trust-badge">Zero Dependencies</span>
+          </div>
+        </div>
+
+        <aside class="preview-stack" aria-label="Extension UI preview">
+          <div class="mock-window-bar">
+            <div class="window-dots"><span></span><span></span><span></span></div>
+            <span>gemini.google.com/app · Background Tab</span>
+          </div>
+          <div class="mock-gemini-card">
+            <div class="mock-card-title">Workspace &amp; Tool Action Confirmation</div>
+            <div class="mock-card-desc">Allow Gemini to execute this multi-step workflow tool call?</div>
+            <div class="mock-btn-row">
+              <span class="mock-allow-btn">Always allow ✓</span>
+              <span class="mock-secondary-btn">Allow once</span>
+              <span class="mock-secondary-btn">Cancel</span>
+            </div>
+          </div>
+          <div class="mock-tab-list">
+            <div class="mock-tab-item">
+              <span>Deep Research Benchmark (#101)</span>
+              <span class="mock-status-running">Running · 8 approved</span>
+            </div>
+            <div class="mock-tab-item">
+              <span>Custom Gem Code Audit (#102)</span>
+              <span class="mock-status-running">Running · 4 approved</span>
+            </div>
+          </div>
+          <div class="mock-hud-pill">
+            <span class="eyebrow-dot"></span>
+            <span>Auto-Pilot [Always] · 12 Approved</span>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="metrics" aria-label="Engineering benchmarks">
+      <div class="container metrics-grid">
+        <div class="metric-card">
+          <div class="metric-value">~17x</div>
+          <div class="metric-label">Faster single-pass DOM snapshot (-94.1% main-thread CPU on 150-turn chats)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">0 KB</div>
+          <div class="metric-label">Third-party runtime dependencies &amp; zero outbound network traffic</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">58 / 58</div>
+          <div class="metric-label">Automated unit, CSP, 3-tab background E2E &amp; adversarial tests passing</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">EN + 中文</div>
+          <div class="metric-label">Native Simplified Chinese, Traditional Chinese &amp; English matching</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Built for Long-Running Gemini Agent &amp; Task Workflows</h2>
+          <p class="section-sub">Engineered from first principles for Manifest V3 without fragile XPath hacks or battery-draining timer spam.</p>
+        </div>
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>3-Tier Permission Priority</h3>
+            <p>Rank and click <code>Always allow</code>, <code>Allow for this chat</code>, or <code>Allow once</code> across Material Web Shadow DOM roots in English, Simplified Chinese, and Traditional Chinese.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Task Mode &amp; Stream Continuation</h3>
+            <p>Advances <code>Start task</code>, <code>Continue task</code>, Deep Research plans, Custom Gems (<code>/gem/*</code>), and interrupted streams after verifying streaming indicators have settled.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Background Tab Freeze Breaker</h3>
+            <p>Unfreezes hidden Gemini tabs with a pause-aware <code>MAIN</code>-world <code>requestAnimationFrame</code> shim, <code>getAnimations()</code> enter-frame detection, and adaptive background pulses.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Event-Driven MV3 Reconciliation</h3>
+            <p>Lets the Service Worker sleep at 0 MB when idle and reconciles open Gemini tabs instantaneously via <code>chrome.tabs.query</code> + reactive <code>storage.onChanged</code> live sync.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Per-Tab Circuit Breaker</h3>
+            <p>Automatically halts auto-clicking on an individual tab if quota exhaustion alerts appear or a 6-turn cyclic fingerprint detects stagnant repetitive outputs.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Draggable Shadow-DOM HUD</h3>
+            <p>Toggle pause/resume with a left-click, cycle approval tiers with a right-click, or manage every open Gemini tab independently from the toolbar popup—100% Trusted-Types CSP compliant.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="safety" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>4-Layer Anti-Misclick &amp; Least-Privilege Security</h2>
+          <p class="section-sub">Audited line-by-line so an automated click can never approve a destructive action or leak private conversation data.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Protection Layer</th>
+                <th>What Is Strictly Blocked or Isolated</th>
+                <th>Why It Matters</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Hard Blacklist &amp; Sensitive Scopes</strong></td>
+                <td><code>Take over</code> / <code>接管任务</code>, <code>Deny</code> / <code>不允许</code>, delete/overwrite modals, camera, microphone, geolocation, notifications, and payment prompts.</td>
+                <td>Prevents hijacking manual browser takeover or approving hardware/financial permissions.</td>
+              </tr>
+              <tr>
+                <td><strong>Editable Form &amp; Modal Barrier</strong></td>
+                <td>Any dialog or card containing visible editable <code>&lt;input&gt;</code>, <code>&lt;textarea&gt;</code>, or <code>contenteditable</code> fields, plus underlying chat buttons behind an open modal.</td>
+                <td>Guarantees rename, feedback, or parameter forms are never submitted prematurely.</td>
+              </tr>
+              <tr>
+                <td><strong>Prose vs. Control-Surface Isolation</strong></td>
+                <td>Code blocks (<code>&lt;pre&gt;</code>/<code>&lt;code&gt;</code>), blockquotes, and AI Markdown prose discussing SQL deletion or quota errors.</td>
+                <td>Eliminates false clicks inside rendered code and prevents translated error quotes from false-tripping the circuit breaker.</td>
+              </tr>
+              <tr>
+                <td><strong>Least-Privilege MV3 Permissions</strong></td>
+                <td>Scoped strictly to <code>https://gemini.google.com/*</code> with <code>storage</code>, <code>alarms</code>, and <code>scripting</code>—no broad <code>"tabs"</code> permission and zero network calls.</td>
+                <td>Zero access to your browsing history on other websites; 100% auditable under the MIT License.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Install in 30 Seconds</h2>
+          <p class="section-sub">Pre-built <code>dist/</code> assets are bundled in every release archive with <code>manifest.json</code> at the root—no Node.js build step required to install.</p>
+        </div>
+        <div class="steps-grid">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h3>Download &amp; Extract</h3>
+            <p>Download <a href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/download/v0.2.1/gemini-web-auto-pilot-v0.2.1.zip"><code>gemini-web-auto-pilot-v0.2.1.zip</code></a> and extract it to a permanent local folder so <code>manifest.json</code> sits directly inside that folder.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h3>Load Unpacked</h3>
+            <p>Open <code>chrome://extensions</code> (or <code>edge://extensions</code>), turn on <strong>Developer mode</strong> in the top-right corner, click <strong>Load unpacked</strong>, and select the extracted folder.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h3>Instant Activation</h3>
+            <p>Already-open <code>gemini.google.com</code> tabs self-activate immediately without refreshing. Tip: also set trusted connectors to <em>Always allow</em> at <code>gemini.google.com/customize/connectors</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="section">
+      <div class="container">
+        <div class="section-header">
+          <h2>Frequently Asked Questions</h2>
+          <p class="section-sub">Direct answers to common Google Gemini workflow, background tab, and Manifest V3 questions.</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>How do I automatically click "Always allow" and tool confirmation cards in Google Gemini Web?</summary>
+            <p>Install Gemini Web Auto-Pilot in Chrome or Edge and choose your preferred approval tier (<code>Always allow</code>, <code>Allow for this chat</code>, or <code>Allow once</code>). Its single-pass Shadow DOM scanner detects safe tool permission and Task Mode confirmation cards on <code>gemini.google.com</code> and clicks them automatically without touching destructive dialogs or text forms.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Why does Google Gemini pause or freeze when I switch to another browser tab, and how does this extension fix it?</summary>
+            <p>Chromium freezes <code>requestAnimationFrame</code> and throttles timers in hidden background tabs, stalling Angular/Lit UI updates before confirmation cards finish rendering. Gemini Web Auto-Pilot combines a zero-overhead <code>MAIN</code>-world <code>rAF</code> fallback when hidden, Web Animations <code>getAnimations()</code> frame-0 detection, <code>autoDiscardable</code> memory protection, and adaptive background wake pulses so multiple Gemini tabs progress concurrently.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Does Gemini Web Auto-Pilot collect my chats or require browser history ("tabs") permission?</summary>
+            <p>No. Gemini Web Auto-Pilot is 100% MIT open-source, makes zero external network requests, collects zero telemetry, and intentionally omits the broad <code>"tabs"</code> permission—scoping host access strictly to <code>https://gemini.google.com/*</code>.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Why does chrome://extensions show "service worker (Inactive)" (or "Service Worker（无效）" in Chinese Chrome)?</summary>
+            <p>In Manifest V3, Chrome suspends any idle service worker after 30 seconds to save RAM (translated literally as <code>无效</code> in Simplified Chinese Chrome). Version 0.2.1 embraces zero-memory idle sleep and reconciles live open Gemini tabs instantaneously via <code>chrome.tabs.query</code> and on-demand self-healing whenever a prompt appears or the popup opens.</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        Released under the <a href="https://github.com/LIziak112/gemini-web-auto-pilot/blob/main/LICENSE">MIT License</a> · Independent open-source project, not affiliated with Google LLC.
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/LIziak112/gemini-web-auto-pilot">GitHub Repository</a>
+        <a href="https://github.com/LIziak112/gemini-web-auto-pilot/releases/tag/v0.2.1">Release v0.2.1</a>
+        <a href="./zh/" hreflang="zh-CN">简体中文版</a>
+        <a href="./sitemap.xml">Sitemap</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      try {
+        var lang = (navigator.language || "").toLowerCase();
+        if (lang.indexOf("zh") === 0) {
+          var el = document.getElementById("zhHint");
+          if (el) el.classList.add("visible");
+        }
+      } catch (_e) {}
+    })();
+  </script>
+</body>
+</html>
