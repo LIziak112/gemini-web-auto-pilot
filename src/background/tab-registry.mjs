@@ -1,4 +1,6 @@
 import { BREAKER_STATES } from '../shared/contracts.mjs';
+import { createTimerDriver } from '../shared/chrome-bridge.mjs';
+import { isEligibleChatRoute } from '../shared/rules.mjs';
 
 const MIN_TICK_DELAY_MS = 20;
 const MAX_TICK_DELAY_MS = 60_000;
@@ -9,14 +11,32 @@ function clampDelayMs(value) {
   return Math.min(MAX_TICK_DELAY_MS, Math.max(MIN_TICK_DELAY_MS, Math.round(num)));
 }
 
+export function extractGeminiPathname(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== 'gemini.google.com') return '';
+    return parsed.pathname || '/';
+  } catch {
+    return '';
+  }
+}
+
 function createEmptyEntry(tabId, now, meta = {}) {
+  const inferredPath =
+    typeof meta.routePath === 'string' && meta.routePath
+      ? meta.routePath
+      : extractGeminiPathname(meta.url) || '/app';
+
   return {
     tabId,
     sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : '',
     port: null,
     url: typeof meta.url === 'string' ? meta.url : '',
     title: typeof meta.title === 'string' ? meta.title : '',
-    routePath: typeof meta.routePath === 'string' && meta.routePath ? meta.routePath : '/app',
+    routePath: inferredPath,
+    discarded: meta.discarded === true,
+    loading: meta.loading === true,
     approvedCount:
       typeof meta.approvedCount === 'number' && Number.isFinite(meta.approvedCount)
         ? Math.max(0, Math.floor(meta.approvedCount))
@@ -43,9 +63,9 @@ function createEmptyEntry(tabId, now, meta = {}) {
 }
 
 export class TabRegistry {
-  constructor({ timerApi = globalThis, nowFn = () => Date.now() } = {}) {
-    this.timerApi = timerApi;
-    this.nowFn = nowFn;
+  constructor({ timerApi = globalThis, nowFn = null } = {}) {
+    this.timersDriver = createTimerDriver(timerApi);
+    this.nowFn = typeof nowFn === 'function' ? nowFn : this.timersDriver.now;
     this.tabs = new Map();
   }
 
@@ -113,11 +133,97 @@ export class TabRegistry {
     return restored;
   }
 
+  reconcileBrowserTabs(openTabs = []) {
+    if (!Array.isArray(openTabs)) {
+      return { addedIds: [], removedIds: [], changed: false };
+    }
+    const now = this.nowFn();
+    const liveIds = new Set();
+    const addedIds = [];
+    const removedIds = [];
+    let changed = false;
+
+    for (let i = 0; i < openTabs.length; i++) {
+      const tab = openTabs[i];
+      if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) continue;
+      liveIds.add(tab.id);
+    }
+
+    for (const [tabId, entry] of Array.from(this.tabs.entries())) {
+      if (!entry.port && !liveIds.has(tabId)) {
+        this.removeTab(tabId);
+        removedIds.push(tabId);
+        changed = true;
+      }
+    }
+
+    for (let i = 0; i < openTabs.length; i++) {
+      const tab = openTabs[i];
+      if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) continue;
+      const effectiveUrl =
+        typeof tab.url === 'string' && tab.url.length > 0
+          ? tab.url
+          : typeof tab.pendingUrl === 'string'
+            ? tab.pendingUrl
+            : '';
+      const pathname = extractGeminiPathname(effectiveUrl);
+      const existing = this.tabs.get(tab.id);
+
+      if (existing) {
+        if (effectiveUrl && effectiveUrl !== existing.url) {
+          existing.url = effectiveUrl;
+          changed = true;
+        }
+        if (
+          typeof tab.title === 'string' &&
+          tab.title.trim().length > 0 &&
+          tab.title !== existing.title
+        ) {
+          existing.title = tab.title;
+          changed = true;
+        }
+        if (pathname && !existing.port && pathname !== existing.routePath) {
+          existing.routePath = pathname;
+          changed = true;
+        }
+        const nextDiscarded = tab.discarded === true;
+        if (existing.discarded !== nextDiscarded) {
+          existing.discarded = nextDiscarded;
+          changed = true;
+        }
+        const nextLoading = tab.status === 'loading';
+        if (existing.loading !== nextLoading) {
+          existing.loading = nextLoading;
+          changed = true;
+        }
+        continue;
+      }
+
+      const routeCandidate = pathname || '/app';
+      if (!isEligibleChatRoute(routeCandidate)) continue;
+
+      const created = createEmptyEntry(tab.id, now, {
+        url: effectiveUrl,
+        title: typeof tab.title === 'string' ? tab.title : '',
+        routePath: routeCandidate,
+        discarded: tab.discarded === true,
+        loading: tab.status === 'loading',
+      });
+      this.tabs.set(tab.id, created);
+      addedIds.push(tab.id);
+      changed = true;
+    }
+
+    return { addedIds, removedIds, changed };
+  }
+
   attachPort(tabId, port, meta = {}) {
     const now = this.nowFn();
     const existing = this.tabs.get(tabId);
     if (existing) {
       existing.port = port;
+      existing.discarded = false;
+      existing.loading = false;
       if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
       if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
       existing.lastSeenAt = now;
@@ -127,6 +233,8 @@ export class TabRegistry {
 
     const entry = createEmptyEntry(tabId, now, meta);
     entry.port = port;
+    entry.discarded = false;
+    entry.loading = false;
     this.tabs.set(tabId, entry);
     return entry;
   }
@@ -150,6 +258,8 @@ export class TabRegistry {
         ? { ...rawPatch, ...rawPatch.payload }
         : rawPatch || {};
 
+    entry.discarded = false;
+    entry.loading = false;
     if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
       entry.sessionId = patch.sessionId;
     }
@@ -225,12 +335,12 @@ export class TabRegistry {
     const reasonKey = String(reason || 'tick');
     const existingTimerId = entry.timers.get(reasonKey);
     if (existingTimerId !== undefined) {
-      this.timerApi.clearTimeout(existingTimerId);
+      this.timersDriver.clearTimer(existingTimerId);
       entry.timers.delete(reasonKey);
     }
 
     const clamped = clampDelayMs(delayMs);
-    const timerId = this.timerApi.setTimeout(() => {
+    const timerId = this.timersDriver.setTimer(() => {
       const current = this.tabs.get(tabId);
       if (!current) return;
       current.timers.delete(reasonKey);
@@ -246,7 +356,7 @@ export class TabRegistry {
     if (!entry) return 0;
     let cleared = 0;
     for (const timerId of entry.timers.values()) {
-      this.timerApi.clearTimeout(timerId);
+      this.timersDriver.clearTimer(timerId);
       cleared += 1;
     }
     entry.timers.clear();
@@ -277,6 +387,7 @@ export class TabRegistry {
         url: entry.url,
         title: entry.title,
         routePath: entry.routePath,
+        discarded: entry.discarded,
         approvedCount: entry.approvedCount,
         breakerState: entry.breakerState,
         breakerReason: entry.breakerReason,

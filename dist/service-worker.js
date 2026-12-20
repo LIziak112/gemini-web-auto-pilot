@@ -172,6 +172,41 @@ const __gwap_m0_contracts = (() => {
 const __gwap_m1_chrome_bridge = (() => {
   const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
 
+  function createTimerDriver(timerApi = globalThis) {
+    const useNativeGlobal = !timerApi || timerApi === globalThis;
+    const now =
+      typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
+    const setTimer = useNativeGlobal
+      ? (fn, ms) => setTimeout(fn, ms)
+      : typeof timerApi.setTimeout === 'function'
+        ? (fn, ms) => timerApi.setTimeout(fn, ms)
+        : (fn, ms) => setTimeout(fn, ms);
+    const clearTimer = useNativeGlobal
+      ? (id) => {
+          if (id !== null && id !== undefined) clearTimeout(id);
+        }
+      : (id) => {
+          if (id === null || id === undefined) return;
+          if (typeof timerApi.clearTimeout === 'function') timerApi.clearTimeout(id);
+          else clearTimeout(id);
+        };
+    const setPoll = useNativeGlobal
+      ? (fn, ms) => setInterval(fn, ms)
+      : typeof timerApi.setInterval === 'function'
+        ? (fn, ms) => timerApi.setInterval(fn, ms)
+        : null;
+    const clearPoll = useNativeGlobal
+      ? (id) => {
+          if (id !== null && id !== undefined) clearInterval(id);
+        }
+      : (id) => {
+          if (id === null || id === undefined) return;
+          timerApi.clearInterval?.(id);
+        };
+
+    return { now, setTimer, clearTimer, setPoll, clearPoll };
+  }
+
   async function safeAsync(fn) {
     try {
       return await fn();
@@ -207,30 +242,32 @@ const __gwap_m1_chrome_bridge = (() => {
     }
   }
 
-  async function readPolicyStorage(chromeApi) {
-    const local = chromeApi?.storage?.local;
-    if (!local || typeof local.get !== 'function') {
-      return normalizePolicyConfig();
-    }
+  async function readStorageKey(storageArea, chromeApi, key) {
+    if (!storageArea || typeof storageArea.get !== 'function') return undefined;
     try {
       let items;
-      if (local.get.length >= 2) {
+      if (storageArea.get.length >= 2) {
         items = await new Promise((resolve) => {
-          local.get([STORAGE_KEY_POLICY], (val) => {
+          storageArea.get([key], (val) => {
             void chromeApi?.runtime?.lastError;
             resolve(val ?? {});
           });
         });
       } else {
-        items = await local.get([STORAGE_KEY_POLICY]);
+        items = await storageArea.get(key);
       }
-      if (items && typeof items === 'object' && STORAGE_KEY_POLICY in items) {
-        return normalizePolicyConfig(items[STORAGE_KEY_POLICY]);
+      if (items && typeof items === 'object' && key in items) {
+        return items[key];
       }
-      return normalizePolicyConfig();
+      return undefined;
     } catch {
-      return normalizePolicyConfig();
+      return undefined;
     }
+  }
+
+  async function readPolicyStorage(chromeApi) {
+    const raw = await readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY);
+    return normalizePolicyConfig(raw);
   }
 
   async function writePolicyStorage(chromeApi, policy) {
@@ -238,10 +275,38 @@ const __gwap_m1_chrome_bridge = (() => {
     if (!local || typeof local.set !== 'function') return false;
     const normalized = normalizePolicyConfig(policy);
     try {
-      await local.set({ [STORAGE_KEY_POLICY]: normalized });
+      await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalized });
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
+    const tabsApi = chromeApi?.tabs;
+    if (!tabsApi || typeof tabsApi.query !== 'function') return null;
+    const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+    return Array.isArray(result) ? result : null;
+  }
+
+  async function sendTabRpc(chromeApi, tabId, payload) {
+    const tabsApi = chromeApi?.tabs;
+    const fn = tabsApi?.sendMessage;
+    if (typeof fn !== 'function') return { ok: false, response: null };
+    try {
+      if (fn.length >= 3) {
+        return await new Promise((resolve) => {
+          fn.call(tabsApi, tabId, payload, (val) => {
+            const err = chromeApi?.runtime?.lastError;
+            if (err) resolve({ ok: false, response: null });
+            else resolve({ ok: true, response: val ?? null });
+          });
+        });
+      }
+      const response = await fn.call(tabsApi, tabId, payload);
+      return { ok: true, response: response ?? null };
+    } catch {
+      return { ok: false, response: null };
     }
   }
 
@@ -266,12 +331,237 @@ const __gwap_m1_chrome_bridge = (() => {
     }
   }
 
-  return Object.freeze({ safeAsync, safePortPost, invokeChromeMethod, readPolicyStorage, writePolicyStorage, sendRuntimeRpc });
+  return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, sendTabRpc, sendRuntimeRpc });
+})();
+
+// --- src/shared/rules.mjs ---
+const __gwap_m2_rules = (() => {
+  const { ACTION_TIERS, normalizePolicyConfig } = __gwap_m0_contracts;
+
+  function normalizeTypographicText(raw = '') {
+    return String(raw ?? '')
+      .replace(/[\u2018\u2019\u2032\uFF07]/g, "'")
+      .replace(/[\u201C\u201D\uFF02]/g, '"')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  const BLOCKED_EXACT_REGEX =
+    /^(不允许|不允許|永不允许|永不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|接手|人工接管|人工干预|人工干預|接管任务|接管任務|不，谢谢|不,谢谢|不用了|管理|设置|設置|設定|了解详情|了解更多|编辑|編輯|修改|修改方案|编辑方案|編輯方案|重命名|退出|登出|注销|註銷|断开|斷開|撤销|撤銷|举报|舉報|don't allow|do not allow|never allow|disallow|deny|reject|cancel|close|delete|remove|clear|stop|pause|take over|take control|take over task|no thanks|not now|manage|settings|learn more|edit|edit plan|modify plan|rename|sign out|log out|disconnect|unlink|revoke|report)$/i;
+
+  const NEGATIVE_SUBSTRING_REGEX =
+    /(不允许|不允許|拒绝|拒絕|取消|关闭|關閉|删除|刪除|移除|清空|停止|暂停|暫停|接管|接手|人工干预|人工干預|退出登录|登出|断开|斷開|撤销|撤銷|举报|舉報|修改方案|编辑方案|編輯方案|放弃更改|放棄變更|销毁|銷毀|don't\s*allow|do\s*not\s*allow|never\s*allow|\bdisallow\b|\bdeny\b|\breject\b|\bcancel\b|\bclose\b|\bdelete\b|\bremove\b|\bclear\b|\bdrop\b|\bdestroy\b|\boverwrite\b|\bdiscard\b|\bstop\b|\bpause\b|take\s*(?:over|control)|sign\s*out|log\s*out|\brevoke\b|\bdisconnect\b|\bunlink\b|edit\s*plan|modify\s*plan)/i;
+
+  const SENSITIVE_DYNAMIC_ALLOW_REGEX =
+    /(麦克风|麥克風|摄像头|攝影機|相機|位置信息|位置資訊|地理位置|剪贴板|剪貼簿|系统设置|系統設定|付款|支付|扣费|扣費|购买|購買|订阅服务|訂閱服務|(?:发送|傳送|开启|開啟)通知|(?:浏览器|瀏覽器)通知|通讯录|通訊錄|联系人|聯絡人|(?:共享|分享|录制|錄製)(?:您的)?(?:屏幕|螢幕|画面|畫面)|\bmicrophone\b|\bcamera\b|\bwebcam\b|\bgeolocation\b|(?:access(?:\s+to)?|use|share|track)\s+(?:your\s+|my\s+|device\s+)?location\b|\bclipboard\b|(?:access|read|sync)\s+(?:your\s+|my\s+|google\s+)?contacts\b|(?:share|record|capture)\s+(?:your\s+|my\s+|entire\s+)?screen\b|(?:send|show|push|enable|desktop|browser)\s+notifications?\b|notifications?\s+permission|\bpay(?:ment)?\b|\bpurchase\b|\bbilling\b|\bsubscribe\b)/i;
+
+  const DESTRUCTIVE_ZH_REGEX =
+    /(?<!不会|不會|未|没有|沒有|无需|無需)(?:删除此对话|刪除此對話|刪除對話|删除对话|删除聊天|刪除聊天|删除活动记录|刪除活動記錄|确认删除|確認刪除|确定删除|確定刪除|确定要删除|確定要刪除|永久删除|永久刪除|永久移除|移除扩展|移除擴充功能|断开连接|斷開連線|退出账号|退出帳號|注销账号|註銷帳號|举报内容|舉報內容|撤销权限|撤銷權限|撤销访问|撤銷存取|(?:删除|刪除|清空|销毁|銷毀)[^\n。！？，,()（）]{0,18}(?:此|该|該|本|所有|全部)?(?:对话|對話|聊天|文件|檔案|数据|資料|账号|帳號|账户|帳戶|项目|項目|记录|記錄|历史|歷史|仓库|儲存庫|数据库|資料庫)|永久(?:删除|刪除|移除)[^\n。！？]{0,18}(?:数据|資料|文件|檔案|对话|對話|账号|帳號)?|(?:覆盖|覆寫)(?:现有|現有|本地|远程|遠端|已存在)(?:的)?(?:文件|檔案|数据|資料|分支|代码|程式碼)|(?:放弃|放棄|丢弃|丟棄)(?:未保存的?|所有)?(?:更改|變更|修改)|(?:撤销|撤銷)[^\n。！？]{0,18}(?:权限|權限|令牌|密钥|金鑰|访问|存取|授权|授權)|(?:断开|斷開)[^\n。！？]{0,18}(?:连接|連線|账号|帳號|云端硬碟|云盘)|(?:确认|確認|授权|授權|批准)(?:付款|支付|购买|購買|扣费|扣費|订阅|訂閱)|开启\s*Gemini\s*应用活动记录|開啟\s*Gemini\s*應用程式活動記錄|(?:允许|允許)\s*Gemini\s*(?:发送|傳送)通知)/i;
+
+  const DESTRUCTIVE_EN_REGEX =
+    /(?<!not\s|never\s)(?:delete\s+(?:this\s+|your\s+|the\s+|all\s+)?(?:chat|conversation|activity|account|file|files|data|project|record|repository|database)|permanently\s+(?:delete|remove)|are\s+you\s+sure\s+you\s+want\s+to\s+(?:delete|remove|revoke|unlink|discard|overwrite|reset)|discard\s+(?:unsaved\s+|all\s+)?changes|(?:will\s+|permanently\s+)?overwrite\s+(?:existing\s+|current\s+|local\s+)?(?:file|files|data|repo|branch)|force[\s-]push|drop\s+(?:table|database)|remove\s+extension|\bunlink\b[^.?!]{0,24}(?:account|drive|workspace|app)|\brevoke\b[^.?!]{0,28}(?:access|token|api|permission|key)|(?:confirm|authorize|approve)\s+(?:payment|purchase|billing|subscription)|confirm\s+payment\s+of|turn\s+on\s+gemini\s+apps?\s+activity|allow\s+gemini\s+to\s+send\s+notifications)/i;
+
+  const QUOTA_OR_FATAL_ERROR_REGEX =
+    /(reached your (?:daily |usage )?limit|you've reached your|quota exceeded|rate limit exceeded|too many requests|try again later|已达到上限|已達到上限|已达使用上限|已達使用上限|达到使用上限|達到使用上限|配额已用尽|配額已用盡|额度已用完|額度已用完|请求过于频繁|請求過於頻繁|请稍后再试|請稍後再試)/i;
+
+  const PERMISSION_MENU_CONTEXT_REGEX =
+    /(always allow|allow for this chat|allow in this chat|allow for this session|allow once|don't allow|never allow|始终允许|始終允許|允许在此对话中使用|允許在此對話中使用|在此对话中允许|在此對話中允許|允许一次|允許一次|不允许|不允許)/i;
+
+  const EXACT_GROUPS = Object.freeze({
+    always: new Set(['始终允许', '始終允許', '总是允许', '總是允許', 'always allow', 'allow always']),
+    session: new Set([
+      '允许在此对话中使用',
+      '允許在此對話中使用',
+      '在此对话中允许',
+      '在此對話中允許',
+      '本次对话允许',
+      '允许用于此对话',
+      '仅在此次对话中允许',
+      'allow for this chat',
+      'allow in this chat',
+      'allow for this session',
+      'allow this chat',
+    ]),
+    once: new Set([
+      '允许一次',
+      '允許一次',
+      '仅允许一次',
+      '僅允許一次',
+      'allow once',
+      'allow this time',
+      'allow one time',
+    ]),
+    allow: new Set(['允许', '允許', '授权', '授權', '批准', 'allow', 'authorize', 'approve']),
+    taskStart: new Set([
+      '开始任务',
+      '開始任務',
+      '继续任务',
+      '繼續任務',
+      '恢复任务',
+      '恢復任務',
+      '执行任务',
+      '執行任務',
+      '执行操作',
+      '執行操作',
+      '运行任务',
+      '運行任務',
+      '开始研究',
+      '開始研究',
+      'start task',
+      'continue task',
+      'resume task',
+      'run task',
+      'execute task',
+      'start research',
+      'begin research',
+    ]),
+    taskConfirm: new Set([
+      '确认并继续',
+      '確認並繼續',
+      '同意并继续',
+      '同意並繼續',
+      '我已了解并继续',
+      '我已瞭解並繼續',
+      '确认操作',
+      '確認操作',
+      '确认执行',
+      '確認執行',
+      'acknowledge & continue',
+      'acknowledge and continue',
+      'agree & continue',
+      'agree and continue',
+      'confirm & continue',
+      'confirm and continue',
+      'confirm action',
+      'confirm execution',
+      'proceed',
+    ]),
+    continueStream: new Set(['继续', '繼續', '继续生成', '繼續生成', 'continue', 'continue generating']),
+    quickYesChips: new Set(['↪ yes', '↪ 是', '↵ yes', '↵ 是']),
+  });
+
+  const DYNAMIC_ALLOW_REGEX_ZH =
+    /^(始终允许|始終允許|总是允许|總是允許|允许|允許|授权|授權|批准)\s*(gemini\s*|chrome\s*|agent\s*)?(访问|存取|使用|操作|执行|執行|运行|運行|浏览|瀏覽|控制|读取|讀取|连接|連線|打开|打開|开启|開啟|发送|傳送|创建|建立|修改|调用|呼叫).{0,20}$/i;
+
+  const DYNAMIC_ALLOW_REGEX_EN =
+    /^(always allow|allow|authorize|approve)\s+(gemini|chrome|browser|agent|tool|mcp|access|this action|this task|this tool|to\s+\w+).{0,28}$/i;
+
+  const DISALLOWED_ROUTE_SEGMENT_REGEX =
+    /(?:^|\/)(?:gems|extensions|settings|saved-info|sharing|updates|faq|policies)(?:\/|$)/i;
+
+  const ELIGIBLE_CHAT_ROUTE_REGEX =
+    /^\/(?:u\/\d+\/?)?(?:$|app(?:\/|$)|harness(?:\/|$)|gem(?:\/|$))/i;
+
+  const TIER_WEIGHTS = Object.freeze({
+    always: Object.freeze({ always: 100, session: 90, once: 80, allow: 75 }),
+    session: Object.freeze({ session: 100, once: 90, allow: 85, always: 70 }),
+    once: Object.freeze({ once: 100, allow: 95, session: 80, always: 70 }),
+  });
+
+  function isEligibleChatRoute(pathname = '/app') {
+    const clean = String(pathname || '').trim() || '/';
+    if (DISALLOWED_ROUTE_SEGMENT_REGEX.test(clean)) return false;
+    return ELIGIBLE_CHAT_ROUTE_REGEX.test(clean);
+  }
+
+  function hasDestructiveActionText(rawText = '') {
+    if (!rawText) return false;
+    const normalized = normalizeTypographicText(rawText);
+    if (!normalized) return false;
+    return DESTRUCTIVE_ZH_REGEX.test(normalized) || DESTRUCTIVE_EN_REGEX.test(normalized);
+  }
+
+  function detectQuotaOrFatalError(text = '') {
+    if (!text) return null;
+    const normalized = normalizeTypographicText(text);
+    const match = normalized.match(QUOTA_OR_FATAL_ERROR_REGEX);
+    return match ? match[0] : null;
+  }
+
+  function scoreActionLabel(rawLabel, policyConfig = {}) {
+    if (!rawLabel) return null;
+    const trimmed = normalizeTypographicText(rawLabel);
+    if (!trimmed || trimmed.length > 48) return null;
+
+    const norm = trimmed.toLowerCase();
+    if (BLOCKED_EXACT_REGEX.test(norm) || NEGATIVE_SUBSTRING_REGEX.test(norm)) {
+      return null;
+    }
+
+    const cfg =
+      policyConfig && typeof policyConfig.allowQuickYesChips === 'boolean' && policyConfig.approvalTier
+        ? policyConfig
+        : normalizePolicyConfig(policyConfig);
+
+    if (Array.isArray(cfg.customAllowLabels) && cfg.customAllowLabels.length > 0) {
+      for (let i = 0; i < cfg.customAllowLabels.length; i++) {
+        if (normalizeTypographicText(cfg.customAllowLabels[i]).toLowerCase() === norm) {
+          return { score: 120, tier: ACTION_TIERS.CUSTOM_ALLOW, matchedRule: 'custom' };
+        }
+      }
+    }
+
+    const weights = TIER_WEIGHTS[cfg.approvalTier] || TIER_WEIGHTS.always;
+
+    if (EXACT_GROUPS.always.has(norm)) {
+      return { score: weights.always, tier: ACTION_TIERS.PERMISSION_ALLOW, matchedRule: 'always' };
+    }
+    if (EXACT_GROUPS.session.has(norm)) {
+      return { score: weights.session, tier: ACTION_TIERS.PERMISSION_ALLOW, matchedRule: 'session' };
+    }
+    if (EXACT_GROUPS.once.has(norm)) {
+      return { score: weights.once, tier: ACTION_TIERS.PERMISSION_ALLOW, matchedRule: 'once' };
+    }
+    if (EXACT_GROUPS.allow.has(norm)) {
+      return { score: weights.allow, tier: ACTION_TIERS.PERMISSION_ALLOW, matchedRule: 'allow' };
+    }
+
+    if (DYNAMIC_ALLOW_REGEX_ZH.test(trimmed) || DYNAMIC_ALLOW_REGEX_EN.test(norm)) {
+      if (SENSITIVE_DYNAMIC_ALLOW_REGEX.test(trimmed)) {
+        return null;
+      }
+      const isAlways =
+        norm.includes('始终') ||
+        norm.includes('始終') ||
+        norm.includes('总是') ||
+        norm.includes('總是') ||
+        norm.includes('always');
+      return {
+        score: (isAlways ? weights.always : weights.allow) - 2,
+        tier: ACTION_TIERS.PERMISSION_ALLOW,
+        matchedRule: 'dynamic_allow',
+      };
+    }
+
+    if (cfg.autoAdvanceTask) {
+      if (EXACT_GROUPS.taskStart.has(norm)) {
+        return { score: 65, tier: ACTION_TIERS.TASK_ADVANCE, matchedRule: 'task_start' };
+      }
+      if (EXACT_GROUPS.taskConfirm.has(norm)) {
+        return { score: 55, tier: ACTION_TIERS.TASK_ADVANCE, matchedRule: 'task_confirm' };
+      }
+    }
+
+    if (cfg.autoClickContinue) {
+      if (EXACT_GROUPS.continueStream.has(norm)) {
+        return { score: 50, tier: ACTION_TIERS.CONTINUE_STREAM, matchedRule: 'continue_stream' };
+      }
+      if (cfg.allowQuickYesChips && EXACT_GROUPS.quickYesChips.has(norm)) {
+        return { score: 50, tier: ACTION_TIERS.CONTINUE_STREAM, matchedRule: 'continue_stream' };
+      }
+    }
+
+    return null;
+  }
+
+  return Object.freeze({ normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel });
 })();
 
 // --- src/background/tab-registry.mjs ---
-const __gwap_m2_tab_registry = (() => {
+const __gwap_m3_tab_registry = (() => {
   const { BREAKER_STATES } = __gwap_m0_contracts;
+  const { createTimerDriver } = __gwap_m1_chrome_bridge;
+  const { isEligibleChatRoute } = __gwap_m2_rules;
 
   const MIN_TICK_DELAY_MS = 20;
   const MAX_TICK_DELAY_MS = 60_000;
@@ -282,14 +572,32 @@ const __gwap_m2_tab_registry = (() => {
     return Math.min(MAX_TICK_DELAY_MS, Math.max(MIN_TICK_DELAY_MS, Math.round(num)));
   }
 
+  function extractGeminiPathname(rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0) return '';
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.hostname !== 'gemini.google.com') return '';
+      return parsed.pathname || '/';
+    } catch {
+      return '';
+    }
+  }
+
   function createEmptyEntry(tabId, now, meta = {}) {
+    const inferredPath =
+      typeof meta.routePath === 'string' && meta.routePath
+        ? meta.routePath
+        : extractGeminiPathname(meta.url) || '/app';
+
     return {
       tabId,
       sessionId: typeof meta.sessionId === 'string' ? meta.sessionId : '',
       port: null,
       url: typeof meta.url === 'string' ? meta.url : '',
       title: typeof meta.title === 'string' ? meta.title : '',
-      routePath: typeof meta.routePath === 'string' && meta.routePath ? meta.routePath : '/app',
+      routePath: inferredPath,
+      discarded: meta.discarded === true,
+      loading: meta.loading === true,
       approvedCount:
         typeof meta.approvedCount === 'number' && Number.isFinite(meta.approvedCount)
           ? Math.max(0, Math.floor(meta.approvedCount))
@@ -316,9 +624,9 @@ const __gwap_m2_tab_registry = (() => {
   }
 
   class TabRegistry {
-    constructor({ timerApi = globalThis, nowFn = () => Date.now() } = {}) {
-      this.timerApi = timerApi;
-      this.nowFn = nowFn;
+    constructor({ timerApi = globalThis, nowFn = null } = {}) {
+      this.timersDriver = createTimerDriver(timerApi);
+      this.nowFn = typeof nowFn === 'function' ? nowFn : this.timersDriver.now;
       this.tabs = new Map();
     }
 
@@ -386,11 +694,97 @@ const __gwap_m2_tab_registry = (() => {
       return restored;
     }
 
+    reconcileBrowserTabs(openTabs = []) {
+      if (!Array.isArray(openTabs)) {
+        return { addedIds: [], removedIds: [], changed: false };
+      }
+      const now = this.nowFn();
+      const liveIds = new Set();
+      const addedIds = [];
+      const removedIds = [];
+      let changed = false;
+
+      for (let i = 0; i < openTabs.length; i++) {
+        const tab = openTabs[i];
+        if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) continue;
+        liveIds.add(tab.id);
+      }
+
+      for (const [tabId, entry] of Array.from(this.tabs.entries())) {
+        if (!entry.port && !liveIds.has(tabId)) {
+          this.removeTab(tabId);
+          removedIds.push(tabId);
+          changed = true;
+        }
+      }
+
+      for (let i = 0; i < openTabs.length; i++) {
+        const tab = openTabs[i];
+        if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) continue;
+        const effectiveUrl =
+          typeof tab.url === 'string' && tab.url.length > 0
+            ? tab.url
+            : typeof tab.pendingUrl === 'string'
+              ? tab.pendingUrl
+              : '';
+        const pathname = extractGeminiPathname(effectiveUrl);
+        const existing = this.tabs.get(tab.id);
+
+        if (existing) {
+          if (effectiveUrl && effectiveUrl !== existing.url) {
+            existing.url = effectiveUrl;
+            changed = true;
+          }
+          if (
+            typeof tab.title === 'string' &&
+            tab.title.trim().length > 0 &&
+            tab.title !== existing.title
+          ) {
+            existing.title = tab.title;
+            changed = true;
+          }
+          if (pathname && !existing.port && pathname !== existing.routePath) {
+            existing.routePath = pathname;
+            changed = true;
+          }
+          const nextDiscarded = tab.discarded === true;
+          if (existing.discarded !== nextDiscarded) {
+            existing.discarded = nextDiscarded;
+            changed = true;
+          }
+          const nextLoading = tab.status === 'loading';
+          if (existing.loading !== nextLoading) {
+            existing.loading = nextLoading;
+            changed = true;
+          }
+          continue;
+        }
+
+        const routeCandidate = pathname || '/app';
+        if (!isEligibleChatRoute(routeCandidate)) continue;
+
+        const created = createEmptyEntry(tab.id, now, {
+          url: effectiveUrl,
+          title: typeof tab.title === 'string' ? tab.title : '',
+          routePath: routeCandidate,
+          discarded: tab.discarded === true,
+          loading: tab.status === 'loading',
+        });
+        this.tabs.set(tab.id, created);
+        addedIds.push(tab.id);
+        changed = true;
+      }
+
+      return { addedIds, removedIds, changed };
+    }
+
     attachPort(tabId, port, meta = {}) {
       const now = this.nowFn();
       const existing = this.tabs.get(tabId);
       if (existing) {
         existing.port = port;
+        existing.discarded = false;
+        existing.loading = false;
         if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
         if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
         existing.lastSeenAt = now;
@@ -400,6 +794,8 @@ const __gwap_m2_tab_registry = (() => {
 
       const entry = createEmptyEntry(tabId, now, meta);
       entry.port = port;
+      entry.discarded = false;
+      entry.loading = false;
       this.tabs.set(tabId, entry);
       return entry;
     }
@@ -423,6 +819,8 @@ const __gwap_m2_tab_registry = (() => {
           ? { ...rawPatch, ...rawPatch.payload }
           : rawPatch || {};
 
+      entry.discarded = false;
+      entry.loading = false;
       if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
         entry.sessionId = patch.sessionId;
       }
@@ -498,12 +896,12 @@ const __gwap_m2_tab_registry = (() => {
       const reasonKey = String(reason || 'tick');
       const existingTimerId = entry.timers.get(reasonKey);
       if (existingTimerId !== undefined) {
-        this.timerApi.clearTimeout(existingTimerId);
+        this.timersDriver.clearTimer(existingTimerId);
         entry.timers.delete(reasonKey);
       }
 
       const clamped = clampDelayMs(delayMs);
-      const timerId = this.timerApi.setTimeout(() => {
+      const timerId = this.timersDriver.setTimer(() => {
         const current = this.tabs.get(tabId);
         if (!current) return;
         current.timers.delete(reasonKey);
@@ -519,7 +917,7 @@ const __gwap_m2_tab_registry = (() => {
       if (!entry) return 0;
       let cleared = 0;
       for (const timerId of entry.timers.values()) {
-        this.timerApi.clearTimeout(timerId);
+        this.timersDriver.clearTimer(timerId);
         cleared += 1;
       }
       entry.timers.clear();
@@ -550,6 +948,7 @@ const __gwap_m2_tab_registry = (() => {
           url: entry.url,
           title: entry.title,
           routePath: entry.routePath,
+          discarded: entry.discarded,
           approvedCount: entry.approvedCount,
           breakerState: entry.breakerState,
           breakerReason: entry.breakerReason,
@@ -573,14 +972,14 @@ const __gwap_m2_tab_registry = (() => {
     }
   }
 
-  return Object.freeze({ TabRegistry });
+  return Object.freeze({ extractGeminiPathname, TabRegistry });
 })();
 
 // --- src/background/service-worker.mjs ---
-const __gwap_m3_service_worker = (() => {
+const __gwap_m4_service_worker = (() => {
   const { STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
-  const { safeAsync, safePortPost } = __gwap_m1_chrome_bridge;
-  const { TabRegistry } = __gwap_m2_tab_registry;
+  const { createTimerDriver, invokeChromeMethod, queryGeminiTabs, readStorageKey, safeAsync, safePortPost, sendTabRpc } = __gwap_m1_chrome_bridge;
+  const { TabRegistry } = __gwap_m3_tab_registry;
 
   const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
   const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
@@ -614,23 +1013,23 @@ const __gwap_m3_service_worker = (() => {
     timerApi = globalThis,
     nowFn = null,
   } = {}) {
-    const getNow =
-      typeof nowFn === 'function'
-        ? nowFn
-        : typeof timerApi?.now === 'function'
-          ? () => timerApi.now()
-          : () => Date.now();
+    const timers = createTimerDriver(timerApi);
+    const getNow = typeof nowFn === 'function' ? nowFn : timers.now;
 
     const registry = new TabRegistry({ timerApi, nowFn: getNow });
     let policy = normalizePolicyConfig();
     let disposed = false;
-    const hasAsyncHydration = Boolean(
-      chromeApi?.storage?.local?.get || chromeApi?.storage?.session?.get,
+    const hasAsyncTabSources = Boolean(
+      chromeApi?.storage?.session?.get || chromeApi?.tabs?.query,
     );
+    const hasAsyncHydration = Boolean(chromeApi?.storage?.local?.get || hasAsyncTabSources);
     let hydrated = !hasAsyncHydration;
+    let tabsHydrated = !hasAsyncTabSources;
     let activePollHandle = null;
     let currentPollIntervalMs = 0;
     let lastPersistedSignature = '';
+    let reconcileInFlight = null;
+    const healingTabIds = new Set();
     const lastDiscardSettingByTab = new Map();
     const lastBadgeByTab = new Map();
 
@@ -651,7 +1050,7 @@ const __gwap_m3_service_worker = (() => {
         }
       }
 
-      if (chromeApi?.tabs?.update) {
+      if (chromeApi?.tabs?.update && !entry.discarded) {
         const desiredAutoDiscardable = !shouldProtectTabFromDiscard(entry, policy.globalEnabled);
         if (lastDiscardSettingByTab.get(entry.tabId) !== desiredAutoDiscardable) {
           lastDiscardSettingByTab.set(entry.tabId, desiredAutoDiscardable);
@@ -671,6 +1070,9 @@ const __gwap_m3_service_worker = (() => {
         if (!entry.port) continue;
         if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
         if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
+        // Foreground visible tabs (isHidden === false) run native MutationObserver & timers unthrottled;
+        // avoid spinning a no-op setInterval inside SW unless background/unknown tabs or scheduled timers exist.
+        if (entry.isHidden === false && entry.timers.size === 0) continue;
 
         const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
         if (entry.isStreamingActive || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
@@ -685,14 +1087,14 @@ const __gwap_m3_service_worker = (() => {
 
     const stopActivePoll = () => {
       if (activePollHandle !== null) {
-        timerApi?.clearInterval?.(activePollHandle);
+        timers.clearPoll(activePollHandle);
         activePollHandle = null;
       }
       currentPollIntervalMs = 0;
     };
 
     const ensureActivePoll = () => {
-      if (disposed || typeof timerApi?.setInterval !== 'function') return;
+      if (disposed || typeof timers.setPoll !== 'function') return;
       const desiredMs = computeDesiredPollIntervalMs();
       if (desiredMs <= 0) {
         stopActivePoll();
@@ -702,7 +1104,7 @@ const __gwap_m3_service_worker = (() => {
 
       stopActivePoll();
       currentPollIntervalMs = desiredMs;
-      activePollHandle = timerApi.setInterval(() => {
+      activePollHandle = timers.setPoll(() => {
         const nextDesired = computeDesiredPollIntervalMs();
         if (disposed || nextDesired <= 0) {
           stopActivePoll();
@@ -710,7 +1112,6 @@ const __gwap_m3_service_worker = (() => {
         }
         const sentAt = getNow();
         for (const entry of registry.tabs.values()) {
-          // Foreground visible tabs (isHidden === false) run native timers unthrottled; only pulse hidden/unknown tabs
           if (
             entry.port &&
             entry.isHidden !== false &&
@@ -733,7 +1134,8 @@ const __gwap_m3_service_worker = (() => {
     };
 
     const persistSessionSnapshots = async () => {
-      if (disposed || !chromeApi?.storage?.session?.set) return;
+      const sessionArea = chromeApi?.storage?.session;
+      if (disposed || !sessionArea || typeof sessionArea.set !== 'function') return;
       const snapshots = registry.listSnapshots();
       const sig = JSON.stringify(
         snapshots.map((s) => [
@@ -741,6 +1143,7 @@ const __gwap_m3_service_worker = (() => {
           s.url,
           s.title,
           s.routePath,
+          s.discarded,
           s.approvedCount,
           s.breakerState,
           s.breakerReason,
@@ -751,7 +1154,7 @@ const __gwap_m3_service_worker = (() => {
       );
       if (sig === lastPersistedSignature) return;
       lastPersistedSignature = sig;
-      await safeAsync(() => chromeApi.storage.session.set({ [SESSION_KEY_TABS]: snapshots }));
+      await invokeChromeMethod(sessionArea, sessionArea.set, { [SESSION_KEY_TABS]: snapshots });
     };
 
     const refreshAllSideEffects = () => {
@@ -761,65 +1164,135 @@ const __gwap_m3_service_worker = (() => {
       ensureActivePoll();
     };
 
-    const reconcileClosedGhostTabs = async () => {
-      if (!chromeApi?.tabs?.query) return;
-      let hasDisconnected = false;
-      for (const entry of registry.tabs.values()) {
-        if (!entry.port) {
-          hasDisconnected = true;
-          break;
-        }
+    const injectScriptsIntoTab = async (tabId) => {
+      if (disposed || !chromeApi?.scripting?.executeScript) return;
+      if (policy.globalEnabled && chromeApi?.tabs?.update) {
+        lastDiscardSettingByTab.set(tabId, false);
+        void safeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
       }
-      if (!hasDisconnected) return;
+      await safeAsync(() =>
+        chromeApi.scripting.executeScript({
+          target: { tabId },
+          files: ['dist/raf-keepalive-main.js'],
+          world: 'MAIN',
+        }),
+      );
+      await safeAsync(() =>
+        chromeApi.scripting.executeScript({
+          target: { tabId },
+          files: ['dist/content.js'],
+        }),
+      );
+    };
 
-      await safeAsync(async () => {
-        const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
-        if (!Array.isArray(openTabs)) return;
-        const liveIds = new Set(openTabs.map((t) => t?.id).filter((id) => typeof id === 'number'));
-        let removedAny = false;
-        for (const [tabId, entry] of Array.from(registry.tabs.entries())) {
-          if (!entry.port && !liveIds.has(tabId)) {
-            registry.removeTab(tabId);
-            lastDiscardSettingByTab.delete(tabId);
-            lastBadgeByTab.delete(tabId);
-            removedAny = true;
+    const healSingleTab = async (tabId) => {
+      if (disposed || healingTabIds.has(tabId)) return;
+      const entry = registry.get(tabId);
+      if (!entry || entry.port || entry.discarded || entry.loading) return;
+
+      healingTabIds.add(tabId);
+      try {
+        if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+          const pingRes = await sendTabRpc(chromeApi, tabId, {
+            type: MSG_TYPES.PING,
+            ts: getNow(),
+          });
+          if (pingRes.ok) {
+            if (!disposed && pingRes.response?.telemetry) {
+              const updated = registry.updateTelemetry(tabId, pingRes.response.telemetry);
+              if (updated) {
+                syncTabSideEffects(updated);
+                ensureActivePoll();
+                void persistSessionSnapshots();
+              }
+            }
+            return;
           }
         }
-        if (removedAny) {
-          void persistSessionSnapshots();
+
+        const latest = registry.get(tabId);
+        if (!disposed && latest && !latest.port && !latest.discarded && !latest.loading) {
+          await injectScriptsIntoTab(tabId);
         }
-      });
+      } finally {
+        healingTabIds.delete(tabId);
+      }
+    };
+
+    const healDisconnectedTabs = (healMode = 'none') => {
+      if (disposed || healMode === 'none') return;
+      for (const entry of registry.tabs.values()) {
+        if (entry.port || entry.discarded || entry.loading) continue;
+        if (healMode === 'orphans') {
+          if (entry.sessionId || typeof chromeApi?.scripting?.executeScript !== 'function') {
+            continue;
+          }
+        }
+        void healSingleTab(entry.tabId);
+      }
+    };
+
+    const applyOpenTabsReconciliation = (openTabs) => {
+      if (!Array.isArray(openTabs)) return false;
+      const diff = registry.reconcileBrowserTabs(openTabs);
+      for (let i = 0; i < diff.removedIds.length; i++) {
+        const removedId = diff.removedIds[i];
+        lastDiscardSettingByTab.delete(removedId);
+        lastBadgeByTab.delete(removedId);
+      }
+      if (diff.changed) {
+        refreshAllSideEffects();
+        void persistSessionSnapshots();
+      }
+      return diff.changed;
+    };
+
+    const reconcileOpenGeminiTabs = async ({ healMode = 'none' } = {}) => {
+      if (disposed || !chromeApi?.tabs?.query) {
+        healDisconnectedTabs(healMode);
+        return;
+      }
+
+      if (!reconcileInFlight) {
+        reconcileInFlight = (async () => {
+          try {
+            const openTabs = await queryGeminiTabs(chromeApi);
+            if (!disposed && openTabs) {
+              applyOpenTabsReconciliation(openTabs);
+            }
+          } finally {
+            reconcileInFlight = null;
+          }
+        })();
+      }
+
+      await reconcileInFlight;
+      healDisconnectedTabs(healMode);
     };
 
     const hydrateInitialState = async () => {
-      if (chromeApi?.storage?.session?.setAccessLevel) {
-        await safeAsync(() =>
-          chromeApi.storage.session.setAccessLevel({
-            accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS',
-          }),
-        );
-      }
-      if (chromeApi?.storage?.local?.get) {
-        await safeAsync(async () => {
-          const stored = await chromeApi.storage.local.get(STORAGE_KEY_POLICY);
-          if (!disposed && stored && STORAGE_KEY_POLICY in stored) {
-            policy = normalizePolicyConfig(stored[STORAGE_KEY_POLICY]);
-          }
-        });
-      }
-      if (chromeApi?.storage?.session?.get) {
-        await safeAsync(async () => {
-          const sessionData = await chromeApi.storage.session.get(SESSION_KEY_TABS);
-          if (!disposed && Array.isArray(sessionData?.[SESSION_KEY_TABS])) {
-            registry.hydrateFromSession(sessionData[SESSION_KEY_TABS]);
-          }
-        });
-      }
+      const [storedPolicy, storedSessionTabs, openTabs] = await Promise.all([
+        readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY),
+        readStorageKey(chromeApi?.storage?.session, chromeApi, SESSION_KEY_TABS),
+        chromeApi?.tabs?.query ? queryGeminiTabs(chromeApi) : Promise.resolve(null),
+      ]);
+
       if (!disposed) {
-        await reconcileClosedGhostTabs();
+        if (storedPolicy !== undefined) {
+          policy = normalizePolicyConfig(storedPolicy);
+        }
+        if (Array.isArray(storedSessionTabs)) {
+          registry.hydrateFromSession(storedSessionTabs);
+        }
+        if (Array.isArray(openTabs)) {
+          applyOpenTabsReconciliation(openTabs);
+        }
+        tabsHydrated = true;
         hydrated = true;
         refreshAllSideEffects();
+        void persistSessionSnapshots();
       } else {
+        tabsHydrated = true;
         hydrated = true;
       }
     };
@@ -828,60 +1301,38 @@ const __gwap_m3_service_worker = (() => {
 
     const injectIntoExistingGeminiTabs = async () => {
       if (!chromeApi?.tabs?.query || !chromeApi?.scripting?.executeScript) return;
-      await safeAsync(async () => {
-        const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
-        if (!Array.isArray(openTabs)) return;
-        for (let i = 0; i < openTabs.length; i++) {
-          const tab = openTabs[i];
-          if (!tab || typeof tab.id !== 'number') continue;
-          if (policy.globalEnabled) {
-            lastDiscardSettingByTab.set(tab.id, false);
-            void safeAsync(() => chromeApi.tabs.update?.(tab.id, { autoDiscardable: false }));
-          }
-          await safeAsync(() =>
-            chromeApi.scripting.executeScript({
-              target: { tabId: tab.id },
-              files: ['dist/raf-keepalive-main.js'],
-              world: 'MAIN',
-            }),
-          );
-          await safeAsync(() =>
-            chromeApi.scripting.executeScript({
-              target: { tabId: tab.id },
-              files: ['dist/content.js'],
-            }),
-          );
-        }
-      });
+      const openTabs = await queryGeminiTabs(chromeApi);
+      if (!Array.isArray(openTabs)) return;
+      applyOpenTabsReconciliation(openTabs);
+      for (let i = 0; i < openTabs.length; i++) {
+        const tab = openTabs[i];
+        if (!tab || typeof tab.id !== 'number' || tab.discarded === true) continue;
+        await injectScriptsIntoTab(tab.id);
+      }
     };
 
-    const flushPendingCommandsToPort = (entry) => {
+    const flushPendingCommandsToPort = (entry, { clearFlags = true } = {}) => {
       if (!entry?.port) return;
       if (entry.pendingSyncOverride) {
-        if (
-          safePortPost(entry.port, {
-            type: MSG_TYPES.SET_TAB_OVERRIDE,
-            enabled: entry.tabEnabledOverride,
-          })
-        ) {
+        const ok = safePortPost(entry.port, {
+          type: MSG_TYPES.SET_TAB_OVERRIDE,
+          enabled: entry.tabEnabledOverride,
+        });
+        if (ok && clearFlags) {
           entry.pendingSyncOverride = false;
         }
       }
       if (entry.pendingSyncReset) {
-        if (safePortPost(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER })) {
+        const ok = safePortPost(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
+        if (ok && clearFlags) {
           entry.pendingSyncReset = false;
         }
       }
     };
 
     const sendDirectTabMessage = async (tabId, payload) => {
-      if (typeof chromeApi?.tabs?.sendMessage !== 'function') return false;
-      try {
-        await chromeApi.tabs.sendMessage(tabId, payload);
-        return true;
-      } catch {
-        return false;
-      }
+      const res = await sendTabRpc(chromeApi, tabId, payload);
+      return res.ok;
     };
 
     const resolveTargetTabId = (msg, sender) => {
@@ -915,7 +1366,9 @@ const __gwap_m3_service_worker = (() => {
       if (isolateOthers && !policy.globalEnabled) {
         policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
         if (chromeApi?.storage?.local?.set) {
-          void safeAsync(() => chromeApi.storage.local.set({ [STORAGE_KEY_POLICY]: policy }));
+          void invokeChromeMethod(chromeApi.storage.local, chromeApi.storage.local.set, {
+            [STORAGE_KEY_POLICY]: policy,
+          });
         }
       }
 
@@ -954,6 +1407,13 @@ const __gwap_m3_service_worker = (() => {
       })();
     };
 
+    const onStartup = () => {
+      void (async () => {
+        await ready;
+        await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+      })();
+    };
+
     const onStorageChanged = (changes, areaName) => {
       if (areaName && areaName !== 'local') return;
       if (!changes || !(STORAGE_KEY_POLICY in changes)) return;
@@ -966,9 +1426,9 @@ const __gwap_m3_service_worker = (() => {
       const tabId = port.sender?.tab?.id;
       if (typeof tabId !== 'number' || !Number.isFinite(tabId)) return;
 
-      const syncConnectedEntry = (targetEntry) => {
+      const syncConnectedEntry = (targetEntry, { clearFlags = false } = {}) => {
         if (!targetEntry) return;
-        flushPendingCommandsToPort(targetEntry);
+        flushPendingCommandsToPort(targetEntry, { clearFlags });
         syncTabSideEffects(targetEntry);
         ensureActivePoll();
         void persistSessionSnapshots();
@@ -978,7 +1438,9 @@ const __gwap_m3_service_worker = (() => {
         url: port.sender?.tab?.url,
         title: port.sender?.tab?.title,
       });
-      flushPendingCommandsToPort(entry);
+      // Keep pendingSync flags armed until TAB_READY is processed so an in-flight pre-connect TAB_READY
+      // snapshot cannot overwrite an offline pause/reset command back to stale null/TRIPPED state!
+      flushPendingCommandsToPort(entry, { clearFlags: false });
       syncTabSideEffects(entry);
       ensureActivePoll();
 
@@ -987,7 +1449,7 @@ const __gwap_m3_service_worker = (() => {
       } else {
         void (async () => {
           await ready;
-          if (!disposed) syncConnectedEntry(registry.get(tabId));
+          if (!disposed) syncConnectedEntry(registry.get(tabId), { clearFlags: false });
         })();
       }
 
@@ -1000,11 +1462,28 @@ const __gwap_m3_service_worker = (() => {
             const updated = registry.updateTelemetry(tabId, msg);
             if (updated) {
               if (msg.type === MSG_TYPES.TAB_READY) {
-                // Full-page reloads reset Chrome's per-tab action badge; invalidate cached side-effects on new session!
                 if (prevSessionId && updated.sessionId && updated.sessionId !== prevSessionId) {
                   lastBadgeByTab.delete(tabId);
                 }
-                flushPendingCommandsToPort(updated);
+                flushPendingCommandsToPort(updated, { clearFlags: true });
+              } else if (
+                updated.pendingSyncOverride ||
+                updated.pendingSyncReset
+              ) {
+                const raw =
+                  msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
+                if (
+                  updated.pendingSyncOverride &&
+                  raw.tabEnabledOverride === updated.tabEnabledOverride
+                ) {
+                  updated.pendingSyncOverride = false;
+                }
+                if (
+                  updated.pendingSyncReset &&
+                  raw.breakerState === BREAKER_STATES.CLOSED
+                ) {
+                  updated.pendingSyncReset = false;
+                }
               }
               syncTabSideEffects(updated);
               ensureActivePoll();
@@ -1046,11 +1525,28 @@ const __gwap_m3_service_worker = (() => {
     };
 
     const onTabRemoved = (tabId) => {
+      healingTabIds.delete(tabId);
       lastDiscardSettingByTab.delete(tabId);
       lastBadgeByTab.delete(tabId);
       if (registry.removeTab(tabId)) {
         ensureActivePoll();
         void persistSessionSnapshots();
+      }
+    };
+
+    const onTabUpdated = (_tabId, changeInfo, tab) => {
+      if (!tab || typeof tab.id !== 'number') return;
+      const effectiveUrl = tab.url || tab.pendingUrl || '';
+      if (typeof effectiveUrl !== 'string' || !effectiveUrl.startsWith('https://gemini.google.com/')) {
+        return;
+      }
+      if (
+        changeInfo?.status === 'complete' ||
+        typeof changeInfo?.title === 'string' ||
+        typeof changeInfo?.discarded === 'boolean'
+      ) {
+        const healMode = changeInfo?.status === 'complete' ? 'orphans' : 'none';
+        void reconcileOpenGeminiTabs({ healMode });
       }
     };
 
@@ -1085,15 +1581,28 @@ const __gwap_m3_service_worker = (() => {
       if (!msg || typeof msg !== 'object') return false;
 
       if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-        if (!hydrated && registry.size === 0) {
+        const healMode =
+          msg.heal === 'disconnected' || msg.heal === 'all' ? 'disconnected' : 'orphans';
+
+        if (!tabsHydrated || (!hydrated && registry.size === 0)) {
           void (async () => {
             await ready;
+            healDisconnectedTabs(healMode);
             sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
           })();
           return true;
         }
+
+        if (registry.size === 0 && typeof chromeApi?.tabs?.query === 'function') {
+          void (async () => {
+            await reconcileOpenGeminiTabs({ healMode });
+            sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
+          })();
+          return true;
+        }
+
         sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
-        void reconcileClosedGhostTabs();
+        void reconcileOpenGeminiTabs({ healMode });
         return false;
       }
 
@@ -1142,30 +1651,32 @@ const __gwap_m3_service_worker = (() => {
             ts,
             rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
           });
-        } else {
-          void sendDirectTabMessage(entry.tabId, { type: MSG_TYPES.PING, ts });
+        } else if (!entry.discarded) {
+          void healSingleTab(entry.tabId);
         }
       }
     };
 
     const onAlarm = (alarm) => {
       if (alarm?.name !== SW_HEARTBEAT_ALARM_NAME) return;
-      if (hydrated || registry.size > 0) {
+      if (tabsHydrated) {
         broadcastAlarmPing();
-        void reconcileClosedGhostTabs();
+        void reconcileOpenGeminiTabs({ healMode: 'disconnected' });
         return;
       }
       void (async () => {
         await ready;
-        await reconcileClosedGhostTabs();
+        await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
         broadcastAlarmPing();
       })();
     };
 
     chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
+    chromeApi?.runtime?.onStartup?.addListener?.(onStartup);
     chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
     chromeApi?.tabs?.onRemoved?.addListener?.(onTabRemoved);
+    chromeApi?.tabs?.onUpdated?.addListener?.(onTabUpdated);
     chromeApi?.storage?.onChanged?.addListener?.(onStorageChanged);
     chromeApi?.alarms?.onAlarm?.addListener?.(onAlarm);
 
@@ -1179,10 +1690,13 @@ const __gwap_m3_service_worker = (() => {
       if (disposed) return;
       disposed = true;
       stopActivePoll();
+      healingTabIds.clear();
       chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
+      chromeApi?.runtime?.onStartup?.removeListener?.(onStartup);
       chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
       chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
       chromeApi?.tabs?.onRemoved?.removeListener?.(onTabRemoved);
+      chromeApi?.tabs?.onUpdated?.removeListener?.(onTabUpdated);
       chromeApi?.storage?.onChanged?.removeListener?.(onStorageChanged);
       chromeApi?.alarms?.onAlarm?.removeListener?.(onAlarm);
       registry.dispose();
@@ -1191,6 +1705,7 @@ const __gwap_m3_service_worker = (() => {
     return {
       registry,
       ready,
+      reconcileOpenGeminiTabs,
       injectIntoExistingGeminiTabs,
       getPollIntervalMs: () => currentPollIntervalMs,
       dispose,
@@ -1204,5 +1719,5 @@ const __gwap_m3_service_worker = (() => {
   return Object.freeze({ SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker });
 })();
 
-const { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker } = __gwap_m3_service_worker;
+const { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker } = __gwap_m4_service_worker;
 export { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker };

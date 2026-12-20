@@ -193,9 +193,11 @@ test('Official Chrome Skill Rule #7 & Install Injection: storage.session survive
     },
   );
   assert.equal(queryResp?.ok, true);
-  assert.equal(queryResp?.tabs?.length, 1);
+  assert.equal(queryResp?.tabs?.length, 2);
   assert.equal(queryResp?.tabs?.[0]?.tabId, 401);
   assert.equal(queryResp?.tabs?.[0]?.approvedCount, 6);
+  assert.equal(queryResp?.tabs?.[1]?.tabId, 402);
+  assert.equal(queryResp?.tabs?.[1]?.approvedCount, 0);
   sw2.dispose();
 
   // 4. Verify bootContentScript idempotency guard (__GWAP_BOOTED__) on double injection

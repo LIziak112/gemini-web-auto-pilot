@@ -172,6 +172,41 @@ const __gwap_m0_contracts = (() => {
 const __gwap_m1_chrome_bridge = (() => {
   const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
 
+  function createTimerDriver(timerApi = globalThis) {
+    const useNativeGlobal = !timerApi || timerApi === globalThis;
+    const now =
+      typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
+    const setTimer = useNativeGlobal
+      ? (fn, ms) => setTimeout(fn, ms)
+      : typeof timerApi.setTimeout === 'function'
+        ? (fn, ms) => timerApi.setTimeout(fn, ms)
+        : (fn, ms) => setTimeout(fn, ms);
+    const clearTimer = useNativeGlobal
+      ? (id) => {
+          if (id !== null && id !== undefined) clearTimeout(id);
+        }
+      : (id) => {
+          if (id === null || id === undefined) return;
+          if (typeof timerApi.clearTimeout === 'function') timerApi.clearTimeout(id);
+          else clearTimeout(id);
+        };
+    const setPoll = useNativeGlobal
+      ? (fn, ms) => setInterval(fn, ms)
+      : typeof timerApi.setInterval === 'function'
+        ? (fn, ms) => timerApi.setInterval(fn, ms)
+        : null;
+    const clearPoll = useNativeGlobal
+      ? (id) => {
+          if (id !== null && id !== undefined) clearInterval(id);
+        }
+      : (id) => {
+          if (id === null || id === undefined) return;
+          timerApi.clearInterval?.(id);
+        };
+
+    return { now, setTimer, clearTimer, setPoll, clearPoll };
+  }
+
   async function safeAsync(fn) {
     try {
       return await fn();
@@ -207,30 +242,32 @@ const __gwap_m1_chrome_bridge = (() => {
     }
   }
 
-  async function readPolicyStorage(chromeApi) {
-    const local = chromeApi?.storage?.local;
-    if (!local || typeof local.get !== 'function') {
-      return normalizePolicyConfig();
-    }
+  async function readStorageKey(storageArea, chromeApi, key) {
+    if (!storageArea || typeof storageArea.get !== 'function') return undefined;
     try {
       let items;
-      if (local.get.length >= 2) {
+      if (storageArea.get.length >= 2) {
         items = await new Promise((resolve) => {
-          local.get([STORAGE_KEY_POLICY], (val) => {
+          storageArea.get([key], (val) => {
             void chromeApi?.runtime?.lastError;
             resolve(val ?? {});
           });
         });
       } else {
-        items = await local.get([STORAGE_KEY_POLICY]);
+        items = await storageArea.get(key);
       }
-      if (items && typeof items === 'object' && STORAGE_KEY_POLICY in items) {
-        return normalizePolicyConfig(items[STORAGE_KEY_POLICY]);
+      if (items && typeof items === 'object' && key in items) {
+        return items[key];
       }
-      return normalizePolicyConfig();
+      return undefined;
     } catch {
-      return normalizePolicyConfig();
+      return undefined;
     }
+  }
+
+  async function readPolicyStorage(chromeApi) {
+    const raw = await readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY);
+    return normalizePolicyConfig(raw);
   }
 
   async function writePolicyStorage(chromeApi, policy) {
@@ -238,10 +275,38 @@ const __gwap_m1_chrome_bridge = (() => {
     if (!local || typeof local.set !== 'function') return false;
     const normalized = normalizePolicyConfig(policy);
     try {
-      await local.set({ [STORAGE_KEY_POLICY]: normalized });
+      await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalized });
       return true;
     } catch {
       return false;
+    }
+  }
+
+  async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
+    const tabsApi = chromeApi?.tabs;
+    if (!tabsApi || typeof tabsApi.query !== 'function') return null;
+    const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+    return Array.isArray(result) ? result : null;
+  }
+
+  async function sendTabRpc(chromeApi, tabId, payload) {
+    const tabsApi = chromeApi?.tabs;
+    const fn = tabsApi?.sendMessage;
+    if (typeof fn !== 'function') return { ok: false, response: null };
+    try {
+      if (fn.length >= 3) {
+        return await new Promise((resolve) => {
+          fn.call(tabsApi, tabId, payload, (val) => {
+            const err = chromeApi?.runtime?.lastError;
+            if (err) resolve({ ok: false, response: null });
+            else resolve({ ok: true, response: val ?? null });
+          });
+        });
+      }
+      const response = await fn.call(tabsApi, tabId, payload);
+      return { ok: true, response: response ?? null };
+    } catch {
+      return { ok: false, response: null };
     }
   }
 
@@ -266,13 +331,13 @@ const __gwap_m1_chrome_bridge = (() => {
     }
   }
 
-  return Object.freeze({ safeAsync, safePortPost, invokeChromeMethod, readPolicyStorage, writePolicyStorage, sendRuntimeRpc });
+  return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, sendTabRpc, sendRuntimeRpc });
 })();
 
 // --- src/popup/popup.mjs ---
 const __gwap_m2_popup = (() => {
-  const { BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
-  const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
+  const { BREAKER_STATES, MSG_TYPES, SESSION_KEY_TABS, STORAGE_KEY_POLICY, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
+  const { createTimerDriver, readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
 
   const CUSTOM_LABELS_DEBOUNCE_MS = 250;
 
@@ -298,18 +363,12 @@ const __gwap_m2_popup = (() => {
 
   function initPopup(env = globalThis) {
     const doc = env.document || globalThis.document;
+    const win = env.window || globalThis.window;
     const chromeApi = env.chrome || globalThis.chrome;
     const timerApi = env.timerApi || globalThis;
     if (!doc) return null;
 
-    const setTimer =
-      typeof timerApi?.setTimeout === 'function'
-        ? timerApi.setTimeout.bind(timerApi)
-        : setTimeout;
-    const clearTimer =
-      typeof timerApi?.clearTimeout === 'function'
-        ? timerApi.clearTimeout.bind(timerApi)
-        : clearTimeout;
+    const { setTimer, clearTimer } = createTimerDriver(timerApi);
 
     const globalEnabledEl = doc.getElementById('globalEnabled');
     const approvalTierEl = doc.getElementById('approvalTier');
@@ -345,29 +404,19 @@ const __gwap_m2_popup = (() => {
 
     const handleToggleSingleTab = async (tab, effectiveEnabled) => {
       const resumingFromGlobalOff = !policy.globalEnabled && !effectiveEnabled;
-      if (resumingFromGlobalOff) {
-        // Isolate resume: pause all sibling tabs before flipping globalEnabled ON so only THIS tab resumes!
-        for (let k = 0; k < lastTabs.length; k++) {
-          const sibling = lastTabs[k];
-          if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
-            await sendRuntimeRpc(chromeApi, {
-              type: MSG_TYPES.SET_TAB_OVERRIDE,
-              tabId: sibling.tabId,
-              enabled: false,
-            });
-          }
-        }
-        commitPolicyPatch({ globalEnabled: true });
-        syncForm();
-      }
-
       const nextOverride = effectiveEnabled ? false : null;
+
       await sendRuntimeRpc(chromeApi, {
         type: MSG_TYPES.SET_TAB_OVERRIDE,
         tabId: tab.tabId,
         enabled: nextOverride,
         ...(resumingFromGlobalOff ? { isolateOthers: true } : {}),
       });
+
+      if (resumingFromGlobalOff) {
+        policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
+        syncForm();
+      }
       await refreshTabs();
     };
 
@@ -428,10 +477,13 @@ const __gwap_m2_popup = (() => {
 
         const sub = doc.createElement('div');
         sub.className = 'tab-sub';
-        sub.textContent =
-          tripped && tab.breakerReason
-            ? `已放行 ${approvedCount} · ${tab.breakerReason}`
-            : `已放行 ${approvedCount}`;
+        if (tripped && tab.breakerReason) {
+          sub.textContent = `已放行 ${approvedCount} · ${tab.breakerReason}`;
+        } else if (tab.discarded === true) {
+          sub.textContent = `已放行 ${approvedCount} · 标签页休眠中`;
+        } else {
+          sub.textContent = `已放行 ${approvedCount}`;
+        }
 
         meta.appendChild(title);
         meta.appendChild(sub);
@@ -472,10 +524,29 @@ const __gwap_m2_popup = (() => {
     };
 
     const refreshTabs = async () => {
-      const res = await sendRuntimeRpc(chromeApi, { type: MSG_TYPES.QUERY_ALL_TABS });
+      const res = await sendRuntimeRpc(chromeApi, {
+        type: MSG_TYPES.QUERY_ALL_TABS,
+        heal: 'disconnected',
+      });
       const tabs = Array.isArray(res?.tabs) ? res.tabs : [];
       renderTabs(tabs);
       return tabs;
+    };
+
+    const onStorageChanged = (changes, areaName) => {
+      if (!changes || typeof changes !== 'object') return;
+      if (areaName === 'session' && SESSION_KEY_TABS in changes) {
+        const nextTabs = changes[SESSION_KEY_TABS]?.newValue;
+        if (Array.isArray(nextTabs)) {
+          renderTabs(nextTabs);
+        }
+        return;
+      }
+      if ((!areaName || areaName === 'local') && STORAGE_KEY_POLICY in changes) {
+        policy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY]?.newValue);
+        syncForm();
+        renderTabs(lastTabs);
+      }
     };
 
     globalEnabledEl?.addEventListener?.('change', () => {
@@ -513,6 +584,18 @@ const __gwap_m2_popup = (() => {
       void refreshTabs();
     });
 
+    chromeApi?.storage?.onChanged?.addListener?.(onStorageChanged);
+
+    const dispose = () => {
+      if (customLabelsDebounceTimer !== null) {
+        clearTimer(customLabelsDebounceTimer);
+        customLabelsDebounceTimer = null;
+      }
+      chromeApi?.storage?.onChanged?.removeListener?.(onStorageChanged);
+    };
+
+    win?.addEventListener?.('pagehide', dispose);
+
     const ready = (async () => {
       policy = await readPolicyStorage(chromeApi);
       syncForm();
@@ -523,6 +606,7 @@ const __gwap_m2_popup = (() => {
       ready,
       refreshTabs,
       renderTabs,
+      dispose,
       getPolicy: () => ({ ...policy }),
       getTabs: () => lastTabs.slice(),
     };

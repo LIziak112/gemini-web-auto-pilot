@@ -17,7 +17,7 @@ export function bootContentScript(globalEnv = globalThis) {
     return null;
   }
 
-  // Idempotency guard so chrome.scripting.executeScript onInstalled never double-mounts in the same world
+  // Idempotency guard so chrome.scripting.executeScript never double-mounts in the same Isolated World
   if (win.__GWAP_BOOTED__) {
     return win.__GWAP_BOOTED__;
   }
@@ -58,6 +58,11 @@ export function bootContentScript(globalEnv = globalThis) {
     }
   };
 
+  const handleVisibilityOrResume = () => {
+    if (destroyed || !engine) return;
+    engine.notifyVisibilityOrResume();
+  };
+
   const onStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
     currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -76,6 +81,8 @@ export function bootContentScript(globalEnv = globalThis) {
     syncMainWorldEnableHint(false);
     engine?.stop();
     hud?.destroy();
+    doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
+    win.removeEventListener?.('pageshow', handleVisibilityOrResume);
     win.removeEventListener?.('popstate', handleRouteCheck);
     win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
     chrome?.storage?.onChanged?.removeListener?.(onStorageChanged);
@@ -92,7 +99,6 @@ export function bootContentScript(globalEnv = globalThis) {
       if (!engine) return;
       const snap = engine.getStateSnapshot();
       if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
-        // Isolate resume via SW so sibling tabs stay paused when global kill-switch was OFF
         engine.setTabOverride(null);
         void sendRuntimeRpc(chrome, {
           type: MSG_TYPES.SET_TAB_OVERRIDE,
@@ -147,6 +153,8 @@ export function bootContentScript(globalEnv = globalThis) {
 
   chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
   chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
+  doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
+  win.addEventListener?.('pageshow', handleVisibilityOrResume);
   win.addEventListener?.('popstate', handleRouteCheck);
   win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);
 

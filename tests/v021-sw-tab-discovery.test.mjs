@@ -550,3 +550,95 @@ test('v0.2.1 [Repro-5]: Popup subscribes to chrome.storage.onChanged for live se
   );
   assert.equal(globalEnabledEl.checked, false, 'Popup must reactively sync policy toggles from storage.local');
 });
+
+test('v0.2.1 [Repro-6]: Offline pause survives in-flight pre-connect TAB_READY stale snapshot, and loading tabs defer lazy injection until navigation completes', async () => {
+  const onConnect = createEvent();
+  const onMessage = createEvent();
+  const onUpdated = createEvent();
+  const executedScripts = [];
+  let tabStatus = 'loading';
+
+  const chromeApi = {
+    runtime: { onConnect, onMessage },
+    tabs: {
+      onUpdated,
+      query: async () => [
+        {
+          id: 950,
+          url: '',
+          pendingUrl: 'https://gemini.google.com/app/loading-chat',
+          title: 'Loading Chat',
+          status: tabStatus,
+          discarded: false,
+        },
+      ],
+      sendMessage: async () => {
+        throw new Error('Receiving end does not exist');
+      },
+      update: async () => {},
+    },
+    scripting: {
+      executeScript: async (opts) => {
+        executedScripts.push(opts);
+      },
+    },
+    storage: {
+      local: { get: async () => ({}) },
+      session: { get: async () => ({}), set: async () => {} },
+    },
+    alarms: { onAlarm: createEvent(), create: async () => {} },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+  };
+
+  const sw = initBackgroundServiceWorker({ chromeApi });
+  try {
+    // 1. Query while tab 950 is still status === 'loading' -> discovered via pendingUrl, 0 premature executeScript!
+    const initialRes = await new Promise((resolve) => {
+      onMessage.emit({ type: MSG_TYPES.QUERY_ALL_TABS, heal: 'disconnected' }, {}, resolve);
+    });
+    assert.deepEqual(initialRes.tabs.map((t) => t.tabId), [950]);
+    assert.equal(initialRes.tabs[0].routePath, '/app/loading-chat');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(executedScripts.length, 0, 'Must not prematurely executeScript into mid-navigation loading tab');
+
+    // 2. User pauses tab 950 while its Port is still offline
+    await new Promise((resolve) => {
+      onMessage.emit({ type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 950, enabled: false }, {}, resolve);
+    });
+    assert.equal(sw.registry.get(950).tabEnabledOverride, false);
+
+    // 3. Navigation completes -> Port connects and immediately emits in-flight TAB_READY with stale tabEnabledOverride: null
+    tabStatus = 'complete';
+    const portOnMessage = createEvent();
+    const postedToContent = [];
+    onConnect.emit({
+      name: PORT_NAME_KEEPALIVE,
+      sender: {
+        tab: { id: 950, url: 'https://gemini.google.com/app/loading-chat', title: 'Loaded Chat' },
+      },
+      postMessage: (m) => postedToContent.push(m),
+      onMessage: portOnMessage,
+      onDisconnect: createEvent(),
+    });
+    portOnMessage.emit({
+      type: MSG_TYPES.TAB_READY,
+      payload: {
+        sessionId: 'sess-950',
+        routePath: '/app/loading-chat',
+        tabEnabledOverride: null,
+      },
+    });
+
+    assert.equal(
+      sw.registry.get(950).tabEnabledOverride,
+      false,
+      'Stale pre-connect TAB_READY must NOT overwrite offline queued pause override back to null',
+    );
+    assert.ok(
+      postedToContent.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
+      'Content script must receive queued SET_TAB_OVERRIDE(false)',
+    );
+  } finally {
+    sw.dispose();
+  }
+});

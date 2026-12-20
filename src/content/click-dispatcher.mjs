@@ -1,3 +1,4 @@
+import { createTimerDriver } from '../shared/chrome-bridge.mjs';
 import { isDisabledElement } from '../shared/dom-walker.mjs';
 
 const POINTER_MOUSE_SEQUENCE = Object.freeze([
@@ -124,10 +125,5 @@ export function dispatchHumanClickSequence(
     return null;
   }
 
-  const schedule =
-    timerApi && typeof timerApi.setTimeout === 'function'
-      ? timerApi.setTimeout.bind(timerApi)
-      : setTimeout;
-
-  return schedule(executeClick, effectiveDelay);
+  return createTimerDriver(timerApi).setTimer(executeClick, effectiveDelay);
 }

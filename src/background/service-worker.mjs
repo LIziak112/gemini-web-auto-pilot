@@ -11,7 +11,15 @@ import {
   normalizePolicyConfig,
   normalizeTabOverride,
 } from '../shared/contracts.mjs';
-import { safeAsync, safePortPost } from '../shared/chrome-bridge.mjs';
+import {
+  createTimerDriver,
+  invokeChromeMethod,
+  queryGeminiTabs,
+  readStorageKey,
+  safeAsync,
+  safePortPost,
+  sendTabRpc,
+} from '../shared/chrome-bridge.mjs';
 import { TabRegistry } from './tab-registry.mjs';
 
 export const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
@@ -46,23 +54,23 @@ export function initBackgroundServiceWorker({
   timerApi = globalThis,
   nowFn = null,
 } = {}) {
-  const getNow =
-    typeof nowFn === 'function'
-      ? nowFn
-      : typeof timerApi?.now === 'function'
-        ? () => timerApi.now()
-        : () => Date.now();
+  const timers = createTimerDriver(timerApi);
+  const getNow = typeof nowFn === 'function' ? nowFn : timers.now;
 
   const registry = new TabRegistry({ timerApi, nowFn: getNow });
   let policy = normalizePolicyConfig();
   let disposed = false;
-  const hasAsyncHydration = Boolean(
-    chromeApi?.storage?.local?.get || chromeApi?.storage?.session?.get,
+  const hasAsyncTabSources = Boolean(
+    chromeApi?.storage?.session?.get || chromeApi?.tabs?.query,
   );
+  const hasAsyncHydration = Boolean(chromeApi?.storage?.local?.get || hasAsyncTabSources);
   let hydrated = !hasAsyncHydration;
+  let tabsHydrated = !hasAsyncTabSources;
   let activePollHandle = null;
   let currentPollIntervalMs = 0;
   let lastPersistedSignature = '';
+  let reconcileInFlight = null;
+  const healingTabIds = new Set();
   const lastDiscardSettingByTab = new Map();
   const lastBadgeByTab = new Map();
 
@@ -83,7 +91,7 @@ export function initBackgroundServiceWorker({
       }
     }
 
-    if (chromeApi?.tabs?.update) {
+    if (chromeApi?.tabs?.update && !entry.discarded) {
       const desiredAutoDiscardable = !shouldProtectTabFromDiscard(entry, policy.globalEnabled);
       if (lastDiscardSettingByTab.get(entry.tabId) !== desiredAutoDiscardable) {
         lastDiscardSettingByTab.set(entry.tabId, desiredAutoDiscardable);
@@ -103,6 +111,9 @@ export function initBackgroundServiceWorker({
       if (!entry.port) continue;
       if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
       if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
+      // Foreground visible tabs (isHidden === false) run native MutationObserver & timers unthrottled;
+      // avoid spinning a no-op setInterval inside SW unless background/unknown tabs or scheduled timers exist.
+      if (entry.isHidden === false && entry.timers.size === 0) continue;
 
       const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
       if (entry.isStreamingActive || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
@@ -117,14 +128,14 @@ export function initBackgroundServiceWorker({
 
   const stopActivePoll = () => {
     if (activePollHandle !== null) {
-      timerApi?.clearInterval?.(activePollHandle);
+      timers.clearPoll(activePollHandle);
       activePollHandle = null;
     }
     currentPollIntervalMs = 0;
   };
 
   const ensureActivePoll = () => {
-    if (disposed || typeof timerApi?.setInterval !== 'function') return;
+    if (disposed || typeof timers.setPoll !== 'function') return;
     const desiredMs = computeDesiredPollIntervalMs();
     if (desiredMs <= 0) {
       stopActivePoll();
@@ -134,7 +145,7 @@ export function initBackgroundServiceWorker({
 
     stopActivePoll();
     currentPollIntervalMs = desiredMs;
-    activePollHandle = timerApi.setInterval(() => {
+    activePollHandle = timers.setPoll(() => {
       const nextDesired = computeDesiredPollIntervalMs();
       if (disposed || nextDesired <= 0) {
         stopActivePoll();
@@ -142,7 +153,6 @@ export function initBackgroundServiceWorker({
       }
       const sentAt = getNow();
       for (const entry of registry.tabs.values()) {
-        // Foreground visible tabs (isHidden === false) run native timers unthrottled; only pulse hidden/unknown tabs
         if (
           entry.port &&
           entry.isHidden !== false &&
@@ -165,7 +175,8 @@ export function initBackgroundServiceWorker({
   };
 
   const persistSessionSnapshots = async () => {
-    if (disposed || !chromeApi?.storage?.session?.set) return;
+    const sessionArea = chromeApi?.storage?.session;
+    if (disposed || !sessionArea || typeof sessionArea.set !== 'function') return;
     const snapshots = registry.listSnapshots();
     const sig = JSON.stringify(
       snapshots.map((s) => [
@@ -173,6 +184,7 @@ export function initBackgroundServiceWorker({
         s.url,
         s.title,
         s.routePath,
+        s.discarded,
         s.approvedCount,
         s.breakerState,
         s.breakerReason,
@@ -183,7 +195,7 @@ export function initBackgroundServiceWorker({
     );
     if (sig === lastPersistedSignature) return;
     lastPersistedSignature = sig;
-    await safeAsync(() => chromeApi.storage.session.set({ [SESSION_KEY_TABS]: snapshots }));
+    await invokeChromeMethod(sessionArea, sessionArea.set, { [SESSION_KEY_TABS]: snapshots });
   };
 
   const refreshAllSideEffects = () => {
@@ -193,65 +205,135 @@ export function initBackgroundServiceWorker({
     ensureActivePoll();
   };
 
-  const reconcileClosedGhostTabs = async () => {
-    if (!chromeApi?.tabs?.query) return;
-    let hasDisconnected = false;
-    for (const entry of registry.tabs.values()) {
-      if (!entry.port) {
-        hasDisconnected = true;
-        break;
-      }
+  const injectScriptsIntoTab = async (tabId) => {
+    if (disposed || !chromeApi?.scripting?.executeScript) return;
+    if (policy.globalEnabled && chromeApi?.tabs?.update) {
+      lastDiscardSettingByTab.set(tabId, false);
+      void safeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
     }
-    if (!hasDisconnected) return;
+    await safeAsync(() =>
+      chromeApi.scripting.executeScript({
+        target: { tabId },
+        files: ['dist/raf-keepalive-main.js'],
+        world: 'MAIN',
+      }),
+    );
+    await safeAsync(() =>
+      chromeApi.scripting.executeScript({
+        target: { tabId },
+        files: ['dist/content.js'],
+      }),
+    );
+  };
 
-    await safeAsync(async () => {
-      const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
-      if (!Array.isArray(openTabs)) return;
-      const liveIds = new Set(openTabs.map((t) => t?.id).filter((id) => typeof id === 'number'));
-      let removedAny = false;
-      for (const [tabId, entry] of Array.from(registry.tabs.entries())) {
-        if (!entry.port && !liveIds.has(tabId)) {
-          registry.removeTab(tabId);
-          lastDiscardSettingByTab.delete(tabId);
-          lastBadgeByTab.delete(tabId);
-          removedAny = true;
+  const healSingleTab = async (tabId) => {
+    if (disposed || healingTabIds.has(tabId)) return;
+    const entry = registry.get(tabId);
+    if (!entry || entry.port || entry.discarded || entry.loading) return;
+
+    healingTabIds.add(tabId);
+    try {
+      if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+        const pingRes = await sendTabRpc(chromeApi, tabId, {
+          type: MSG_TYPES.PING,
+          ts: getNow(),
+        });
+        if (pingRes.ok) {
+          if (!disposed && pingRes.response?.telemetry) {
+            const updated = registry.updateTelemetry(tabId, pingRes.response.telemetry);
+            if (updated) {
+              syncTabSideEffects(updated);
+              ensureActivePoll();
+              void persistSessionSnapshots();
+            }
+          }
+          return;
         }
       }
-      if (removedAny) {
-        void persistSessionSnapshots();
+
+      const latest = registry.get(tabId);
+      if (!disposed && latest && !latest.port && !latest.discarded && !latest.loading) {
+        await injectScriptsIntoTab(tabId);
       }
-    });
+    } finally {
+      healingTabIds.delete(tabId);
+    }
+  };
+
+  const healDisconnectedTabs = (healMode = 'none') => {
+    if (disposed || healMode === 'none') return;
+    for (const entry of registry.tabs.values()) {
+      if (entry.port || entry.discarded || entry.loading) continue;
+      if (healMode === 'orphans') {
+        if (entry.sessionId || typeof chromeApi?.scripting?.executeScript !== 'function') {
+          continue;
+        }
+      }
+      void healSingleTab(entry.tabId);
+    }
+  };
+
+  const applyOpenTabsReconciliation = (openTabs) => {
+    if (!Array.isArray(openTabs)) return false;
+    const diff = registry.reconcileBrowserTabs(openTabs);
+    for (let i = 0; i < diff.removedIds.length; i++) {
+      const removedId = diff.removedIds[i];
+      lastDiscardSettingByTab.delete(removedId);
+      lastBadgeByTab.delete(removedId);
+    }
+    if (diff.changed) {
+      refreshAllSideEffects();
+      void persistSessionSnapshots();
+    }
+    return diff.changed;
+  };
+
+  const reconcileOpenGeminiTabs = async ({ healMode = 'none' } = {}) => {
+    if (disposed || !chromeApi?.tabs?.query) {
+      healDisconnectedTabs(healMode);
+      return;
+    }
+
+    if (!reconcileInFlight) {
+      reconcileInFlight = (async () => {
+        try {
+          const openTabs = await queryGeminiTabs(chromeApi);
+          if (!disposed && openTabs) {
+            applyOpenTabsReconciliation(openTabs);
+          }
+        } finally {
+          reconcileInFlight = null;
+        }
+      })();
+    }
+
+    await reconcileInFlight;
+    healDisconnectedTabs(healMode);
   };
 
   const hydrateInitialState = async () => {
-    if (chromeApi?.storage?.session?.setAccessLevel) {
-      await safeAsync(() =>
-        chromeApi.storage.session.setAccessLevel({
-          accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS',
-        }),
-      );
-    }
-    if (chromeApi?.storage?.local?.get) {
-      await safeAsync(async () => {
-        const stored = await chromeApi.storage.local.get(STORAGE_KEY_POLICY);
-        if (!disposed && stored && STORAGE_KEY_POLICY in stored) {
-          policy = normalizePolicyConfig(stored[STORAGE_KEY_POLICY]);
-        }
-      });
-    }
-    if (chromeApi?.storage?.session?.get) {
-      await safeAsync(async () => {
-        const sessionData = await chromeApi.storage.session.get(SESSION_KEY_TABS);
-        if (!disposed && Array.isArray(sessionData?.[SESSION_KEY_TABS])) {
-          registry.hydrateFromSession(sessionData[SESSION_KEY_TABS]);
-        }
-      });
-    }
+    const [storedPolicy, storedSessionTabs, openTabs] = await Promise.all([
+      readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY),
+      readStorageKey(chromeApi?.storage?.session, chromeApi, SESSION_KEY_TABS),
+      chromeApi?.tabs?.query ? queryGeminiTabs(chromeApi) : Promise.resolve(null),
+    ]);
+
     if (!disposed) {
-      await reconcileClosedGhostTabs();
+      if (storedPolicy !== undefined) {
+        policy = normalizePolicyConfig(storedPolicy);
+      }
+      if (Array.isArray(storedSessionTabs)) {
+        registry.hydrateFromSession(storedSessionTabs);
+      }
+      if (Array.isArray(openTabs)) {
+        applyOpenTabsReconciliation(openTabs);
+      }
+      tabsHydrated = true;
       hydrated = true;
       refreshAllSideEffects();
+      void persistSessionSnapshots();
     } else {
+      tabsHydrated = true;
       hydrated = true;
     }
   };
@@ -260,60 +342,38 @@ export function initBackgroundServiceWorker({
 
   const injectIntoExistingGeminiTabs = async () => {
     if (!chromeApi?.tabs?.query || !chromeApi?.scripting?.executeScript) return;
-    await safeAsync(async () => {
-      const openTabs = await chromeApi.tabs.query({ url: 'https://gemini.google.com/*' });
-      if (!Array.isArray(openTabs)) return;
-      for (let i = 0; i < openTabs.length; i++) {
-        const tab = openTabs[i];
-        if (!tab || typeof tab.id !== 'number') continue;
-        if (policy.globalEnabled) {
-          lastDiscardSettingByTab.set(tab.id, false);
-          void safeAsync(() => chromeApi.tabs.update?.(tab.id, { autoDiscardable: false }));
-        }
-        await safeAsync(() =>
-          chromeApi.scripting.executeScript({
-            target: { tabId: tab.id },
-            files: ['dist/raf-keepalive-main.js'],
-            world: 'MAIN',
-          }),
-        );
-        await safeAsync(() =>
-          chromeApi.scripting.executeScript({
-            target: { tabId: tab.id },
-            files: ['dist/content.js'],
-          }),
-        );
-      }
-    });
+    const openTabs = await queryGeminiTabs(chromeApi);
+    if (!Array.isArray(openTabs)) return;
+    applyOpenTabsReconciliation(openTabs);
+    for (let i = 0; i < openTabs.length; i++) {
+      const tab = openTabs[i];
+      if (!tab || typeof tab.id !== 'number' || tab.discarded === true) continue;
+      await injectScriptsIntoTab(tab.id);
+    }
   };
 
-  const flushPendingCommandsToPort = (entry) => {
+  const flushPendingCommandsToPort = (entry, { clearFlags = true } = {}) => {
     if (!entry?.port) return;
     if (entry.pendingSyncOverride) {
-      if (
-        safePortPost(entry.port, {
-          type: MSG_TYPES.SET_TAB_OVERRIDE,
-          enabled: entry.tabEnabledOverride,
-        })
-      ) {
+      const ok = safePortPost(entry.port, {
+        type: MSG_TYPES.SET_TAB_OVERRIDE,
+        enabled: entry.tabEnabledOverride,
+      });
+      if (ok && clearFlags) {
         entry.pendingSyncOverride = false;
       }
     }
     if (entry.pendingSyncReset) {
-      if (safePortPost(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER })) {
+      const ok = safePortPost(entry.port, { type: MSG_TYPES.RESET_TAB_BREAKER });
+      if (ok && clearFlags) {
         entry.pendingSyncReset = false;
       }
     }
   };
 
   const sendDirectTabMessage = async (tabId, payload) => {
-    if (typeof chromeApi?.tabs?.sendMessage !== 'function') return false;
-    try {
-      await chromeApi.tabs.sendMessage(tabId, payload);
-      return true;
-    } catch {
-      return false;
-    }
+    const res = await sendTabRpc(chromeApi, tabId, payload);
+    return res.ok;
   };
 
   const resolveTargetTabId = (msg, sender) => {
@@ -347,7 +407,9 @@ export function initBackgroundServiceWorker({
     if (isolateOthers && !policy.globalEnabled) {
       policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
       if (chromeApi?.storage?.local?.set) {
-        void safeAsync(() => chromeApi.storage.local.set({ [STORAGE_KEY_POLICY]: policy }));
+        void invokeChromeMethod(chromeApi.storage.local, chromeApi.storage.local.set, {
+          [STORAGE_KEY_POLICY]: policy,
+        });
       }
     }
 
@@ -386,6 +448,13 @@ export function initBackgroundServiceWorker({
     })();
   };
 
+  const onStartup = () => {
+    void (async () => {
+      await ready;
+      await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+    })();
+  };
+
   const onStorageChanged = (changes, areaName) => {
     if (areaName && areaName !== 'local') return;
     if (!changes || !(STORAGE_KEY_POLICY in changes)) return;
@@ -398,9 +467,9 @@ export function initBackgroundServiceWorker({
     const tabId = port.sender?.tab?.id;
     if (typeof tabId !== 'number' || !Number.isFinite(tabId)) return;
 
-    const syncConnectedEntry = (targetEntry) => {
+    const syncConnectedEntry = (targetEntry, { clearFlags = false } = {}) => {
       if (!targetEntry) return;
-      flushPendingCommandsToPort(targetEntry);
+      flushPendingCommandsToPort(targetEntry, { clearFlags });
       syncTabSideEffects(targetEntry);
       ensureActivePoll();
       void persistSessionSnapshots();
@@ -410,7 +479,9 @@ export function initBackgroundServiceWorker({
       url: port.sender?.tab?.url,
       title: port.sender?.tab?.title,
     });
-    flushPendingCommandsToPort(entry);
+    // Keep pendingSync flags armed until TAB_READY is processed so an in-flight pre-connect TAB_READY
+    // snapshot cannot overwrite an offline pause/reset command back to stale null/TRIPPED state!
+    flushPendingCommandsToPort(entry, { clearFlags: false });
     syncTabSideEffects(entry);
     ensureActivePoll();
 
@@ -419,7 +490,7 @@ export function initBackgroundServiceWorker({
     } else {
       void (async () => {
         await ready;
-        if (!disposed) syncConnectedEntry(registry.get(tabId));
+        if (!disposed) syncConnectedEntry(registry.get(tabId), { clearFlags: false });
       })();
     }
 
@@ -432,11 +503,28 @@ export function initBackgroundServiceWorker({
           const updated = registry.updateTelemetry(tabId, msg);
           if (updated) {
             if (msg.type === MSG_TYPES.TAB_READY) {
-              // Full-page reloads reset Chrome's per-tab action badge; invalidate cached side-effects on new session!
               if (prevSessionId && updated.sessionId && updated.sessionId !== prevSessionId) {
                 lastBadgeByTab.delete(tabId);
               }
-              flushPendingCommandsToPort(updated);
+              flushPendingCommandsToPort(updated, { clearFlags: true });
+            } else if (
+              updated.pendingSyncOverride ||
+              updated.pendingSyncReset
+            ) {
+              const raw =
+                msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
+              if (
+                updated.pendingSyncOverride &&
+                raw.tabEnabledOverride === updated.tabEnabledOverride
+              ) {
+                updated.pendingSyncOverride = false;
+              }
+              if (
+                updated.pendingSyncReset &&
+                raw.breakerState === BREAKER_STATES.CLOSED
+              ) {
+                updated.pendingSyncReset = false;
+              }
             }
             syncTabSideEffects(updated);
             ensureActivePoll();
@@ -478,11 +566,28 @@ export function initBackgroundServiceWorker({
   };
 
   const onTabRemoved = (tabId) => {
+    healingTabIds.delete(tabId);
     lastDiscardSettingByTab.delete(tabId);
     lastBadgeByTab.delete(tabId);
     if (registry.removeTab(tabId)) {
       ensureActivePoll();
       void persistSessionSnapshots();
+    }
+  };
+
+  const onTabUpdated = (_tabId, changeInfo, tab) => {
+    if (!tab || typeof tab.id !== 'number') return;
+    const effectiveUrl = tab.url || tab.pendingUrl || '';
+    if (typeof effectiveUrl !== 'string' || !effectiveUrl.startsWith('https://gemini.google.com/')) {
+      return;
+    }
+    if (
+      changeInfo?.status === 'complete' ||
+      typeof changeInfo?.title === 'string' ||
+      typeof changeInfo?.discarded === 'boolean'
+    ) {
+      const healMode = changeInfo?.status === 'complete' ? 'orphans' : 'none';
+      void reconcileOpenGeminiTabs({ healMode });
     }
   };
 
@@ -517,15 +622,28 @@ export function initBackgroundServiceWorker({
     if (!msg || typeof msg !== 'object') return false;
 
     if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-      if (!hydrated && registry.size === 0) {
+      const healMode =
+        msg.heal === 'disconnected' || msg.heal === 'all' ? 'disconnected' : 'orphans';
+
+      if (!tabsHydrated || (!hydrated && registry.size === 0)) {
         void (async () => {
           await ready;
+          healDisconnectedTabs(healMode);
           sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
         })();
         return true;
       }
+
+      if (registry.size === 0 && typeof chromeApi?.tabs?.query === 'function') {
+        void (async () => {
+          await reconcileOpenGeminiTabs({ healMode });
+          sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
+        })();
+        return true;
+      }
+
       sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
-      void reconcileClosedGhostTabs();
+      void reconcileOpenGeminiTabs({ healMode });
       return false;
     }
 
@@ -574,30 +692,32 @@ export function initBackgroundServiceWorker({
           ts,
           rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
         });
-      } else {
-        void sendDirectTabMessage(entry.tabId, { type: MSG_TYPES.PING, ts });
+      } else if (!entry.discarded) {
+        void healSingleTab(entry.tabId);
       }
     }
   };
 
   const onAlarm = (alarm) => {
     if (alarm?.name !== SW_HEARTBEAT_ALARM_NAME) return;
-    if (hydrated || registry.size > 0) {
+    if (tabsHydrated) {
       broadcastAlarmPing();
-      void reconcileClosedGhostTabs();
+      void reconcileOpenGeminiTabs({ healMode: 'disconnected' });
       return;
     }
     void (async () => {
       await ready;
-      await reconcileClosedGhostTabs();
+      await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
       broadcastAlarmPing();
     })();
   };
 
   chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
+  chromeApi?.runtime?.onStartup?.addListener?.(onStartup);
   chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
   chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   chromeApi?.tabs?.onRemoved?.addListener?.(onTabRemoved);
+  chromeApi?.tabs?.onUpdated?.addListener?.(onTabUpdated);
   chromeApi?.storage?.onChanged?.addListener?.(onStorageChanged);
   chromeApi?.alarms?.onAlarm?.addListener?.(onAlarm);
 
@@ -611,10 +731,13 @@ export function initBackgroundServiceWorker({
     if (disposed) return;
     disposed = true;
     stopActivePoll();
+    healingTabIds.clear();
     chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
+    chromeApi?.runtime?.onStartup?.removeListener?.(onStartup);
     chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
     chromeApi?.tabs?.onRemoved?.removeListener?.(onTabRemoved);
+    chromeApi?.tabs?.onUpdated?.removeListener?.(onTabUpdated);
     chromeApi?.storage?.onChanged?.removeListener?.(onStorageChanged);
     chromeApi?.alarms?.onAlarm?.removeListener?.(onAlarm);
     registry.dispose();
@@ -623,6 +746,7 @@ export function initBackgroundServiceWorker({
   return {
     registry,
     ready,
+    reconcileOpenGeminiTabs,
     injectIntoExistingGeminiTabs,
     getPollIntervalMs: () => currentPollIntervalMs,
     dispose,

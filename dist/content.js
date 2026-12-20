@@ -175,6 +175,41 @@
   const __gwap_m1_chrome_bridge = (() => {
     const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
 
+    function createTimerDriver(timerApi = globalThis) {
+      const useNativeGlobal = !timerApi || timerApi === globalThis;
+      const now =
+        typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
+      const setTimer = useNativeGlobal
+        ? (fn, ms) => setTimeout(fn, ms)
+        : typeof timerApi.setTimeout === 'function'
+          ? (fn, ms) => timerApi.setTimeout(fn, ms)
+          : (fn, ms) => setTimeout(fn, ms);
+      const clearTimer = useNativeGlobal
+        ? (id) => {
+            if (id !== null && id !== undefined) clearTimeout(id);
+          }
+        : (id) => {
+            if (id === null || id === undefined) return;
+            if (typeof timerApi.clearTimeout === 'function') timerApi.clearTimeout(id);
+            else clearTimeout(id);
+          };
+      const setPoll = useNativeGlobal
+        ? (fn, ms) => setInterval(fn, ms)
+        : typeof timerApi.setInterval === 'function'
+          ? (fn, ms) => timerApi.setInterval(fn, ms)
+          : null;
+      const clearPoll = useNativeGlobal
+        ? (id) => {
+            if (id !== null && id !== undefined) clearInterval(id);
+          }
+        : (id) => {
+            if (id === null || id === undefined) return;
+            timerApi.clearInterval?.(id);
+          };
+
+      return { now, setTimer, clearTimer, setPoll, clearPoll };
+    }
+
     async function safeAsync(fn) {
       try {
         return await fn();
@@ -210,30 +245,32 @@
       }
     }
 
-    async function readPolicyStorage(chromeApi) {
-      const local = chromeApi?.storage?.local;
-      if (!local || typeof local.get !== 'function') {
-        return normalizePolicyConfig();
-      }
+    async function readStorageKey(storageArea, chromeApi, key) {
+      if (!storageArea || typeof storageArea.get !== 'function') return undefined;
       try {
         let items;
-        if (local.get.length >= 2) {
+        if (storageArea.get.length >= 2) {
           items = await new Promise((resolve) => {
-            local.get([STORAGE_KEY_POLICY], (val) => {
+            storageArea.get([key], (val) => {
               void chromeApi?.runtime?.lastError;
               resolve(val ?? {});
             });
           });
         } else {
-          items = await local.get([STORAGE_KEY_POLICY]);
+          items = await storageArea.get(key);
         }
-        if (items && typeof items === 'object' && STORAGE_KEY_POLICY in items) {
-          return normalizePolicyConfig(items[STORAGE_KEY_POLICY]);
+        if (items && typeof items === 'object' && key in items) {
+          return items[key];
         }
-        return normalizePolicyConfig();
+        return undefined;
       } catch {
-        return normalizePolicyConfig();
+        return undefined;
       }
+    }
+
+    async function readPolicyStorage(chromeApi) {
+      const raw = await readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY);
+      return normalizePolicyConfig(raw);
     }
 
     async function writePolicyStorage(chromeApi, policy) {
@@ -241,10 +278,38 @@
       if (!local || typeof local.set !== 'function') return false;
       const normalized = normalizePolicyConfig(policy);
       try {
-        await local.set({ [STORAGE_KEY_POLICY]: normalized });
+        await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalized });
         return true;
       } catch {
         return false;
+      }
+    }
+
+    async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
+      const tabsApi = chromeApi?.tabs;
+      if (!tabsApi || typeof tabsApi.query !== 'function') return null;
+      const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+      return Array.isArray(result) ? result : null;
+    }
+
+    async function sendTabRpc(chromeApi, tabId, payload) {
+      const tabsApi = chromeApi?.tabs;
+      const fn = tabsApi?.sendMessage;
+      if (typeof fn !== 'function') return { ok: false, response: null };
+      try {
+        if (fn.length >= 3) {
+          return await new Promise((resolve) => {
+            fn.call(tabsApi, tabId, payload, (val) => {
+              const err = chromeApi?.runtime?.lastError;
+              if (err) resolve({ ok: false, response: null });
+              else resolve({ ok: true, response: val ?? null });
+            });
+          });
+        }
+        const response = await fn.call(tabsApi, tabId, payload);
+        return { ok: true, response: response ?? null };
+      } catch {
+        return { ok: false, response: null };
       }
     }
 
@@ -269,7 +334,7 @@
       }
     }
 
-    return Object.freeze({ safeAsync, safePortPost, invokeChromeMethod, readPolicyStorage, writePolicyStorage, sendRuntimeRpc });
+    return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, sendTabRpc, sendRuntimeRpc });
   })();
 
   // --- src/shared/dom-walker.mjs ---
@@ -1993,6 +2058,7 @@
 
   // --- src/content/click-dispatcher.mjs ---
   const __gwap_m7_click_dispatcher = (() => {
+    const { createTimerDriver } = __gwap_m1_chrome_bridge;
     const { isDisabledElement } = __gwap_m2_dom_walker;
 
     const POINTER_MOUSE_SEQUENCE = Object.freeze([
@@ -2119,12 +2185,7 @@
         return null;
       }
 
-      const schedule =
-        timerApi && typeof timerApi.setTimeout === 'function'
-          ? timerApi.setTimeout.bind(timerApi)
-          : setTimeout;
-
-      return schedule(executeClick, effectiveDelay);
+      return createTimerDriver(timerApi).setTimer(executeClick, effectiveDelay);
     }
 
     return Object.freeze({ dispatchHumanClickSequence });
@@ -2664,6 +2725,7 @@
   // --- src/content/engine.mjs ---
   const __gwap_m10_engine = (() => {
     const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
+    const { createTimerDriver } = __gwap_m1_chrome_bridge;
     const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
     const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
     const { collectPageScanSnapshot } = __gwap_m6_scan_context;
@@ -2688,19 +2750,7 @@
         onContextInvalidated,
       } = env;
 
-      const getNow = () => (typeof timerApi?.now === 'function' ? timerApi.now() : Date.now());
-      const setTimer = (fn, ms) =>
-        timerApi && typeof timerApi.setTimeout === 'function'
-          ? timerApi.setTimeout(fn, ms)
-          : setTimeout(fn, ms);
-      const clearTimer = (id) => {
-        if (id === null || id === undefined) return;
-        if (timerApi && typeof timerApi.clearTimeout === 'function') {
-          timerApi.clearTimeout(id);
-        } else {
-          clearTimeout(id);
-        }
-      };
+      const { now: getNow, setTimer, clearTimer } = createTimerDriver(timerApi);
 
       const tabState = createTabSessionState(location?.pathname || '/app', getNow());
       let policy = normalizePolicyConfig(initialPolicy);
@@ -2732,6 +2782,18 @@
           isEffectiveEnabled() &&
           tabState.breakerState === BREAKER_STATES.CLOSED &&
           isEligibleChatRoute(tabState.routePath)
+        );
+      }
+
+      function shouldScanOnWakePulse() {
+        const cooldownExpired =
+          pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
+        return (
+          hasPendingDeferredScan ||
+          cooldownExpired ||
+          tabState.isStreamingActive ||
+          domGeneration !== lastScannedGeneration ||
+          (location?.pathname || tabState.routePath) !== tabState.routePath
         );
       }
 
@@ -2781,18 +2843,9 @@
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
           if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
-            const cooldownExpired =
-              pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
-            if (
-              !hasPendingDeferredScan &&
-              !cooldownExpired &&
-              !tabState.isStreamingActive &&
-              domGeneration === lastScannedGeneration &&
-              (location?.pathname || tabState.routePath) === tabState.routePath
-            ) {
-              return;
+            if (shouldScanOnWakePulse()) {
+              scanNow();
             }
-            scanNow();
           } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
             resetBreaker();
           } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
@@ -2966,7 +3019,6 @@
 
         if (needsHistoricalCapture) {
           needsHistoricalCapture = false;
-          // When a modal is open on boot, collect all historical chips from root; otherwise reuse pageSnapshot.candidates!
           const bootCandidates = pageSnapshot.blockingModal
             ? collectCandidateButtonsFast(root)
             : pageSnapshot.candidates;
@@ -3097,7 +3149,6 @@
           markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
           needsHistoricalCapture = false;
         } else {
-          // Reuse the initial scanNow() snapshot so start() does NOT walk a 30k-node DOM twice!
           needsHistoricalCapture = true;
         }
 
@@ -3173,16 +3224,41 @@
         emitState({ force: true });
       }
 
+      function notifyVisibilityOrResume() {
+        if (!started || contextInvalidated) return;
+        if (!transport.ensureConnected() && contextInvalidated) return;
+        if (location?.pathname && location.pathname !== tabState.routePath) {
+          handleRouteTransition(location.pathname);
+        } else {
+          emitState({ force: true });
+        }
+        if (doc?.hidden !== true && isEffectiveEnabled()) {
+          markDirty();
+          scanNow();
+        }
+      }
+
       function handleRuntimeMessage(msg, _sender, sendResponse) {
         if (!msg || typeof msg !== 'object') return false;
+        if (msg.type === MSG_TYPES.PING) {
+          transport.ensureConnected();
+          if (started && shouldScanOnWakePulse()) {
+            scanNow();
+          }
+          emitState({ force: true });
+          sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
+          return false;
+        }
         if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
+          transport.ensureConnected();
           resetBreaker();
-          sendResponse?.({ ok: true });
+          sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
           return false;
         }
         if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+          transport.ensureConnected();
           setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
-          sendResponse?.({ ok: true });
+          sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
           return false;
         }
         return false;
@@ -3197,6 +3273,7 @@
         cycleApprovalTier,
         resetBreaker,
         notifyUserPromptSubmitted,
+        notifyVisibilityOrResume,
         notifyRouteChanged: handleRouteTransition,
         handleRuntimeMessage,
         getStateSnapshot,
@@ -3679,7 +3756,7 @@
         return null;
       }
 
-      // Idempotency guard so chrome.scripting.executeScript onInstalled never double-mounts in the same world
+      // Idempotency guard so chrome.scripting.executeScript never double-mounts in the same Isolated World
       if (win.__GWAP_BOOTED__) {
         return win.__GWAP_BOOTED__;
       }
@@ -3720,6 +3797,11 @@
         }
       };
 
+      const handleVisibilityOrResume = () => {
+        if (destroyed || !engine) return;
+        engine.notifyVisibilityOrResume();
+      };
+
       const onStorageChanged = (changes, areaName) => {
         if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
         currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -3738,6 +3820,8 @@
         syncMainWorldEnableHint(false);
         engine?.stop();
         hud?.destroy();
+        doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
+        win.removeEventListener?.('pageshow', handleVisibilityOrResume);
         win.removeEventListener?.('popstate', handleRouteCheck);
         win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
         chrome?.storage?.onChanged?.removeListener?.(onStorageChanged);
@@ -3754,7 +3838,6 @@
           if (!engine) return;
           const snap = engine.getStateSnapshot();
           if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
-            // Isolate resume via SW so sibling tabs stay paused when global kill-switch was OFF
             engine.setTabOverride(null);
             void sendRuntimeRpc(chrome, {
               type: MSG_TYPES.SET_TAB_OVERRIDE,
@@ -3809,6 +3892,8 @@
 
       chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
       chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
+      doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
+      win.addEventListener?.('pageshow', handleVisibilityOrResume);
       win.addEventListener?.('popstate', handleRouteCheck);
       win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);
 

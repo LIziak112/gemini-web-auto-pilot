@@ -7,6 +7,7 @@ import {
   normalizePolicyConfig,
   normalizeTabOverride,
 } from '../shared/contracts.mjs';
+import { createTimerDriver } from '../shared/chrome-bridge.mjs';
 import {
   collectCandidateButtonsFast,
   extractCleanButtonLabel,
@@ -47,19 +48,7 @@ export function createContentAutoPilot(env = {}) {
     onContextInvalidated,
   } = env;
 
-  const getNow = () => (typeof timerApi?.now === 'function' ? timerApi.now() : Date.now());
-  const setTimer = (fn, ms) =>
-    timerApi && typeof timerApi.setTimeout === 'function'
-      ? timerApi.setTimeout(fn, ms)
-      : setTimeout(fn, ms);
-  const clearTimer = (id) => {
-    if (id === null || id === undefined) return;
-    if (timerApi && typeof timerApi.clearTimeout === 'function') {
-      timerApi.clearTimeout(id);
-    } else {
-      clearTimeout(id);
-    }
-  };
+  const { now: getNow, setTimer, clearTimer } = createTimerDriver(timerApi);
 
   const tabState = createTabSessionState(location?.pathname || '/app', getNow());
   let policy = normalizePolicyConfig(initialPolicy);
@@ -91,6 +80,18 @@ export function createContentAutoPilot(env = {}) {
       isEffectiveEnabled() &&
       tabState.breakerState === BREAKER_STATES.CLOSED &&
       isEligibleChatRoute(tabState.routePath)
+    );
+  }
+
+  function shouldScanOnWakePulse() {
+    const cooldownExpired =
+      pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
+    return (
+      hasPendingDeferredScan ||
+      cooldownExpired ||
+      tabState.isStreamingActive ||
+      domGeneration !== lastScannedGeneration ||
+      (location?.pathname || tabState.routePath) !== tabState.routePath
     );
   }
 
@@ -140,18 +141,9 @@ export function createContentAutoPilot(env = {}) {
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
       if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
-        const cooldownExpired =
-          pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
-        if (
-          !hasPendingDeferredScan &&
-          !cooldownExpired &&
-          !tabState.isStreamingActive &&
-          domGeneration === lastScannedGeneration &&
-          (location?.pathname || tabState.routePath) === tabState.routePath
-        ) {
-          return;
+        if (shouldScanOnWakePulse()) {
+          scanNow();
         }
-        scanNow();
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
         resetBreaker();
       } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
@@ -325,7 +317,6 @@ export function createContentAutoPilot(env = {}) {
 
     if (needsHistoricalCapture) {
       needsHistoricalCapture = false;
-      // When a modal is open on boot, collect all historical chips from root; otherwise reuse pageSnapshot.candidates!
       const bootCandidates = pageSnapshot.blockingModal
         ? collectCandidateButtonsFast(root)
         : pageSnapshot.candidates;
@@ -456,7 +447,6 @@ export function createContentAutoPilot(env = {}) {
       markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
       needsHistoricalCapture = false;
     } else {
-      // Reuse the initial scanNow() snapshot so start() does NOT walk a 30k-node DOM twice!
       needsHistoricalCapture = true;
     }
 
@@ -532,16 +522,41 @@ export function createContentAutoPilot(env = {}) {
     emitState({ force: true });
   }
 
+  function notifyVisibilityOrResume() {
+    if (!started || contextInvalidated) return;
+    if (!transport.ensureConnected() && contextInvalidated) return;
+    if (location?.pathname && location.pathname !== tabState.routePath) {
+      handleRouteTransition(location.pathname);
+    } else {
+      emitState({ force: true });
+    }
+    if (doc?.hidden !== true && isEffectiveEnabled()) {
+      markDirty();
+      scanNow();
+    }
+  }
+
   function handleRuntimeMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== 'object') return false;
+    if (msg.type === MSG_TYPES.PING) {
+      transport.ensureConnected();
+      if (started && shouldScanOnWakePulse()) {
+        scanNow();
+      }
+      emitState({ force: true });
+      sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
+      return false;
+    }
     if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
+      transport.ensureConnected();
       resetBreaker();
-      sendResponse?.({ ok: true });
+      sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
       return false;
     }
     if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
+      transport.ensureConnected();
       setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
-      sendResponse?.({ ok: true });
+      sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
       return false;
     }
     return false;
@@ -556,6 +571,7 @@ export function createContentAutoPilot(env = {}) {
     cycleApprovalTier,
     resetBreaker,
     notifyUserPromptSubmitted,
+    notifyVisibilityOrResume,
     notifyRouteChanged: handleRouteTransition,
     handleRuntimeMessage,
     getStateSnapshot,

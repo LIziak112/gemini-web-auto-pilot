@@ -1,5 +1,40 @@
 import { STORAGE_KEY_POLICY, normalizePolicyConfig } from './contracts.mjs';
 
+export function createTimerDriver(timerApi = globalThis) {
+  const useNativeGlobal = !timerApi || timerApi === globalThis;
+  const now =
+    typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
+  const setTimer = useNativeGlobal
+    ? (fn, ms) => setTimeout(fn, ms)
+    : typeof timerApi.setTimeout === 'function'
+      ? (fn, ms) => timerApi.setTimeout(fn, ms)
+      : (fn, ms) => setTimeout(fn, ms);
+  const clearTimer = useNativeGlobal
+    ? (id) => {
+        if (id !== null && id !== undefined) clearTimeout(id);
+      }
+    : (id) => {
+        if (id === null || id === undefined) return;
+        if (typeof timerApi.clearTimeout === 'function') timerApi.clearTimeout(id);
+        else clearTimeout(id);
+      };
+  const setPoll = useNativeGlobal
+    ? (fn, ms) => setInterval(fn, ms)
+    : typeof timerApi.setInterval === 'function'
+      ? (fn, ms) => timerApi.setInterval(fn, ms)
+      : null;
+  const clearPoll = useNativeGlobal
+    ? (id) => {
+        if (id !== null && id !== undefined) clearInterval(id);
+      }
+    : (id) => {
+        if (id === null || id === undefined) return;
+        timerApi.clearInterval?.(id);
+      };
+
+  return { now, setTimer, clearTimer, setPoll, clearPoll };
+}
+
 export async function safeAsync(fn) {
   try {
     return await fn();
@@ -35,30 +70,32 @@ export async function invokeChromeMethod(target, method, ...args) {
   }
 }
 
-export async function readPolicyStorage(chromeApi) {
-  const local = chromeApi?.storage?.local;
-  if (!local || typeof local.get !== 'function') {
-    return normalizePolicyConfig();
-  }
+export async function readStorageKey(storageArea, chromeApi, key) {
+  if (!storageArea || typeof storageArea.get !== 'function') return undefined;
   try {
     let items;
-    if (local.get.length >= 2) {
+    if (storageArea.get.length >= 2) {
       items = await new Promise((resolve) => {
-        local.get([STORAGE_KEY_POLICY], (val) => {
+        storageArea.get([key], (val) => {
           void chromeApi?.runtime?.lastError;
           resolve(val ?? {});
         });
       });
     } else {
-      items = await local.get([STORAGE_KEY_POLICY]);
+      items = await storageArea.get(key);
     }
-    if (items && typeof items === 'object' && STORAGE_KEY_POLICY in items) {
-      return normalizePolicyConfig(items[STORAGE_KEY_POLICY]);
+    if (items && typeof items === 'object' && key in items) {
+      return items[key];
     }
-    return normalizePolicyConfig();
+    return undefined;
   } catch {
-    return normalizePolicyConfig();
+    return undefined;
   }
+}
+
+export async function readPolicyStorage(chromeApi) {
+  const raw = await readStorageKey(chromeApi?.storage?.local, chromeApi, STORAGE_KEY_POLICY);
+  return normalizePolicyConfig(raw);
 }
 
 export async function writePolicyStorage(chromeApi, policy) {
@@ -66,10 +103,38 @@ export async function writePolicyStorage(chromeApi, policy) {
   if (!local || typeof local.set !== 'function') return false;
   const normalized = normalizePolicyConfig(policy);
   try {
-    await local.set({ [STORAGE_KEY_POLICY]: normalized });
+    await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalized });
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
+  const tabsApi = chromeApi?.tabs;
+  if (!tabsApi || typeof tabsApi.query !== 'function') return null;
+  const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+  return Array.isArray(result) ? result : null;
+}
+
+export async function sendTabRpc(chromeApi, tabId, payload) {
+  const tabsApi = chromeApi?.tabs;
+  const fn = tabsApi?.sendMessage;
+  if (typeof fn !== 'function') return { ok: false, response: null };
+  try {
+    if (fn.length >= 3) {
+      return await new Promise((resolve) => {
+        fn.call(tabsApi, tabId, payload, (val) => {
+          const err = chromeApi?.runtime?.lastError;
+          if (err) resolve({ ok: false, response: null });
+          else resolve({ ok: true, response: val ?? null });
+        });
+      });
+    }
+    const response = await fn.call(tabsApi, tabId, payload);
+    return { ok: true, response: response ?? null };
+  } catch {
+    return { ok: false, response: null };
   }
 }
 
