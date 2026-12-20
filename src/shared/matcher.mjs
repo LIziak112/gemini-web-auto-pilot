@@ -20,6 +20,7 @@ import {
   getClassStr,
   getUpperTag,
   hasEditableTextInputsDeep,
+  isCandidateTemporarilySettling,
   isDisabledElement,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
@@ -33,6 +34,8 @@ export {
   normalizeTypographicText,
   scoreActionLabel,
 };
+
+const SETTLE_RETRY_DELAY_MS = 150;
 
 const NON_ACTION_OVERLAY_CLASS_TOKENS = [
   'mat-mdc-snack-bar',
@@ -274,11 +277,17 @@ export function selectBestActions(
     candidates = collectCandidateButtonsFast(scanRoot);
   }
 
+  const recentMutationAgeMs =
+    tabState?.hasLiveSessionActivity && typeof tabState.lastDomMutationAt === 'number'
+      ? Math.max(0, nowMs - tabState.lastDomMutationAt)
+      : Infinity;
+  const settlingFirstSeenMap = tabState?.settlingFirstSeenMap ?? null;
+
   const bestByGroup = new Map();
+  let hasSettlingCandidate = false;
 
   for (let i = 0; i < candidates.length; i++) {
     const btn = candidates[i];
-    if (isDisabledElement(btn)) continue;
     if (tabState?.initialHistoricalNodes?.has(btn)) continue;
 
     const label = extractCleanButtonLabel(btn);
@@ -287,7 +296,21 @@ export function selectBestActions(
     const matchInfo = scoreActionLabel(label, cfg);
     if (!matchInfo) continue;
 
-    if (!isElementVisibleAndEnabled(btn)) continue;
+    if (isDisabledElement(btn) || !isElementVisibleAndEnabled(btn)) {
+      if (
+        !hasSettlingCandidate &&
+        isCandidateTemporarilySettling(btn, {
+          nowMs,
+          recentMutationAgeMs,
+          settlingFirstSeenMap,
+        }) &&
+        isSafeActionContext(btn, matchInfo, pathname)
+      ) {
+        hasSettlingCandidate = true;
+      }
+      continue;
+    }
+
     if (!isSafeActionContext(btn, matchInfo, pathname)) continue;
 
     const group = resolveActionGroupContainer(btn);
@@ -341,6 +364,9 @@ export function selectBestActions(
   }
   if (results.length === 0 && nextCooldownRemainingMs > 0) {
     results.cooldownRetryMs = nextCooldownRemainingMs;
+  }
+  if (hasSettlingCandidate) {
+    results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
   }
   return results;
 }

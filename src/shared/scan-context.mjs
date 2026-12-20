@@ -48,7 +48,7 @@ function isDescendantAcrossShadow(node, ancestor) {
   return false;
 }
 
-export function collectPageScanSnapshot(root) {
+export function collectPageScanSnapshot(root, onShadowRoot = null) {
   const snapshot = {
     isStreaming: false,
     blockingModal: null,
@@ -155,12 +155,18 @@ export function collectPageScanSnapshot(root) {
         if (isButtonCandidateElement(node, tag, role, cls)) {
           allCandidates.push(node);
           if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+            if (node.shadowRoot && typeof onShadowRoot === 'function') {
+              onShadowRoot(node.shadowRoot);
+            }
             continue;
           }
         }
       }
 
       if (node.shadowRoot) {
+        if (typeof onShadowRoot === 'function') {
+          onShadowRoot(node.shadowRoot);
+        }
         stackNodes.push(node.shadowRoot);
         stackFlags.push(nextFlags);
       }

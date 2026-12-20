@@ -18,6 +18,16 @@ const EXCLUDED_TAG_NAMES = new Set([
   'SVG',
 ]);
 
+const ANIMATION_CHAIN_STOP_TAGS = new Set([
+  'MAIN',
+  'CHAT-WINDOW',
+  'BODY',
+  'HTML',
+]);
+
+const MAX_ANIMATED_SETTLE_WINDOW_MS = 1500;
+const MAX_PLAIN_SETTLE_WINDOW_MS = 500;
+
 const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
 const PROSE_MARKDOWN_CLASS_TOKENS = ['markdown-main-panel', 'response-content-markdown'];
@@ -389,33 +399,85 @@ export function findAncestorAcrossShadow(startEl, predicate) {
   return null;
 }
 
-function canTolerateHiddenEnterAnimation(btn) {
+function inspectEnterAnimationChain(btn, win) {
   let sawAnimationApi = false;
+  let hasActiveAnimation = false;
+  let hasCoupledAnimatedFadeNode = false;
   let cur = btn;
   let depth = 0;
 
-  while (cur && depth < 24) {
-    if (cur.nodeType === 1 && typeof cur.getAnimations === 'function') {
-      sawAnimationApi = true;
-      try {
-        const anims = cur.getAnimations();
-        if (
-          Array.isArray(anims) &&
-          anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-        ) {
-          return true;
+  while (cur && depth < 16) {
+    if (cur.nodeType === 1) {
+      const tag = getUpperTag(cur);
+      if (cur !== btn && ANIMATION_CHAIN_STOP_TAGS.has(tag)) {
+        break;
+      }
+
+      let nodeHasActiveAnim = false;
+      if (typeof cur.getAnimations === 'function') {
+        sawAnimationApi = true;
+        try {
+          const anims = cur.getAnimations();
+          if (
+            Array.isArray(anims) &&
+            anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+          ) {
+            nodeHasActiveAnim = true;
+            hasActiveAnimation = true;
+          }
+        } catch {
+          // ignore restricted animation inspection
         }
-      } catch {
-        // ignore restricted animation inspection
+      }
+
+      if (nodeHasActiveAnim && !hasCoupledAnimatedFadeNode && win && typeof win.getComputedStyle === 'function') {
+        try {
+          const st = win.getComputedStyle(cur);
+          if (st && Number.parseFloat(st.opacity ?? '1') < 1) {
+            hasCoupledAnimatedFadeNode = true;
+          }
+        } catch {
+          // ignore detached style inspection
+        }
       }
     }
     cur = getParentAcrossShadow(cur);
     depth += 1;
   }
 
-  // When Web Animations API is present (real Chromium), require an actual active/pending enter animation;
-  // do NOT fall back to static CSS transition-duration (which Material buttons declare even at rest!).
-  return !sawAnimationApi;
+  return { sawAnimationApi, hasActiveAnimation, hasCoupledAnimatedFadeNode };
+}
+
+function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) {
+  if (el.inert === true) return true;
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('hidden') !== null) return true;
+    if (el.getAttribute('inert') !== null) return true;
+    if (el.getAttribute('aria-hidden') === 'true') return true;
+    if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
+      return true;
+    }
+  } else if (typeof el.hasAttribute === 'function') {
+    if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
+  }
+  if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
+    return true;
+  }
+  if (isExitingElement(el)) return true;
+
+  if (checkComputedVisibility) {
+    if (isUnslottedLightDomChild(el)) return true;
+    if (win && typeof win.getComputedStyle === 'function') {
+      const st = win.getComputedStyle(el);
+      if (
+        st &&
+        (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function isElementVisibleAndEnabled(btn) {
@@ -435,37 +497,9 @@ export function isElementVisibleAndEnabled(btn) {
     if (!isFlatTreeVisible) return false;
   }
 
-  const blockedAncestor = findAncestorAcrossShadow(btn, (el) => {
-    if (el.inert === true) return true;
-    if (typeof el.getAttribute === 'function') {
-      if (el.getAttribute('hidden') !== null) return true;
-      if (el.getAttribute('inert') !== null) return true;
-      if (el.getAttribute('aria-hidden') === 'true') return true;
-      if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
-        return true;
-      }
-    } else if (typeof el.hasAttribute === 'function') {
-      if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
-    }
-    if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
-      return true;
-    }
-    if (isExitingElement(el)) return true;
-
-    if (!hasNativeCheckVisibility) {
-      if (isUnslottedLightDomChild(el)) return true;
-      if (win && typeof win.getComputedStyle === 'function') {
-        const st = win.getComputedStyle(el);
-        if (
-          st &&
-          (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
-        ) {
-          return true;
-        }
-      }
-    }
-    return false;
-  });
+  const blockedAncestor = findAncestorAcrossShadow(btn, (el) =>
+    isHardHiddenOrExitingAncestor(el, win, !hasNativeCheckVisibility),
+  );
   if (blockedAncestor) return false;
 
   if (win && typeof win.getComputedStyle === 'function') {
@@ -474,9 +508,15 @@ export function isElementVisibleAndEnabled(btn) {
       const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
       const isPointerNone = style.pointerEvents === 'none';
       if (isZeroOpacity || isPointerNone) {
-        // Frame-0 enter animations freeze at opacity: 0 (sometimes accompanied by pointer-events: none).
-        // Non-zero opacity with pointer-events: none is NEVER a frame-0 fade-in and is always unclickable!
-        if (!isHiddenTab || !isZeroOpacity || !canTolerateHiddenEnterAnimation(btn)) {
+        if (!isHiddenTab) return false;
+        const chain = inspectEnterAnimationChain(btn, win);
+        if (isZeroOpacity) {
+          const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
+          if (!animAllowed) return false;
+        } else if (!chain.hasCoupledAnimatedFadeNode) {
+          // Non-zero opacity on <button> with inherited pointer-events: none is ONLY tolerated
+          // when an ancestor card/dialog below <main> has BOTH opacity < 1 AND an active enter animation
+          // on that exact same ancestor element.
           return false;
         }
       }
@@ -496,6 +536,40 @@ export function isElementVisibleAndEnabled(btn) {
   }
 
   return true;
+}
+
+export function isCandidateTemporarilySettling(
+  btn,
+  { nowMs = Date.now(), recentMutationAgeMs = Infinity, settlingFirstSeenMap = null } = {},
+) {
+  if (!btn || btn.isConnected === false) return false;
+
+  const doc = btn.ownerDocument || globalThis.document;
+  const win = doc?.defaultView || globalThis.window;
+
+  if (findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true))) {
+    return false;
+  }
+
+  const chain = inspectEnterAnimationChain(btn, win);
+  if (!chain.hasActiveAnimation && !(recentMutationAgeMs < MAX_PLAIN_SETTLE_WINDOW_MS)) {
+    return false;
+  }
+
+  const maxSettleWindowMs = chain.hasActiveAnimation
+    ? MAX_ANIMATED_SETTLE_WINDOW_MS
+    : MAX_PLAIN_SETTLE_WINDOW_MS;
+
+  if (settlingFirstSeenMap && typeof settlingFirstSeenMap.get === 'function') {
+    let firstSeenAt = settlingFirstSeenMap.get(btn);
+    if (firstSeenAt === undefined) {
+      firstSeenAt = nowMs;
+      settlingFirstSeenMap.set(btn, firstSeenAt);
+    }
+    return Math.max(0, nowMs - firstSeenAt) < maxSettleWindowMs;
+  }
+
+  return recentMutationAgeMs < maxSettleWindowMs;
 }
 
 export function hasEditableTextInputsDeep(container) {

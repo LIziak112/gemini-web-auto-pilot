@@ -100,8 +100,16 @@ export function createDomMutationMonitor({
     }
   }
 
+  function observeShadowRoot(shadowRoot) {
+    if (!active || !shadowRoot || observedShadowRoots.has(shadowRoot)) return false;
+    observedShadowRoots.add(shadowRoot);
+    observeTarget(shadowRoot);
+    return true;
+  }
+
   function attachShadowObservers(root) {
-    if (!root) return;
+    if (!root) return 0;
+    let newlyObserved = 0;
     const stack = [root];
     while (stack.length > 0) {
       const node = stack.pop();
@@ -110,11 +118,10 @@ export function createDomMutationMonitor({
       if (node.nodeType === 1) {
         const tag = getUpperTag(node);
         if (isExcludedSubtreeNode(node, tag)) continue;
-        if (node.shadowRoot && !observedShadowRoots.has(node.shadowRoot)) {
-          observedShadowRoots.add(node.shadowRoot);
-          observeTarget(node.shadowRoot);
-        }
         if (node.shadowRoot) {
+          if (observeShadowRoot(node.shadowRoot)) {
+            newlyObserved += 1;
+          }
           stack.push(node.shadowRoot);
         }
       }
@@ -129,6 +136,7 @@ export function createDomMutationMonitor({
         }
       }
     }
+    return newlyObserved;
   }
 
   function handleMutations(mutations) {
@@ -236,5 +244,6 @@ export function createDomMutationMonitor({
     start,
     stop,
     attachShadowObservers,
+    observeShadowRoot,
   };
 }

@@ -7,6 +7,7 @@ const __gwap_m0_contracts = (() => {
   const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
   // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
   const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
+  const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
 
   const ACTION_TIERS = Object.freeze({
     CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -130,12 +131,12 @@ const __gwap_m0_contracts = (() => {
   }
 
   let fallbackSeq = 0;
-  function generateId() {
+  function generateRuntimeId(prefix = 'gwap') {
     if (typeof globalThis.crypto?.randomUUID === 'function') {
-      return globalThis.crypto.randomUUID();
+      return `${prefix}-${globalThis.crypto.randomUUID()}`;
     }
     fallbackSeq = (fallbackSeq + 1) & 0xfffff;
-    return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    return `${prefix}-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   }
 
   function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
@@ -145,11 +146,12 @@ const __gwap_m0_contracts = (() => {
 
   function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     return {
-      sessionId: generateId(),
+      sessionId: generateRuntimeId('gwap'),
       routePath: String(pathname || '/app'),
       tabEnabledOverride: null,
       initialHistoricalNodes: new WeakSet(),
       clickedCooldownMap: new WeakMap(),
+      settlingFirstSeenMap: new WeakMap(),
       observedShadowRoots: new WeakSet(),
       lastDomMutationAt: nowMs,
       isStreamingActive: false,
@@ -165,7 +167,7 @@ const __gwap_m0_contracts = (() => {
     };
   }
 
-  return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, computeEffectiveEnabled, createTabSessionState });
+  return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
 })();
 
 // --- src/shared/chrome-bridge.mjs ---

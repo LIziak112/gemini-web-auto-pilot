@@ -1,6 +1,8 @@
 import {
   MSG_TYPES,
+  SHADOW_ATTACHED_EVENT,
   STORAGE_KEY_POLICY,
+  generateRuntimeId,
   normalizePolicyConfig,
 } from '../shared/contracts.mjs';
 import {
@@ -22,17 +24,37 @@ export function bootContentScript(globalEnv = globalThis) {
     return win.__GWAP_BOOTED__;
   }
 
+  const instanceOwnerToken = generateRuntimeId('owner');
   let engine = null;
   let hud = null;
   let destroyed = false;
   let currentPolicy = normalizePolicyConfig();
   let lastPathname = location?.pathname || '/app';
 
-  const syncMainWorldEnableHint = (active) => {
+  const claimMainWorldOwnership = () => {
     const rootEl = doc?.documentElement;
     if (!rootEl?.dataset) return;
+    rootEl.dataset.gwapOwner = instanceOwnerToken;
+  };
+
+  const syncMainWorldEnableHint = (active, { releaseOwnership = false } = {}) => {
+    const rootEl = doc?.documentElement;
+    if (!rootEl?.dataset) return;
+    if (releaseOwnership) {
+      if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
+        return;
+      }
+      delete rootEl.dataset.gwapOwner;
+      rootEl.dataset.gwapActive = '0';
+      return;
+    }
+    rootEl.dataset.gwapOwner = instanceOwnerToken;
     rootEl.dataset.gwapActive = active ? '1' : '0';
   };
+
+  // Claim ownership token synchronously on boot without flipping gwapActive='1' before storage hydration,
+  // preventing stale teardown() clobbers on hot-reload while respecting persisted globalEnabled=false.
+  claimMainWorldOwnership();
 
   const syncHudFromEngine = () => {
     if (!hud || destroyed) return;
@@ -63,6 +85,11 @@ export function bootContentScript(globalEnv = globalThis) {
     engine.notifyVisibilityOrResume();
   };
 
+  const handleShadowAttached = () => {
+    if (destroyed || !engine) return;
+    engine.notifyShadowRootAttached();
+  };
+
   const onStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
     currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -78,10 +105,11 @@ export function bootContentScript(globalEnv = globalThis) {
   const teardown = () => {
     if (destroyed) return;
     destroyed = true;
-    syncMainWorldEnableHint(false);
+    syncMainWorldEnableHint(false, { releaseOwnership: true });
     engine?.stop();
     hud?.destroy();
     doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
+    doc.removeEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
     win.removeEventListener?.('pageshow', handleVisibilityOrResume);
     win.removeEventListener?.('popstate', handleRouteCheck);
     win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
@@ -154,6 +182,7 @@ export function bootContentScript(globalEnv = globalThis) {
   chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
   chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
+  doc.addEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
   win.addEventListener?.('pageshow', handleVisibilityOrResume);
   win.addEventListener?.('popstate', handleRouteCheck);
   win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);

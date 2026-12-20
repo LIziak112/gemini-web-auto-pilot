@@ -10,6 +10,7 @@
     const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
     // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
     const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
+    const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
 
     const ACTION_TIERS = Object.freeze({
       CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -133,12 +134,12 @@
     }
 
     let fallbackSeq = 0;
-    function generateId() {
+    function generateRuntimeId(prefix = 'gwap') {
       if (typeof globalThis.crypto?.randomUUID === 'function') {
-        return globalThis.crypto.randomUUID();
+        return `${prefix}-${globalThis.crypto.randomUUID()}`;
       }
       fallbackSeq = (fallbackSeq + 1) & 0xfffff;
-      return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      return `${prefix}-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
     }
 
     function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
@@ -148,11 +149,12 @@
 
     function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
       return {
-        sessionId: generateId(),
+        sessionId: generateRuntimeId('gwap'),
         routePath: String(pathname || '/app'),
         tabEnabledOverride: null,
         initialHistoricalNodes: new WeakSet(),
         clickedCooldownMap: new WeakMap(),
+        settlingFirstSeenMap: new WeakMap(),
         observedShadowRoots: new WeakSet(),
         lastDomMutationAt: nowMs,
         isStreamingActive: false,
@@ -168,7 +170,7 @@
       };
     }
 
-    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, computeEffectiveEnabled, createTabSessionState });
+    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
   })();
 
   // --- src/shared/chrome-bridge.mjs ---
@@ -358,6 +360,16 @@
       'NOSCRIPT',
       'SVG',
     ]);
+
+    const ANIMATION_CHAIN_STOP_TAGS = new Set([
+      'MAIN',
+      'CHAT-WINDOW',
+      'BODY',
+      'HTML',
+    ]);
+
+    const MAX_ANIMATED_SETTLE_WINDOW_MS = 1500;
+    const MAX_PLAIN_SETTLE_WINDOW_MS = 500;
 
     const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
@@ -730,33 +742,85 @@
       return null;
     }
 
-    function canTolerateHiddenEnterAnimation(btn) {
+    function inspectEnterAnimationChain(btn, win) {
       let sawAnimationApi = false;
+      let hasActiveAnimation = false;
+      let hasCoupledAnimatedFadeNode = false;
       let cur = btn;
       let depth = 0;
 
-      while (cur && depth < 24) {
-        if (cur.nodeType === 1 && typeof cur.getAnimations === 'function') {
-          sawAnimationApi = true;
-          try {
-            const anims = cur.getAnimations();
-            if (
-              Array.isArray(anims) &&
-              anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-            ) {
-              return true;
+      while (cur && depth < 16) {
+        if (cur.nodeType === 1) {
+          const tag = getUpperTag(cur);
+          if (cur !== btn && ANIMATION_CHAIN_STOP_TAGS.has(tag)) {
+            break;
+          }
+
+          let nodeHasActiveAnim = false;
+          if (typeof cur.getAnimations === 'function') {
+            sawAnimationApi = true;
+            try {
+              const anims = cur.getAnimations();
+              if (
+                Array.isArray(anims) &&
+                anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
+              ) {
+                nodeHasActiveAnim = true;
+                hasActiveAnimation = true;
+              }
+            } catch {
+              // ignore restricted animation inspection
             }
-          } catch {
-            // ignore restricted animation inspection
+          }
+
+          if (nodeHasActiveAnim && !hasCoupledAnimatedFadeNode && win && typeof win.getComputedStyle === 'function') {
+            try {
+              const st = win.getComputedStyle(cur);
+              if (st && Number.parseFloat(st.opacity ?? '1') < 1) {
+                hasCoupledAnimatedFadeNode = true;
+              }
+            } catch {
+              // ignore detached style inspection
+            }
           }
         }
         cur = getParentAcrossShadow(cur);
         depth += 1;
       }
 
-      // When Web Animations API is present (real Chromium), require an actual active/pending enter animation;
-      // do NOT fall back to static CSS transition-duration (which Material buttons declare even at rest!).
-      return !sawAnimationApi;
+      return { sawAnimationApi, hasActiveAnimation, hasCoupledAnimatedFadeNode };
+    }
+
+    function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) {
+      if (el.inert === true) return true;
+      if (typeof el.getAttribute === 'function') {
+        if (el.getAttribute('hidden') !== null) return true;
+        if (el.getAttribute('inert') !== null) return true;
+        if (el.getAttribute('aria-hidden') === 'true') return true;
+        if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
+          return true;
+        }
+      } else if (typeof el.hasAttribute === 'function') {
+        if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
+      }
+      if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
+        return true;
+      }
+      if (isExitingElement(el)) return true;
+
+      if (checkComputedVisibility) {
+        if (isUnslottedLightDomChild(el)) return true;
+        if (win && typeof win.getComputedStyle === 'function') {
+          const st = win.getComputedStyle(el);
+          if (
+            st &&
+            (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
     }
 
     function isElementVisibleAndEnabled(btn) {
@@ -776,37 +840,9 @@
         if (!isFlatTreeVisible) return false;
       }
 
-      const blockedAncestor = findAncestorAcrossShadow(btn, (el) => {
-        if (el.inert === true) return true;
-        if (typeof el.getAttribute === 'function') {
-          if (el.getAttribute('hidden') !== null) return true;
-          if (el.getAttribute('inert') !== null) return true;
-          if (el.getAttribute('aria-hidden') === 'true') return true;
-          if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
-            return true;
-          }
-        } else if (typeof el.hasAttribute === 'function') {
-          if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
-        }
-        if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
-          return true;
-        }
-        if (isExitingElement(el)) return true;
-
-        if (!hasNativeCheckVisibility) {
-          if (isUnslottedLightDomChild(el)) return true;
-          if (win && typeof win.getComputedStyle === 'function') {
-            const st = win.getComputedStyle(el);
-            if (
-              st &&
-              (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
-            ) {
-              return true;
-            }
-          }
-        }
-        return false;
-      });
+      const blockedAncestor = findAncestorAcrossShadow(btn, (el) =>
+        isHardHiddenOrExitingAncestor(el, win, !hasNativeCheckVisibility),
+      );
       if (blockedAncestor) return false;
 
       if (win && typeof win.getComputedStyle === 'function') {
@@ -815,9 +851,15 @@
           const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
           const isPointerNone = style.pointerEvents === 'none';
           if (isZeroOpacity || isPointerNone) {
-            // Frame-0 enter animations freeze at opacity: 0 (sometimes accompanied by pointer-events: none).
-            // Non-zero opacity with pointer-events: none is NEVER a frame-0 fade-in and is always unclickable!
-            if (!isHiddenTab || !isZeroOpacity || !canTolerateHiddenEnterAnimation(btn)) {
+            if (!isHiddenTab) return false;
+            const chain = inspectEnterAnimationChain(btn, win);
+            if (isZeroOpacity) {
+              const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
+              if (!animAllowed) return false;
+            } else if (!chain.hasCoupledAnimatedFadeNode) {
+              // Non-zero opacity on <button> with inherited pointer-events: none is ONLY tolerated
+              // when an ancestor card/dialog below <main> has BOTH opacity < 1 AND an active enter animation
+              // on that exact same ancestor element.
               return false;
             }
           }
@@ -837,6 +879,40 @@
       }
 
       return true;
+    }
+
+    function isCandidateTemporarilySettling(
+      btn,
+      { nowMs = Date.now(), recentMutationAgeMs = Infinity, settlingFirstSeenMap = null } = {},
+    ) {
+      if (!btn || btn.isConnected === false) return false;
+
+      const doc = btn.ownerDocument || globalThis.document;
+      const win = doc?.defaultView || globalThis.window;
+
+      if (findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true))) {
+        return false;
+      }
+
+      const chain = inspectEnterAnimationChain(btn, win);
+      if (!chain.hasActiveAnimation && !(recentMutationAgeMs < MAX_PLAIN_SETTLE_WINDOW_MS)) {
+        return false;
+      }
+
+      const maxSettleWindowMs = chain.hasActiveAnimation
+        ? MAX_ANIMATED_SETTLE_WINDOW_MS
+        : MAX_PLAIN_SETTLE_WINDOW_MS;
+
+      if (settlingFirstSeenMap && typeof settlingFirstSeenMap.get === 'function') {
+        let firstSeenAt = settlingFirstSeenMap.get(btn);
+        if (firstSeenAt === undefined) {
+          firstSeenAt = nowMs;
+          settlingFirstSeenMap.set(btn, firstSeenAt);
+        }
+        return Math.max(0, nowMs - firstSeenAt) < maxSettleWindowMs;
+      }
+
+      return recentMutationAgeMs < maxSettleWindowMs;
     }
 
     function hasEditableTextInputsDeep(container) {
@@ -967,7 +1043,7 @@
       return out;
     }
 
-    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getUpperTag, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
+    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getUpperTag, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, isCandidateTemporarilySettling, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
   })();
 
   // --- src/shared/rules.mjs ---
@@ -1197,7 +1273,9 @@
   const __gwap_m4_matcher = (() => {
     const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
     const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __gwap_m3_rules;
-    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
+    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isCandidateTemporarilySettling, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
+
+    const SETTLE_RETRY_DELAY_MS = 150;
 
     const NON_ACTION_OVERLAY_CLASS_TOKENS = [
       'mat-mdc-snack-bar',
@@ -1439,11 +1517,17 @@
         candidates = collectCandidateButtonsFast(scanRoot);
       }
 
+      const recentMutationAgeMs =
+        tabState?.hasLiveSessionActivity && typeof tabState.lastDomMutationAt === 'number'
+          ? Math.max(0, nowMs - tabState.lastDomMutationAt)
+          : Infinity;
+      const settlingFirstSeenMap = tabState?.settlingFirstSeenMap ?? null;
+
       const bestByGroup = new Map();
+      let hasSettlingCandidate = false;
 
       for (let i = 0; i < candidates.length; i++) {
         const btn = candidates[i];
-        if (isDisabledElement(btn)) continue;
         if (tabState?.initialHistoricalNodes?.has(btn)) continue;
 
         const label = extractCleanButtonLabel(btn);
@@ -1452,7 +1536,21 @@
         const matchInfo = scoreActionLabel(label, cfg);
         if (!matchInfo) continue;
 
-        if (!isElementVisibleAndEnabled(btn)) continue;
+        if (isDisabledElement(btn) || !isElementVisibleAndEnabled(btn)) {
+          if (
+            !hasSettlingCandidate &&
+            isCandidateTemporarilySettling(btn, {
+              nowMs,
+              recentMutationAgeMs,
+              settlingFirstSeenMap,
+            }) &&
+            isSafeActionContext(btn, matchInfo, pathname)
+          ) {
+            hasSettlingCandidate = true;
+          }
+          continue;
+        }
+
         if (!isSafeActionContext(btn, matchInfo, pathname)) continue;
 
         const group = resolveActionGroupContainer(btn);
@@ -1507,6 +1605,9 @@
       if (results.length === 0 && nextCooldownRemainingMs > 0) {
         results.cooldownRetryMs = nextCooldownRemainingMs;
       }
+      if (hasSettlingCandidate) {
+        results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
+      }
       return results;
     }
 
@@ -1519,7 +1620,8 @@
     const { WALK_ACTIONS, extractFullTextDeep, getClassStr, getUpperTag, isElementVisibleAndEnabled, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
     const { detectQuotaOrFatalError } = __gwap_m3_rules;
 
-    const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
+    const STOP_ARIA_LABEL_REGEX =
+      /^(stop|stop generating|stop response|停止|停止生成|停止回答|停止回应|停止回應|停止运行|停止執行)$/i;
 
     const STREAMING_SCAN_SKIP_TAGS = new Set([
       'MAT-SIDENAV',
@@ -1906,7 +2008,7 @@
       return false;
     }
 
-    function collectPageScanSnapshot(root) {
+    function collectPageScanSnapshot(root, onShadowRoot = null) {
       const snapshot = {
         isStreaming: false,
         blockingModal: null,
@@ -2013,12 +2115,18 @@
             if (isButtonCandidateElement(node, tag, role, cls)) {
               allCandidates.push(node);
               if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+                if (node.shadowRoot && typeof onShadowRoot === 'function') {
+                  onShadowRoot(node.shadowRoot);
+                }
                 continue;
               }
             }
           }
 
           if (node.shadowRoot) {
+            if (typeof onShadowRoot === 'function') {
+              onShadowRoot(node.shadowRoot);
+            }
             stackNodes.push(node.shadowRoot);
             stackFlags.push(nextFlags);
           }
@@ -2291,8 +2399,16 @@
         }
       }
 
+      function observeShadowRoot(shadowRoot) {
+        if (!active || !shadowRoot || observedShadowRoots.has(shadowRoot)) return false;
+        observedShadowRoots.add(shadowRoot);
+        observeTarget(shadowRoot);
+        return true;
+      }
+
       function attachShadowObservers(root) {
-        if (!root) return;
+        if (!root) return 0;
+        let newlyObserved = 0;
         const stack = [root];
         while (stack.length > 0) {
           const node = stack.pop();
@@ -2301,11 +2417,10 @@
           if (node.nodeType === 1) {
             const tag = getUpperTag(node);
             if (isExcludedSubtreeNode(node, tag)) continue;
-            if (node.shadowRoot && !observedShadowRoots.has(node.shadowRoot)) {
-              observedShadowRoots.add(node.shadowRoot);
-              observeTarget(node.shadowRoot);
-            }
             if (node.shadowRoot) {
+              if (observeShadowRoot(node.shadowRoot)) {
+                newlyObserved += 1;
+              }
               stack.push(node.shadowRoot);
             }
           }
@@ -2320,6 +2435,7 @@
             }
           }
         }
+        return newlyObserved;
       }
 
       function handleMutations(mutations) {
@@ -2427,6 +2543,7 @@
         start,
         stop,
         attachShadowObservers,
+        observeShadowRoot,
       };
     }
 
@@ -2842,8 +2959,12 @@
         clearTimer,
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
-          if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+          if (msg.type === MSG_TYPES.WAKE_TICK) {
             if (shouldScanOnWakePulse()) {
+              scanNow();
+            }
+          } else if (msg.type === MSG_TYPES.PING) {
+            if (doc?.hidden === true || shouldScanOnWakePulse()) {
               scanNow();
             }
           } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
@@ -3015,7 +3136,7 @@
         }
 
         const scanStartGen = domGeneration;
-        const pageSnapshot = collectPageScanSnapshot(root);
+        const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
         if (needsHistoricalCapture) {
           needsHistoricalCapture = false;
@@ -3033,9 +3154,16 @@
         const nowMs = getNow();
         const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
         pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
-        if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
-          scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
-          lastScannedGeneration = scanStartGen;
+
+        const cooldownRetryMs = Number(actions.cooldownRetryMs) || 0;
+        const settleRetryMs = Number(actions.settleRetryMs) || 0;
+        if (actions.length === 0 && (cooldownRetryMs > 0 || settleRetryMs > 0)) {
+          if (cooldownRetryMs > 0) {
+            scheduleDeferTick(cooldownRetryMs, 'cooldown_wait');
+            lastScannedGeneration = scanStartGen;
+          } else {
+            scheduleDeferTick(settleRetryMs, 'animation_settle');
+          }
           return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
         }
 
@@ -3132,6 +3260,11 @@
           }
         }
 
+        if (!tripped && !hasPendingDeferredScan && settleRetryMs > 0) {
+          deferred += 1;
+          scheduleDeferTick(settleRetryMs, 'animation_settle');
+        }
+
         if (executed === 0 && deferred === 0) {
           lastScannedGeneration = scanStartGen;
         }
@@ -3224,6 +3357,15 @@
         emitState({ force: true });
       }
 
+      function notifyShadowRootAttached() {
+        if (!started || contextInvalidated) return;
+        const newlyObserved = domMonitor.attachShadowObservers(doc?.body);
+        if (newlyObserved === 0) return;
+        tabState.hasLiveSessionActivity = true;
+        markDirty();
+        scheduleDebouncedScan();
+      }
+
       function notifyVisibilityOrResume() {
         if (!started || contextInvalidated) return;
         if (!transport.ensureConnected() && contextInvalidated) return;
@@ -3242,7 +3384,7 @@
         if (!msg || typeof msg !== 'object') return false;
         if (msg.type === MSG_TYPES.PING) {
           transport.ensureConnected();
-          if (started && shouldScanOnWakePulse()) {
+          if (started && (doc?.hidden === true || shouldScanOnWakePulse())) {
             scanNow();
           }
           emitState({ force: true });
@@ -3273,6 +3415,7 @@
         cycleApprovalTier,
         resetBreaker,
         notifyUserPromptSubmitted,
+        notifyShadowRootAttached,
         notifyVisibilityOrResume,
         notifyRouteChanged: handleRouteTransition,
         handleRuntimeMessage,
@@ -3745,7 +3888,7 @@
 
   // --- src/content/index.mjs ---
   (() => {
-    const { MSG_TYPES, STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
+    const { MSG_TYPES, SHADOW_ATTACHED_EVENT, STORAGE_KEY_POLICY, generateRuntimeId, normalizePolicyConfig } = __gwap_m0_contracts;
     const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
     const { createContentAutoPilot } = __gwap_m10_engine;
     const { createInPageHud } = __gwap_m11_hud;
@@ -3761,17 +3904,37 @@
         return win.__GWAP_BOOTED__;
       }
 
+      const instanceOwnerToken = generateRuntimeId('owner');
       let engine = null;
       let hud = null;
       let destroyed = false;
       let currentPolicy = normalizePolicyConfig();
       let lastPathname = location?.pathname || '/app';
 
-      const syncMainWorldEnableHint = (active) => {
+      const claimMainWorldOwnership = () => {
         const rootEl = doc?.documentElement;
         if (!rootEl?.dataset) return;
+        rootEl.dataset.gwapOwner = instanceOwnerToken;
+      };
+
+      const syncMainWorldEnableHint = (active, { releaseOwnership = false } = {}) => {
+        const rootEl = doc?.documentElement;
+        if (!rootEl?.dataset) return;
+        if (releaseOwnership) {
+          if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
+            return;
+          }
+          delete rootEl.dataset.gwapOwner;
+          rootEl.dataset.gwapActive = '0';
+          return;
+        }
+        rootEl.dataset.gwapOwner = instanceOwnerToken;
         rootEl.dataset.gwapActive = active ? '1' : '0';
       };
+
+      // Claim ownership token synchronously on boot without flipping gwapActive='1' before storage hydration,
+      // preventing stale teardown() clobbers on hot-reload while respecting persisted globalEnabled=false.
+      claimMainWorldOwnership();
 
       const syncHudFromEngine = () => {
         if (!hud || destroyed) return;
@@ -3802,6 +3965,11 @@
         engine.notifyVisibilityOrResume();
       };
 
+      const handleShadowAttached = () => {
+        if (destroyed || !engine) return;
+        engine.notifyShadowRootAttached();
+      };
+
       const onStorageChanged = (changes, areaName) => {
         if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
         currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -3817,10 +3985,11 @@
       const teardown = () => {
         if (destroyed) return;
         destroyed = true;
-        syncMainWorldEnableHint(false);
+        syncMainWorldEnableHint(false, { releaseOwnership: true });
         engine?.stop();
         hud?.destroy();
         doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
+        doc.removeEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
         win.removeEventListener?.('pageshow', handleVisibilityOrResume);
         win.removeEventListener?.('popstate', handleRouteCheck);
         win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
@@ -3893,6 +4062,7 @@
       chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
       chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
       doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
+      doc.addEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
       win.addEventListener?.('pageshow', handleVisibilityOrResume);
       win.addEventListener?.('popstate', handleRouteCheck);
       win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);

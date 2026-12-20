@@ -5,6 +5,7 @@ export const PORT_ROTATE_INTERVAL_MS = 240_000;
 export const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
 // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
 export const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
+export const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
 
 export const ACTION_TIERS = Object.freeze({
   CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -128,12 +129,12 @@ export function normalizeTabOverride(enabledOrNull, globalEnabled = true) {
 }
 
 let fallbackSeq = 0;
-function generateId() {
+export function generateRuntimeId(prefix = 'gwap') {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
-    return globalThis.crypto.randomUUID();
+    return `${prefix}-${globalThis.crypto.randomUUID()}`;
   }
   fallbackSeq = (fallbackSeq + 1) & 0xfffff;
-  return `gwap-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${Date.now().toString(36)}-${fallbackSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
@@ -143,11 +144,12 @@ export function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
 
 export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
   return {
-    sessionId: generateId(),
+    sessionId: generateRuntimeId('gwap'),
     routePath: String(pathname || '/app'),
     tabEnabledOverride: null,
     initialHistoricalNodes: new WeakSet(),
     clickedCooldownMap: new WeakMap(),
+    settlingFirstSeenMap: new WeakMap(),
     observedShadowRoots: new WeakSet(),
     lastDomMutationAt: nowMs,
     isStreamingActive: false,

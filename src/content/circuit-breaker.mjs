@@ -10,7 +10,8 @@ import {
 } from '../shared/dom-walker.mjs';
 import { detectQuotaOrFatalError } from '../shared/rules.mjs';
 
-const STOP_ARIA_LABEL_REGEX = /^(stop|stop generating|停止|停止生成|停止回答)$/i;
+const STOP_ARIA_LABEL_REGEX =
+  /^(stop|stop generating|stop response|停止|停止生成|停止回答|停止回应|停止回應|停止运行|停止執行)$/i;
 
 const STREAMING_SCAN_SKIP_TAGS = new Set([
   'MAT-SIDENAV',

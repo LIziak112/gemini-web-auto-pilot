@@ -140,8 +140,12 @@ export function createContentAutoPilot(env = {}) {
     clearTimer,
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
-      if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
+      if (msg.type === MSG_TYPES.WAKE_TICK) {
         if (shouldScanOnWakePulse()) {
+          scanNow();
+        }
+      } else if (msg.type === MSG_TYPES.PING) {
+        if (doc?.hidden === true || shouldScanOnWakePulse()) {
           scanNow();
         }
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
@@ -313,7 +317,7 @@ export function createContentAutoPilot(env = {}) {
     }
 
     const scanStartGen = domGeneration;
-    const pageSnapshot = collectPageScanSnapshot(root);
+    const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
     if (needsHistoricalCapture) {
       needsHistoricalCapture = false;
@@ -331,9 +335,16 @@ export function createContentAutoPilot(env = {}) {
     const nowMs = getNow();
     const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
     pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
-    if (actions.length === 0 && Number(actions.cooldownRetryMs) > 0) {
-      scheduleDeferTick(actions.cooldownRetryMs, 'cooldown_wait');
-      lastScannedGeneration = scanStartGen;
+
+    const cooldownRetryMs = Number(actions.cooldownRetryMs) || 0;
+    const settleRetryMs = Number(actions.settleRetryMs) || 0;
+    if (actions.length === 0 && (cooldownRetryMs > 0 || settleRetryMs > 0)) {
+      if (cooldownRetryMs > 0) {
+        scheduleDeferTick(cooldownRetryMs, 'cooldown_wait');
+        lastScannedGeneration = scanStartGen;
+      } else {
+        scheduleDeferTick(settleRetryMs, 'animation_settle');
+      }
       return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
     }
 
@@ -430,6 +441,11 @@ export function createContentAutoPilot(env = {}) {
       }
     }
 
+    if (!tripped && !hasPendingDeferredScan && settleRetryMs > 0) {
+      deferred += 1;
+      scheduleDeferTick(settleRetryMs, 'animation_settle');
+    }
+
     if (executed === 0 && deferred === 0) {
       lastScannedGeneration = scanStartGen;
     }
@@ -522,6 +538,15 @@ export function createContentAutoPilot(env = {}) {
     emitState({ force: true });
   }
 
+  function notifyShadowRootAttached() {
+    if (!started || contextInvalidated) return;
+    const newlyObserved = domMonitor.attachShadowObservers(doc?.body);
+    if (newlyObserved === 0) return;
+    tabState.hasLiveSessionActivity = true;
+    markDirty();
+    scheduleDebouncedScan();
+  }
+
   function notifyVisibilityOrResume() {
     if (!started || contextInvalidated) return;
     if (!transport.ensureConnected() && contextInvalidated) return;
@@ -540,7 +565,7 @@ export function createContentAutoPilot(env = {}) {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === MSG_TYPES.PING) {
       transport.ensureConnected();
-      if (started && shouldScanOnWakePulse()) {
+      if (started && (doc?.hidden === true || shouldScanOnWakePulse())) {
         scanNow();
       }
       emitState({ force: true });
@@ -571,6 +596,7 @@ export function createContentAutoPilot(env = {}) {
     cycleApprovalTier,
     resetBreaker,
     notifyUserPromptSubmitted,
+    notifyShadowRootAttached,
     notifyVisibilityOrResume,
     notifyRouteChanged: handleRouteTransition,
     handleRuntimeMessage,

@@ -1,5 +1,5 @@
 /**
- * MAIN-world background rAF unfreezer for Gemini Web (Angular / Lit / Material Web).
+ * MAIN-world background rAF unfreezer & lazy ShadowRoot hook for Gemini Web (Angular / Lit / Material Web).
  *
  * Key invariants:
  * 1. Captures unpatched setTimeout/clearTimeout at document_start BEFORE Angular Zone.js loads.
@@ -8,9 +8,96 @@
  * 3. Eliminates per-frame `{ nativeId, callback }` wrapper object allocations via flat parallel Maps.
  * 4. Preserves HTML `unsigned long > 0` handles, same-frame `cancelAnimationFrame`, `visible -> hidden`
  *    in-flight frame rescue, and monotonic timestamps across `hidden <-> visible` transitions.
+ * 5. Hooks `Element.prototype.attachShadow` with microtask coalescing and connectedness verification
+ *    so Custom Elements that lazily attach open ShadowRoots inside the live DOM deterministically notify
+ *    the Isolated World while ignoring detached off-DOM elements.
  */
 export function installMainWorldRafKeepalive(win = globalThis.window, doc = globalThis.document) {
   const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v2__');
+  const SHADOW_HOOK_FLAG = Symbol.for('__gwap_shadow_hook_v1__');
+  const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+
+  const elemProto = win?.Element?.prototype;
+  if (elemProto && typeof elemProto.attachShadow === 'function' && !elemProto[SHADOW_HOOK_FLAG]) {
+    const origAttachShadow = elemProto.attachShadow;
+    const origTimeoutForShadow =
+      typeof win?.setTimeout === 'function' ? win.setTimeout : setTimeout;
+    const pendingHostsByDoc = new WeakMap();
+
+    try {
+      Object.defineProperty(elemProto, SHADOW_HOOK_FLAG, {
+        value: true,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    } catch {
+      elemProto[SHADOW_HOOK_FLAG] = true;
+    }
+
+    const scheduleShadowSignal = (hostEl, targetDoc, targetWin) => {
+      if (!targetDoc || typeof targetDoc.dispatchEvent !== 'function') return;
+      if (targetDoc.documentElement?.dataset?.gwapActive === '0') return;
+      let hosts = pendingHostsByDoc.get(targetDoc);
+      if (hosts) {
+        hosts.push(hostEl);
+        return;
+      }
+      hosts = [hostEl];
+      pendingHostsByDoc.set(targetDoc, hosts);
+
+      const emit = () => {
+        pendingHostsByDoc.delete(targetDoc);
+        if (targetDoc.documentElement?.dataset?.gwapActive === '0') return;
+        let anyConnected = false;
+        for (let i = 0; i < hosts.length; i++) {
+          if (hosts[i] && hosts[i].isConnected !== false) {
+            anyConnected = true;
+            break;
+          }
+        }
+        if (!anyConnected) return;
+
+        const EventCtor =
+          typeof targetWin?.Event === 'function'
+            ? targetWin.Event
+            : typeof globalThis.Event === 'function'
+              ? globalThis.Event
+              : null;
+        const evt = EventCtor ? new EventCtor(SHADOW_ATTACHED_EVENT) : { type: SHADOW_ATTACHED_EVENT };
+        try {
+          targetDoc.dispatchEvent(evt);
+        } catch {
+          // ignore detached document dispatch
+        }
+      };
+
+      if (typeof targetWin?.queueMicrotask === 'function') {
+        targetWin.queueMicrotask(emit);
+      } else if (typeof globalThis.queueMicrotask === 'function') {
+        globalThis.queueMicrotask(emit);
+      } else {
+        origTimeoutForShadow.call(targetWin || win, emit, 0);
+      }
+    };
+
+    elemProto.attachShadow = {
+      attachShadow(init) {
+        const sr = origAttachShadow.call(this, init);
+        if (
+          sr &&
+          (!init || init.mode !== 'closed') &&
+          this?.id !== 'gwap-hud-host'
+        ) {
+          const targetDoc = this?.ownerDocument || doc;
+          const targetWin = targetDoc?.defaultView || win;
+          scheduleShadowSignal(this, targetDoc, targetWin);
+        }
+        return sr;
+      },
+    }.attachShadow;
+  }
+
   if (!win || !doc || win[INSTALLED_FLAG]) return false;
 
   const origRaf = win.requestAnimationFrame;
