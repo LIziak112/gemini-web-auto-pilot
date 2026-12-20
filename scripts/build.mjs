@@ -666,7 +666,20 @@ export function bundleModules(relPaths, { wrapIife = false, bundleLabel = 'bundl
   return bundleEntry(relPaths[relPaths.length - 1], { wrapIife, bundleLabel });
 }
 
+function assertChromePlatformInvariants() {
+  const contractsRaw = fs.readFileSync(path.join(ROOT_DIR, 'src/shared/contracts.mjs'), 'utf8');
+  const alarmRegex = /ALARM_NAME\s*=\s*['"]([^'"]*)['"]/g;
+  let match;
+  while ((match = alarmRegex.exec(contractsRaw)) !== null) {
+    const byteLen = Buffer.byteLength(match[1], 'utf8');
+    if (byteLen === 0 || byteLen > 1024) {
+      throw new Error(`[build] Chrome 150+ alarm name must be 1..1024 UTF-8 bytes (got ${byteLen})`);
+    }
+  }
+}
+
 export function build() {
+  assertChromePlatformInvariants();
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   fs.mkdirSync(DIST_DIR, { recursive: true });
 

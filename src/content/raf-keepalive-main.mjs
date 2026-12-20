@@ -13,6 +13,23 @@
  *    the Isolated World while ignoring detached off-DOM elements.
  */
 export function installMainWorldRafKeepalive(win = globalThis.window, doc = globalThis.document) {
+  if (!win || !doc) return false;
+  try {
+    if (win.top && win !== win.top) {
+      const proto = win.location?.protocol;
+      if (
+        typeof proto === 'string' &&
+        proto !== 'https:' &&
+        proto !== 'http:' &&
+        proto !== 'about:' &&
+        proto !== 'blob:'
+      ) {
+        return false;
+      }
+    }
+  } catch {
+    // cross-origin top access is safe to continue when protocol is standard web frame
+  }
   const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v2__');
   const SHADOW_HOOK_FLAG = Symbol.for('__gwap_shadow_hook_v1__');
   const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';

@@ -8,6 +8,7 @@ const __gwap_m0_contracts = (() => {
   // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
   const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
   const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+  const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
   const ACTION_TIERS = Object.freeze({
     CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -145,11 +146,22 @@ const __gwap_m0_contracts = (() => {
     return tabEnabledOverride !== false;
   }
 
-  function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
+  function createTabSessionState(pathname = '/app', nowMs = Date.now(), initial = {}) {
+    const rawOverride = initial?.tabEnabledOverride;
+    const tabEnabledOverride = typeof rawOverride === 'boolean' ? rawOverride : null;
+    const rawApproved = initial?.approvedCount;
+    const approvedCount =
+      typeof rawApproved === 'number' &&
+      Number.isInteger(rawApproved) &&
+      rawApproved >= 0 &&
+      rawApproved <= 1_000_000
+        ? rawApproved
+        : 0;
+
     return {
       sessionId: generateRuntimeId('gwap'),
       routePath: String(pathname || '/app'),
-      tabEnabledOverride: null,
+      tabEnabledOverride,
       initialHistoricalNodes: new WeakSet(),
       clickedCooldownMap: new WeakMap(),
       settlingFirstSeenMap: new WeakMap(),
@@ -158,7 +170,7 @@ const __gwap_m0_contracts = (() => {
       isStreamingActive: false,
       hasLiveSessionActivity: false,
       consecutiveContinues: 0,
-      approvedCount: 0,
+      approvedCount,
       subframeApprovedCount: 0,
       lastActionLabel: '',
       lastResponseFingerprint: '',
@@ -171,7 +183,7 @@ const __gwap_m0_contracts = (() => {
     };
   }
 
-  return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
+  return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
 })();
 
 // --- src/shared/chrome-bridge.mjs ---
@@ -602,6 +614,7 @@ const __gwap_m3_tab_registry = (() => {
       title: typeof meta.title === 'string' ? meta.title : '',
       routePath: inferredPath,
       discarded: meta.discarded === true,
+      frozen: meta.frozen === true,
       loading: meta.loading === true,
       mainApprovedCount:
         typeof meta.approvedCount === 'number' && Number.isFinite(meta.approvedCount)
@@ -635,6 +648,7 @@ const __gwap_m3_tab_registry = (() => {
       isHidden: typeof meta.isHidden === 'boolean' ? meta.isHidden : null,
       lastDomMutationAt: typeof meta.lastDomMutationAt === 'number' ? meta.lastDomMutationAt : now,
       lastActivityAt: typeof meta.lastActivityAt === 'number' ? meta.lastActivityAt : now,
+      lastBusyActivityAt: typeof meta.lastBusyActivityAt === 'number' ? meta.lastBusyActivityAt : 0,
       connectedAt: typeof meta.connectedAt === 'number' ? meta.connectedAt : now,
       lastSeenAt: typeof meta.lastSeenAt === 'number' ? meta.lastSeenAt : now,
       pendingSyncOverride: false,
@@ -777,6 +791,11 @@ const __gwap_m3_tab_registry = (() => {
             existing.discarded = nextDiscarded;
             changed = true;
           }
+          const nextFrozen = tab.frozen === true;
+          if (existing.frozen !== nextFrozen) {
+            existing.frozen = nextFrozen;
+            changed = true;
+          }
           const nextLoading = tab.status === 'loading';
           if (existing.loading !== nextLoading) {
             existing.loading = nextLoading;
@@ -793,6 +812,7 @@ const __gwap_m3_tab_registry = (() => {
           title: typeof tab.title === 'string' ? tab.title : '',
           routePath: routeCandidate,
           discarded: tab.discarded === true,
+          frozen: tab.frozen === true,
           loading: tab.status === 'loading',
         });
         this.tabs.set(tab.id, created);
@@ -809,6 +829,7 @@ const __gwap_m3_tab_registry = (() => {
       if (existing) {
         existing.port = port;
         existing.discarded = false;
+        existing.frozen = false;
         existing.loading = false;
         if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
         if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
@@ -820,6 +841,7 @@ const __gwap_m3_tab_registry = (() => {
       const entry = createEmptyEntry(tabId, now, meta);
       entry.port = port;
       entry.discarded = false;
+      entry.frozen = false;
       entry.loading = false;
       this.tabs.set(tabId, entry);
       return entry;
@@ -867,6 +889,7 @@ const __gwap_m3_tab_registry = (() => {
         this.tabs.set(tabId, entry);
       }
       entry.discarded = false;
+      entry.frozen = false;
       entry.loading = false;
       if (!entry.subframePorts.has(port)) {
         const subId = entry.nextSubframeSeq++;
@@ -908,17 +931,23 @@ const __gwap_m3_tab_registry = (() => {
         sub.sessionId = patch.sessionId;
       }
       const countKey = sub.sessionId || sub.fallbackKey;
+      entry.frozen = false;
       if (typeof patch.approvedCount === 'number' && Number.isFinite(patch.approvedCount)) {
         const nextSubCount = Math.max(0, Math.floor(patch.approvedCount));
         if (nextSubCount !== sub.approvedCount) {
           entry.lastActivityAt = now;
+          if (nextSubCount > sub.approvedCount) entry.lastBusyActivityAt = now;
         }
         sub.approvedCount = nextSubCount;
         entry.subframeCountsBySession.set(countKey, nextSubCount);
       }
       if (typeof patch.isStreamingActive === 'boolean') {
+        const wasSubStreaming = sub.isStreamingActive === true;
         sub.isStreamingActive = patch.isStreamingActive;
-        if (patch.isStreamingActive) entry.lastActivityAt = now;
+        if (patch.isStreamingActive || wasSubStreaming) {
+          entry.lastActivityAt = now;
+          entry.lastBusyActivityAt = now;
+        }
       }
       if (typeof patch.lastDomMutationAt === 'number' && Number.isFinite(patch.lastDomMutationAt)) {
         if (patch.lastDomMutationAt > entry.lastDomMutationAt) {
@@ -977,6 +1006,7 @@ const __gwap_m3_tab_registry = (() => {
       const prevSessionId = entry.sessionId;
       const prevRoutePath = entry.routePath;
       entry.discarded = false;
+      entry.frozen = false;
       entry.loading = false;
       if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
         entry.sessionId = patch.sessionId;
@@ -1007,6 +1037,7 @@ const __gwap_m3_tab_registry = (() => {
         const nextMainCount = Math.max(0, Math.floor(patch.approvedCount));
         if (nextMainCount !== entry.mainApprovedCount) {
           entry.lastActivityAt = now;
+          if (nextMainCount > entry.mainApprovedCount) entry.lastBusyActivityAt = now;
         }
         entry.mainApprovedCount = nextMainCount;
         this.recomputeApprovedTotal(entry);
@@ -1042,8 +1073,12 @@ const __gwap_m3_tab_registry = (() => {
         entry.tabEnabledOverride = patch.tabEnabledOverride;
       }
       if (typeof patch.isStreamingActive === 'boolean') {
+        const wasMainStreaming = entry.isStreamingActive === true;
         entry.isStreamingActive = patch.isStreamingActive;
-        if (patch.isStreamingActive) entry.lastActivityAt = now;
+        if (patch.isStreamingActive || wasMainStreaming) {
+          entry.lastActivityAt = now;
+          entry.lastBusyActivityAt = now;
+        }
       }
       if (typeof patch.lastDomMutationAt === 'number' && Number.isFinite(patch.lastDomMutationAt)) {
         if (patch.lastDomMutationAt > entry.lastDomMutationAt) {
@@ -1086,7 +1121,9 @@ const __gwap_m3_tab_registry = (() => {
       const entry = this.tabs.get(tabId);
       if (!entry || typeof onFire !== 'function') return false;
 
-      entry.lastActivityAt = this.nowFn();
+      const now = this.nowFn();
+      entry.lastActivityAt = now;
+      entry.lastBusyActivityAt = now;
       const reasonKey = String(reason || 'tick');
       const existingTimerId = entry.timers.get(reasonKey);
       if (existingTimerId !== undefined) {
@@ -1143,6 +1180,7 @@ const __gwap_m3_tab_registry = (() => {
           title: entry.title,
           routePath: entry.routePath,
           discarded: entry.discarded,
+          frozen: entry.frozen === true,
           approvedCount: entry.approvedCount,
           breakerState: entry.breakerState,
           breakerReason: entry.breakerReason,
@@ -1151,6 +1189,7 @@ const __gwap_m3_tab_registry = (() => {
           isHidden: entry.isHidden,
           lastDomMutationAt: entry.lastDomMutationAt,
           lastActivityAt: entry.lastActivityAt,
+          lastBusyActivityAt: entry.lastBusyActivityAt,
           connectedAt: entry.connectedAt,
           lastSeenAt: entry.lastSeenAt,
           pendingTimers: entry.timers.size,
@@ -1178,6 +1217,7 @@ const __gwap_m4_service_worker = (() => {
 
   const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
   const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
+  const UPDATE_QUIET_WINDOW_MS = 15_000;
   const ACTIVE_WINDOW_MS = 90_000;
   const COLD_IDLE_WINDOW_MS = 300_000;
 
@@ -1224,6 +1264,8 @@ const __gwap_m4_service_worker = (() => {
     let currentPollIntervalMs = 0;
     let lastPersistedSignature = '';
     let reconcileInFlight = null;
+    let pendingUpdateVersion = null;
+    let pendingUpdateTimer = null;
     const healingTabIds = new Set();
     const lastDiscardSettingByTab = new Map();
     const lastBadgeByTab = new Map();
@@ -1262,6 +1304,7 @@ const __gwap_m4_service_worker = (() => {
       let hasWarmTab = false;
 
       for (const entry of registry.tabs.values()) {
+        if (entry.discarded || entry.frozen) continue;
         const hasAnyPort = Boolean(entry.port || entry.subframePorts?.size > 0);
         if (!hasAnyPort) continue;
         if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
@@ -1318,6 +1361,8 @@ const __gwap_m4_service_worker = (() => {
         const sentAt = getNow();
         for (const entry of registry.tabs.values()) {
           if (
+            !entry.discarded &&
+            !entry.frozen &&
             (entry.port || entry.subframePorts?.size > 0) &&
             entry.isHidden !== false &&
             isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
@@ -1349,6 +1394,7 @@ const __gwap_m4_service_worker = (() => {
           s.title,
           s.routePath,
           s.discarded,
+          s.frozen,
           s.approvedCount,
           s.breakerState,
           s.breakerReason,
@@ -1399,11 +1445,71 @@ const __gwap_m4_service_worker = (() => {
       }
     };
 
+    const getRemainingUpdateBusyMs = () => {
+      if (disposed || !policy.globalEnabled) return 0;
+      const now = getNow();
+      let maxWaitMs = 0;
+
+      for (const entry of registry.tabs.values()) {
+        if (entry.discarded || entry.frozen) continue;
+        if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
+        if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
+
+        let subframeStreaming = false;
+        if (entry.subframePorts?.size > 0) {
+          for (const sub of entry.subframePorts.values()) {
+            if (sub.isStreamingActive) {
+              subframeStreaming = true;
+              break;
+            }
+          }
+        }
+
+        if (entry.isStreamingActive || subframeStreaming || entry.timers.size > 0) {
+          maxWaitMs = Math.max(maxWaitMs, UPDATE_QUIET_WINDOW_MS);
+          continue;
+        }
+        if (entry.lastBusyActivityAt > 0) {
+          const elapsed = Math.max(0, now - entry.lastBusyActivityAt);
+          if (elapsed < UPDATE_QUIET_WINDOW_MS) {
+            maxWaitMs = Math.max(maxWaitMs, UPDATE_QUIET_WINDOW_MS - elapsed + 25);
+          }
+        }
+      }
+      return maxWaitMs;
+    };
+
+    const clearPendingUpdateTimer = () => {
+      if (pendingUpdateTimer !== null) {
+        timers.clearTimer(pendingUpdateTimer);
+        pendingUpdateTimer = null;
+      }
+    };
+
+    const maybeApplyPendingUpdate = () => {
+      if (disposed || !pendingUpdateVersion || !hydrated) return false;
+      const remainingBusyMs = getRemainingUpdateBusyMs();
+      if (remainingBusyMs <= 0) {
+        clearPendingUpdateTimer();
+        pendingUpdateVersion = null;
+        void safeAsync(() => chromeApi?.runtime?.reload?.());
+        return true;
+      }
+      clearPendingUpdateTimer();
+      pendingUpdateTimer = timers.setTimer(() => {
+        pendingUpdateTimer = null;
+        maybeApplyPendingUpdate();
+      }, remainingBusyMs);
+      pendingUpdateTimer?.unref?.();
+      return false;
+    };
+
     const refreshAllSideEffects = () => {
       for (const entry of registry.tabs.values()) {
         syncTabSideEffects(entry);
       }
       ensureActivePoll();
+      maybeApplyPendingUpdate();
     };
 
     const injectScriptsIntoTab = async (tabId) => {
@@ -1430,7 +1536,7 @@ const __gwap_m4_service_worker = (() => {
     const healSingleTab = async (tabId) => {
       if (disposed || healingTabIds.has(tabId)) return;
       const entry = registry.get(tabId);
-      if (!entry || entry.port || entry.discarded || entry.loading) return;
+      if (!entry || entry.port || entry.discarded || entry.frozen || entry.loading) return;
 
       healingTabIds.add(tabId);
       try {
@@ -1453,7 +1559,7 @@ const __gwap_m4_service_worker = (() => {
         }
 
         const latest = registry.get(tabId);
-        if (!disposed && latest && !latest.port && !latest.discarded && !latest.loading) {
+        if (!disposed && latest && !latest.port && !latest.discarded && !latest.frozen && !latest.loading) {
           await injectScriptsIntoTab(tabId);
         }
       } finally {
@@ -1464,7 +1570,7 @@ const __gwap_m4_service_worker = (() => {
     const healDisconnectedTabs = (healMode = 'none') => {
       if (disposed || healMode === 'none') return;
       for (const entry of registry.tabs.values()) {
-        if (entry.port || entry.discarded || entry.loading) continue;
+        if (entry.port || entry.discarded || entry.frozen || entry.loading) continue;
         if (healMode === 'orphans') {
           if (entry.sessionId || typeof chromeApi?.scripting?.executeScript !== 'function') {
             continue;
@@ -1548,7 +1654,7 @@ const __gwap_m4_service_worker = (() => {
       applyOpenTabsReconciliation(openTabs);
       for (let i = 0; i < openTabs.length; i++) {
         const tab = openTabs[i];
-        if (!tab || typeof tab.id !== 'number' || tab.discarded === true) continue;
+        if (!tab || typeof tab.id !== 'number' || tab.discarded === true || tab.frozen === true) continue;
         await injectScriptsIntoTab(tab.id);
       }
     };
@@ -1700,6 +1806,7 @@ const __gwap_m4_service_worker = (() => {
                 }
                 syncTabSideEffects(updated);
                 ensureActivePoll();
+                maybeApplyPendingUpdate();
                 void persistSessionSnapshots();
               }
               break;
@@ -1736,6 +1843,7 @@ const __gwap_m4_service_worker = (() => {
               syncTabSideEffects(cur);
             }
             ensureActivePoll();
+            maybeApplyPendingUpdate();
             void persistSessionSnapshots();
           }
         };
@@ -1829,6 +1937,7 @@ const __gwap_m4_service_worker = (() => {
               }
               syncTabSideEffects(updated);
               ensureActivePoll();
+              maybeApplyPendingUpdate();
               void persistSessionSnapshots();
             }
             break;
@@ -1858,6 +1967,7 @@ const __gwap_m4_service_worker = (() => {
       const onPortDisconnect = () => {
         if (registry.detachPort(tabId, port)) {
           ensureActivePoll();
+          maybeApplyPendingUpdate();
           void persistSessionSnapshots();
         }
       };
@@ -1872,6 +1982,7 @@ const __gwap_m4_service_worker = (() => {
       lastBadgeByTab.delete(tabId);
       if (registry.removeTab(tabId)) {
         ensureActivePoll();
+        maybeApplyPendingUpdate();
         void persistSessionSnapshots();
       }
     };
@@ -1885,9 +1996,15 @@ const __gwap_m4_service_worker = (() => {
       if (
         changeInfo?.status === 'complete' ||
         typeof changeInfo?.title === 'string' ||
-        typeof changeInfo?.discarded === 'boolean'
+        typeof changeInfo?.discarded === 'boolean' ||
+        typeof changeInfo?.frozen === 'boolean'
       ) {
-        const healMode = changeInfo?.status === 'complete' ? 'orphans' : 'none';
+        const healMode =
+          changeInfo?.frozen === false
+            ? 'disconnected'
+            : changeInfo?.status === 'complete'
+              ? 'orphans'
+              : 'none';
         void reconcileOpenGeminiTabs({ healMode });
       }
     };
@@ -1984,16 +2101,26 @@ const __gwap_m4_service_worker = (() => {
       return false;
     };
 
+    const onUpdateAvailable = (details) => {
+      if (disposed) return;
+      pendingUpdateVersion =
+        typeof details?.version === 'string' && details.version.length > 0
+          ? details.version
+          : 'pending';
+      maybeApplyPendingUpdate();
+    };
+
     const broadcastAlarmPing = () => {
       const ts = getNow();
       for (const entry of registry.tabs.values()) {
+        if (entry.discarded || entry.frozen) continue;
         if (entry.port || entry.subframePorts?.size > 0) {
           broadcastToTabPorts(entry, {
             type: MSG_TYPES.PING,
             ts,
             rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
           });
-        } else if (!entry.discarded) {
+        } else if (isEntryEffectiveEnabled(entry, policy.globalEnabled)) {
           void healSingleTab(entry.tabId);
         }
       }
@@ -2001,19 +2128,23 @@ const __gwap_m4_service_worker = (() => {
 
     const onAlarm = (alarm) => {
       if (alarm?.name !== SW_HEARTBEAT_ALARM_NAME) return;
+      if (maybeApplyPendingUpdate()) return;
+      const healMode = policy.globalEnabled ? 'disconnected' : 'none';
       if (tabsHydrated) {
         broadcastAlarmPing();
-        void reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+        void reconcileOpenGeminiTabs({ healMode });
         return;
       }
       void (async () => {
         await ready;
-        await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+        if (maybeApplyPendingUpdate()) return;
+        await reconcileOpenGeminiTabs({ healMode: policy.globalEnabled ? 'disconnected' : 'none' });
         broadcastAlarmPing();
       })();
     };
 
     chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
+    chromeApi?.runtime?.onUpdateAvailable?.addListener?.(onUpdateAvailable);
     chromeApi?.runtime?.onStartup?.addListener?.(onStartup);
     chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
@@ -2032,8 +2163,11 @@ const __gwap_m4_service_worker = (() => {
       if (disposed) return;
       disposed = true;
       stopActivePoll();
+      clearPendingUpdateTimer();
+      pendingUpdateVersion = null;
       healingTabIds.clear();
       chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
+      chromeApi?.runtime?.onUpdateAvailable?.removeListener?.(onUpdateAvailable);
       chromeApi?.runtime?.onStartup?.removeListener?.(onStartup);
       chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
       chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
@@ -2050,6 +2184,7 @@ const __gwap_m4_service_worker = (() => {
       reconcileOpenGeminiTabs,
       injectIntoExistingGeminiTabs,
       getPollIntervalMs: () => currentPollIntervalMs,
+      getPendingUpdateVersion: () => pendingUpdateVersion,
       dispose,
     };
   }
@@ -2058,8 +2193,8 @@ const __gwap_m4_service_worker = (() => {
     initBackgroundServiceWorker();
   }
 
-  return Object.freeze({ SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker });
+  return Object.freeze({ SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker });
 })();
 
-const { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker } = __gwap_m4_service_worker;
-export { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, initBackgroundServiceWorker };
+const { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker } = __gwap_m4_service_worker;
+export { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker };

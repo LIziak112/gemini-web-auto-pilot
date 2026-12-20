@@ -252,6 +252,10 @@ body {
   border: 1px solid var(--border);
 }
 
+.tab-row[data-focused-tab="true"] {
+  border-color: var(--accent);
+}
+
 .tab-meta {
   display: flex;
   flex-direction: column;

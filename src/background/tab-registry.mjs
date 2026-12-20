@@ -36,6 +36,7 @@ function createEmptyEntry(tabId, now, meta = {}) {
     title: typeof meta.title === 'string' ? meta.title : '',
     routePath: inferredPath,
     discarded: meta.discarded === true,
+    frozen: meta.frozen === true,
     loading: meta.loading === true,
     mainApprovedCount:
       typeof meta.approvedCount === 'number' && Number.isFinite(meta.approvedCount)
@@ -69,6 +70,7 @@ function createEmptyEntry(tabId, now, meta = {}) {
     isHidden: typeof meta.isHidden === 'boolean' ? meta.isHidden : null,
     lastDomMutationAt: typeof meta.lastDomMutationAt === 'number' ? meta.lastDomMutationAt : now,
     lastActivityAt: typeof meta.lastActivityAt === 'number' ? meta.lastActivityAt : now,
+    lastBusyActivityAt: typeof meta.lastBusyActivityAt === 'number' ? meta.lastBusyActivityAt : 0,
     connectedAt: typeof meta.connectedAt === 'number' ? meta.connectedAt : now,
     lastSeenAt: typeof meta.lastSeenAt === 'number' ? meta.lastSeenAt : now,
     pendingSyncOverride: false,
@@ -211,6 +213,11 @@ export class TabRegistry {
           existing.discarded = nextDiscarded;
           changed = true;
         }
+        const nextFrozen = tab.frozen === true;
+        if (existing.frozen !== nextFrozen) {
+          existing.frozen = nextFrozen;
+          changed = true;
+        }
         const nextLoading = tab.status === 'loading';
         if (existing.loading !== nextLoading) {
           existing.loading = nextLoading;
@@ -227,6 +234,7 @@ export class TabRegistry {
         title: typeof tab.title === 'string' ? tab.title : '',
         routePath: routeCandidate,
         discarded: tab.discarded === true,
+        frozen: tab.frozen === true,
         loading: tab.status === 'loading',
       });
       this.tabs.set(tab.id, created);
@@ -243,6 +251,7 @@ export class TabRegistry {
     if (existing) {
       existing.port = port;
       existing.discarded = false;
+      existing.frozen = false;
       existing.loading = false;
       if (typeof meta.url === 'string' && meta.url.length > 0) existing.url = meta.url;
       if (typeof meta.title === 'string' && meta.title.length > 0) existing.title = meta.title;
@@ -254,6 +263,7 @@ export class TabRegistry {
     const entry = createEmptyEntry(tabId, now, meta);
     entry.port = port;
     entry.discarded = false;
+    entry.frozen = false;
     entry.loading = false;
     this.tabs.set(tabId, entry);
     return entry;
@@ -301,6 +311,7 @@ export class TabRegistry {
       this.tabs.set(tabId, entry);
     }
     entry.discarded = false;
+    entry.frozen = false;
     entry.loading = false;
     if (!entry.subframePorts.has(port)) {
       const subId = entry.nextSubframeSeq++;
@@ -342,17 +353,23 @@ export class TabRegistry {
       sub.sessionId = patch.sessionId;
     }
     const countKey = sub.sessionId || sub.fallbackKey;
+    entry.frozen = false;
     if (typeof patch.approvedCount === 'number' && Number.isFinite(patch.approvedCount)) {
       const nextSubCount = Math.max(0, Math.floor(patch.approvedCount));
       if (nextSubCount !== sub.approvedCount) {
         entry.lastActivityAt = now;
+        if (nextSubCount > sub.approvedCount) entry.lastBusyActivityAt = now;
       }
       sub.approvedCount = nextSubCount;
       entry.subframeCountsBySession.set(countKey, nextSubCount);
     }
     if (typeof patch.isStreamingActive === 'boolean') {
+      const wasSubStreaming = sub.isStreamingActive === true;
       sub.isStreamingActive = patch.isStreamingActive;
-      if (patch.isStreamingActive) entry.lastActivityAt = now;
+      if (patch.isStreamingActive || wasSubStreaming) {
+        entry.lastActivityAt = now;
+        entry.lastBusyActivityAt = now;
+      }
     }
     if (typeof patch.lastDomMutationAt === 'number' && Number.isFinite(patch.lastDomMutationAt)) {
       if (patch.lastDomMutationAt > entry.lastDomMutationAt) {
@@ -411,6 +428,7 @@ export class TabRegistry {
     const prevSessionId = entry.sessionId;
     const prevRoutePath = entry.routePath;
     entry.discarded = false;
+    entry.frozen = false;
     entry.loading = false;
     if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
       entry.sessionId = patch.sessionId;
@@ -441,6 +459,7 @@ export class TabRegistry {
       const nextMainCount = Math.max(0, Math.floor(patch.approvedCount));
       if (nextMainCount !== entry.mainApprovedCount) {
         entry.lastActivityAt = now;
+        if (nextMainCount > entry.mainApprovedCount) entry.lastBusyActivityAt = now;
       }
       entry.mainApprovedCount = nextMainCount;
       this.recomputeApprovedTotal(entry);
@@ -476,8 +495,12 @@ export class TabRegistry {
       entry.tabEnabledOverride = patch.tabEnabledOverride;
     }
     if (typeof patch.isStreamingActive === 'boolean') {
+      const wasMainStreaming = entry.isStreamingActive === true;
       entry.isStreamingActive = patch.isStreamingActive;
-      if (patch.isStreamingActive) entry.lastActivityAt = now;
+      if (patch.isStreamingActive || wasMainStreaming) {
+        entry.lastActivityAt = now;
+        entry.lastBusyActivityAt = now;
+      }
     }
     if (typeof patch.lastDomMutationAt === 'number' && Number.isFinite(patch.lastDomMutationAt)) {
       if (patch.lastDomMutationAt > entry.lastDomMutationAt) {
@@ -520,7 +543,9 @@ export class TabRegistry {
     const entry = this.tabs.get(tabId);
     if (!entry || typeof onFire !== 'function') return false;
 
-    entry.lastActivityAt = this.nowFn();
+    const now = this.nowFn();
+    entry.lastActivityAt = now;
+    entry.lastBusyActivityAt = now;
     const reasonKey = String(reason || 'tick');
     const existingTimerId = entry.timers.get(reasonKey);
     if (existingTimerId !== undefined) {
@@ -577,6 +602,7 @@ export class TabRegistry {
         title: entry.title,
         routePath: entry.routePath,
         discarded: entry.discarded,
+        frozen: entry.frozen === true,
         approvedCount: entry.approvedCount,
         breakerState: entry.breakerState,
         breakerReason: entry.breakerReason,
@@ -585,6 +611,7 @@ export class TabRegistry {
         isHidden: entry.isHidden,
         lastDomMutationAt: entry.lastDomMutationAt,
         lastActivityAt: entry.lastActivityAt,
+        lastBusyActivityAt: entry.lastBusyActivityAt,
         connectedAt: entry.connectedAt,
         lastSeenAt: entry.lastSeenAt,
         pendingTimers: entry.timers.size,

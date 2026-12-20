@@ -1,6 +1,7 @@
 import {
   ACTION_TIERS,
   BREAKER_STATES,
+  CLICKED_AT_ATTR,
   MSG_TYPES,
   computeEffectiveEnabled,
   createTabSessionState,
@@ -44,13 +45,14 @@ export function createContentAutoPilot(env = {}) {
     location = win?.location || globalThis.location,
     timerApi = globalThis,
     initialPolicy,
+    initialTabState,
     onStateChange,
     onContextInvalidated,
   } = env;
 
   const { now: getNow, setTimer, clearTimer } = createTimerDriver(timerApi);
 
-  const tabState = createTabSessionState(location?.pathname || '/app', getNow());
+  const tabState = createTabSessionState(location?.pathname || '/app', getNow(), initialTabState);
   let policy = normalizePolicyConfig(initialPolicy);
   let started = false;
   let contextInvalidated = false;
@@ -445,7 +447,13 @@ export function createContentAutoPilot(env = {}) {
           win,
           onDispatched: () => {
             if (handle !== null) pendingClickTimers.delete(handle);
-            tabState.clickedCooldownMap.set(candidate.button, getNow());
+            const dispatchedAt = getNow();
+            tabState.clickedCooldownMap.set(candidate.button, dispatchedAt);
+            try {
+              candidate.button.setAttribute?.(CLICKED_AT_ATTR, String(dispatchedAt));
+            } catch {
+              // ignore read-only host nodes
+            }
             tabState.approvedCount += 1;
             tabState.lastActionLabel = candidate.label;
             if (candidate.tier === ACTION_TIERS.CONTINUE_STREAM) {

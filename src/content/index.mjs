@@ -13,6 +13,27 @@ import {
 import { createContentAutoPilot } from './engine.mjs';
 import { createInPageHud } from './hud.mjs';
 
+function readHotReloadHandoverState(doc) {
+  const ds = doc?.documentElement?.dataset;
+  if (!ds) return { tabEnabledOverride: null, approvedCount: 0 };
+
+  const rawOverride = ds.gwapTabOverride;
+  const tabEnabledOverride =
+    rawOverride === 'false' ? false : rawOverride === 'true' ? true : null;
+
+  const rawCount = ds.gwapApprovedCount;
+  const parsedCount =
+    typeof rawCount === 'string' && /^\d+$/.test(rawCount)
+      ? Number.parseInt(rawCount, 10)
+      : 0;
+  const approvedCount =
+    Number.isInteger(parsedCount) && parsedCount >= 0 && parsedCount <= 1_000_000
+      ? parsedCount
+      : 0;
+
+  return { tabEnabledOverride, approvedCount };
+}
+
 export function bootContentScript(globalEnv = globalThis) {
   const { window: win, document: doc, chrome, navigator: nav, location } = globalEnv;
   if (!win || !doc || !chrome?.runtime?.id) {
@@ -32,11 +53,26 @@ export function bootContentScript(globalEnv = globalThis) {
     }
   })();
 
+  if (!isTopFrame) {
+    const proto = (location || win.location)?.protocol;
+    if (
+      typeof proto === 'string' &&
+      proto !== 'https:' &&
+      proto !== 'http:' &&
+      proto !== 'about:' &&
+      proto !== 'blob:'
+    ) {
+      return null;
+    }
+  }
+
+  const initialTabState = readHotReloadHandoverState(doc);
   const instanceOwnerToken = generateRuntimeId('owner');
   let engine = null;
   let hud = null;
   let destroyed = false;
   let currentPolicy = normalizePolicyConfig();
+  let pendingPolicyFromEvent = null;
   let lastPathname = location?.pathname || '/app';
 
   const claimMainWorldOwnership = () => {
@@ -45,19 +81,36 @@ export function bootContentScript(globalEnv = globalThis) {
     rootEl.dataset.gwapOwner = instanceOwnerToken;
   };
 
-  const syncMainWorldEnableHint = (active, { releaseOwnership = false } = {}) => {
+  const syncMainWorldEnableHint = (
+    active,
+    { releaseOwnership = false, snapshot = null } = {},
+  ) => {
     const rootEl = doc?.documentElement;
     if (!rootEl?.dataset) return;
+    if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
+      return;
+    }
     if (releaseOwnership) {
-      if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
-        return;
-      }
       delete rootEl.dataset.gwapOwner;
       rootEl.dataset.gwapActive = '0';
       return;
     }
     rootEl.dataset.gwapOwner = instanceOwnerToken;
     rootEl.dataset.gwapActive = active ? '1' : '0';
+    if (snapshot && typeof snapshot === 'object') {
+      if ('tabEnabledOverride' in snapshot) {
+        if (snapshot.tabEnabledOverride === false) {
+          rootEl.dataset.gwapTabOverride = 'false';
+        } else if (snapshot.tabEnabledOverride === true) {
+          rootEl.dataset.gwapTabOverride = 'true';
+        } else {
+          delete rootEl.dataset.gwapTabOverride;
+        }
+      }
+      if (typeof snapshot.approvedCount === 'number' && Number.isFinite(snapshot.approvedCount)) {
+        rootEl.dataset.gwapApprovedCount = String(Math.max(0, Math.floor(snapshot.approvedCount)));
+      }
+    }
   };
 
   // Claim ownership token synchronously on boot without flipping gwapActive='1' before storage hydration,
@@ -65,9 +118,9 @@ export function bootContentScript(globalEnv = globalThis) {
   claimMainWorldOwnership();
 
   const syncHudFromEngine = () => {
-    if (destroyed) return;
-    const snap = engine ? engine.getStateSnapshot() : {};
-    syncMainWorldEnableHint(snap.effectiveEnabled !== false);
+    if (destroyed || !engine) return;
+    const snap = engine.getStateSnapshot();
+    syncMainWorldEnableHint(snap.effectiveEnabled !== false, { snapshot: snap });
     hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
   };
 
@@ -101,7 +154,11 @@ export function bootContentScript(globalEnv = globalThis) {
   const onStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
     currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
-    engine?.updatePolicy(currentPolicy);
+    if (!engine) {
+      pendingPolicyFromEvent = currentPolicy;
+      return;
+    }
+    engine.updatePolicy(currentPolicy);
     syncHudFromEngine();
   };
 
@@ -176,9 +233,10 @@ export function bootContentScript(globalEnv = globalThis) {
       navigator: nav,
       location: location || win.location,
       initialPolicy: currentPolicy,
+      initialTabState,
       onStateChange: (snap) => {
         if (!destroyed) {
-          syncMainWorldEnableHint(snap.effectiveEnabled !== false);
+          syncMainWorldEnableHint(snap.effectiveEnabled !== false, { snapshot: snap });
           hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
         }
       },
@@ -190,7 +248,7 @@ export function bootContentScript(globalEnv = globalThis) {
 
   void (async () => {
     const storedPolicy = await readPolicyStorage(chrome);
-    startWithPolicy(storedPolicy);
+    startWithPolicy(pendingPolicyFromEvent ?? storedPolicy);
   })();
 
   chrome?.storage?.onChanged?.addListener?.(onStorageChanged);

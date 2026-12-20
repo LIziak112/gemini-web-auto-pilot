@@ -1,5 +1,6 @@
 import {
   ACTION_TIERS,
+  CLICKED_AT_ATTR,
   computeEffectiveEnabled,
   normalizePolicyConfig,
 } from './contracts.mjs';
@@ -386,9 +387,21 @@ export function selectBestActions(
   let nextCooldownRemainingMs = 0;
   let earliestCooldownExpiryMs = 0;
   for (const winner of bestByGroup.values()) {
-    if (tabState?.clickedCooldownMap) {
-      const lastClickedAt = tabState.clickedCooldownMap.get(winner.button);
-      if (lastClickedAt !== undefined) {
+    let lastClickedAt = tabState?.clickedCooldownMap?.get(winner.button);
+    if (lastClickedAt === undefined && typeof winner.button?.getAttribute === 'function') {
+      const rawAttr = winner.button.getAttribute(CLICKED_AT_ATTR);
+      if (typeof rawAttr === 'string' && rawAttr.length > 0) {
+        const parsed = Number(rawAttr);
+        if (Number.isFinite(parsed)) {
+          if (parsed <= nowMs) {
+            lastClickedAt = parsed;
+          } else if (parsed - nowMs <= cfg.elementCooldownMs) {
+            lastClickedAt = nowMs;
+          }
+        }
+      }
+    }
+    if (lastClickedAt !== undefined) {
         const elapsed = nowMs - lastClickedAt;
         if (elapsed < cfg.elementCooldownMs) {
           const expiresAt = lastClickedAt + cfg.elementCooldownMs;
@@ -407,7 +420,6 @@ export function selectBestActions(
           }
           continue;
         }
-      }
     }
     results.push(winner);
   }

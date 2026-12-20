@@ -25,6 +25,7 @@ import { TabRegistry } from './tab-registry.mjs';
 
 export const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
 export const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
+export const UPDATE_QUIET_WINDOW_MS = 15_000;
 const ACTIVE_WINDOW_MS = 90_000;
 const COLD_IDLE_WINDOW_MS = 300_000;
 
@@ -71,6 +72,8 @@ export function initBackgroundServiceWorker({
   let currentPollIntervalMs = 0;
   let lastPersistedSignature = '';
   let reconcileInFlight = null;
+  let pendingUpdateVersion = null;
+  let pendingUpdateTimer = null;
   const healingTabIds = new Set();
   const lastDiscardSettingByTab = new Map();
   const lastBadgeByTab = new Map();
@@ -109,6 +112,7 @@ export function initBackgroundServiceWorker({
     let hasWarmTab = false;
 
     for (const entry of registry.tabs.values()) {
+      if (entry.discarded || entry.frozen) continue;
       const hasAnyPort = Boolean(entry.port || entry.subframePorts?.size > 0);
       if (!hasAnyPort) continue;
       if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
@@ -165,6 +169,8 @@ export function initBackgroundServiceWorker({
       const sentAt = getNow();
       for (const entry of registry.tabs.values()) {
         if (
+          !entry.discarded &&
+          !entry.frozen &&
           (entry.port || entry.subframePorts?.size > 0) &&
           entry.isHidden !== false &&
           isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
@@ -196,6 +202,7 @@ export function initBackgroundServiceWorker({
         s.title,
         s.routePath,
         s.discarded,
+        s.frozen,
         s.approvedCount,
         s.breakerState,
         s.breakerReason,
@@ -246,11 +253,71 @@ export function initBackgroundServiceWorker({
     }
   };
 
+  const getRemainingUpdateBusyMs = () => {
+    if (disposed || !policy.globalEnabled) return 0;
+    const now = getNow();
+    let maxWaitMs = 0;
+
+    for (const entry of registry.tabs.values()) {
+      if (entry.discarded || entry.frozen) continue;
+      if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
+      if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
+
+      let subframeStreaming = false;
+      if (entry.subframePorts?.size > 0) {
+        for (const sub of entry.subframePorts.values()) {
+          if (sub.isStreamingActive) {
+            subframeStreaming = true;
+            break;
+          }
+        }
+      }
+
+      if (entry.isStreamingActive || subframeStreaming || entry.timers.size > 0) {
+        maxWaitMs = Math.max(maxWaitMs, UPDATE_QUIET_WINDOW_MS);
+        continue;
+      }
+      if (entry.lastBusyActivityAt > 0) {
+        const elapsed = Math.max(0, now - entry.lastBusyActivityAt);
+        if (elapsed < UPDATE_QUIET_WINDOW_MS) {
+          maxWaitMs = Math.max(maxWaitMs, UPDATE_QUIET_WINDOW_MS - elapsed + 25);
+        }
+      }
+    }
+    return maxWaitMs;
+  };
+
+  const clearPendingUpdateTimer = () => {
+    if (pendingUpdateTimer !== null) {
+      timers.clearTimer(pendingUpdateTimer);
+      pendingUpdateTimer = null;
+    }
+  };
+
+  const maybeApplyPendingUpdate = () => {
+    if (disposed || !pendingUpdateVersion || !hydrated) return false;
+    const remainingBusyMs = getRemainingUpdateBusyMs();
+    if (remainingBusyMs <= 0) {
+      clearPendingUpdateTimer();
+      pendingUpdateVersion = null;
+      void safeAsync(() => chromeApi?.runtime?.reload?.());
+      return true;
+    }
+    clearPendingUpdateTimer();
+    pendingUpdateTimer = timers.setTimer(() => {
+      pendingUpdateTimer = null;
+      maybeApplyPendingUpdate();
+    }, remainingBusyMs);
+    pendingUpdateTimer?.unref?.();
+    return false;
+  };
+
   const refreshAllSideEffects = () => {
     for (const entry of registry.tabs.values()) {
       syncTabSideEffects(entry);
     }
     ensureActivePoll();
+    maybeApplyPendingUpdate();
   };
 
   const injectScriptsIntoTab = async (tabId) => {
@@ -277,7 +344,7 @@ export function initBackgroundServiceWorker({
   const healSingleTab = async (tabId) => {
     if (disposed || healingTabIds.has(tabId)) return;
     const entry = registry.get(tabId);
-    if (!entry || entry.port || entry.discarded || entry.loading) return;
+    if (!entry || entry.port || entry.discarded || entry.frozen || entry.loading) return;
 
     healingTabIds.add(tabId);
     try {
@@ -300,7 +367,7 @@ export function initBackgroundServiceWorker({
       }
 
       const latest = registry.get(tabId);
-      if (!disposed && latest && !latest.port && !latest.discarded && !latest.loading) {
+      if (!disposed && latest && !latest.port && !latest.discarded && !latest.frozen && !latest.loading) {
         await injectScriptsIntoTab(tabId);
       }
     } finally {
@@ -311,7 +378,7 @@ export function initBackgroundServiceWorker({
   const healDisconnectedTabs = (healMode = 'none') => {
     if (disposed || healMode === 'none') return;
     for (const entry of registry.tabs.values()) {
-      if (entry.port || entry.discarded || entry.loading) continue;
+      if (entry.port || entry.discarded || entry.frozen || entry.loading) continue;
       if (healMode === 'orphans') {
         if (entry.sessionId || typeof chromeApi?.scripting?.executeScript !== 'function') {
           continue;
@@ -395,7 +462,7 @@ export function initBackgroundServiceWorker({
     applyOpenTabsReconciliation(openTabs);
     for (let i = 0; i < openTabs.length; i++) {
       const tab = openTabs[i];
-      if (!tab || typeof tab.id !== 'number' || tab.discarded === true) continue;
+      if (!tab || typeof tab.id !== 'number' || tab.discarded === true || tab.frozen === true) continue;
       await injectScriptsIntoTab(tab.id);
     }
   };
@@ -547,6 +614,7 @@ export function initBackgroundServiceWorker({
               }
               syncTabSideEffects(updated);
               ensureActivePoll();
+              maybeApplyPendingUpdate();
               void persistSessionSnapshots();
             }
             break;
@@ -583,6 +651,7 @@ export function initBackgroundServiceWorker({
             syncTabSideEffects(cur);
           }
           ensureActivePoll();
+          maybeApplyPendingUpdate();
           void persistSessionSnapshots();
         }
       };
@@ -676,6 +745,7 @@ export function initBackgroundServiceWorker({
             }
             syncTabSideEffects(updated);
             ensureActivePoll();
+            maybeApplyPendingUpdate();
             void persistSessionSnapshots();
           }
           break;
@@ -705,6 +775,7 @@ export function initBackgroundServiceWorker({
     const onPortDisconnect = () => {
       if (registry.detachPort(tabId, port)) {
         ensureActivePoll();
+        maybeApplyPendingUpdate();
         void persistSessionSnapshots();
       }
     };
@@ -719,6 +790,7 @@ export function initBackgroundServiceWorker({
     lastBadgeByTab.delete(tabId);
     if (registry.removeTab(tabId)) {
       ensureActivePoll();
+      maybeApplyPendingUpdate();
       void persistSessionSnapshots();
     }
   };
@@ -732,9 +804,15 @@ export function initBackgroundServiceWorker({
     if (
       changeInfo?.status === 'complete' ||
       typeof changeInfo?.title === 'string' ||
-      typeof changeInfo?.discarded === 'boolean'
+      typeof changeInfo?.discarded === 'boolean' ||
+      typeof changeInfo?.frozen === 'boolean'
     ) {
-      const healMode = changeInfo?.status === 'complete' ? 'orphans' : 'none';
+      const healMode =
+        changeInfo?.frozen === false
+          ? 'disconnected'
+          : changeInfo?.status === 'complete'
+            ? 'orphans'
+            : 'none';
       void reconcileOpenGeminiTabs({ healMode });
     }
   };
@@ -831,16 +909,26 @@ export function initBackgroundServiceWorker({
     return false;
   };
 
+  const onUpdateAvailable = (details) => {
+    if (disposed) return;
+    pendingUpdateVersion =
+      typeof details?.version === 'string' && details.version.length > 0
+        ? details.version
+        : 'pending';
+    maybeApplyPendingUpdate();
+  };
+
   const broadcastAlarmPing = () => {
     const ts = getNow();
     for (const entry of registry.tabs.values()) {
+      if (entry.discarded || entry.frozen) continue;
       if (entry.port || entry.subframePorts?.size > 0) {
         broadcastToTabPorts(entry, {
           type: MSG_TYPES.PING,
           ts,
           rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
         });
-      } else if (!entry.discarded) {
+      } else if (isEntryEffectiveEnabled(entry, policy.globalEnabled)) {
         void healSingleTab(entry.tabId);
       }
     }
@@ -848,19 +936,23 @@ export function initBackgroundServiceWorker({
 
   const onAlarm = (alarm) => {
     if (alarm?.name !== SW_HEARTBEAT_ALARM_NAME) return;
+    if (maybeApplyPendingUpdate()) return;
+    const healMode = policy.globalEnabled ? 'disconnected' : 'none';
     if (tabsHydrated) {
       broadcastAlarmPing();
-      void reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+      void reconcileOpenGeminiTabs({ healMode });
       return;
     }
     void (async () => {
       await ready;
-      await reconcileOpenGeminiTabs({ healMode: 'disconnected' });
+      if (maybeApplyPendingUpdate()) return;
+      await reconcileOpenGeminiTabs({ healMode: policy.globalEnabled ? 'disconnected' : 'none' });
       broadcastAlarmPing();
     })();
   };
 
   chromeApi?.runtime?.onInstalled?.addListener?.(onInstalled);
+  chromeApi?.runtime?.onUpdateAvailable?.addListener?.(onUpdateAvailable);
   chromeApi?.runtime?.onStartup?.addListener?.(onStartup);
   chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
   chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
@@ -879,8 +971,11 @@ export function initBackgroundServiceWorker({
     if (disposed) return;
     disposed = true;
     stopActivePoll();
+    clearPendingUpdateTimer();
+    pendingUpdateVersion = null;
     healingTabIds.clear();
     chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
+    chromeApi?.runtime?.onUpdateAvailable?.removeListener?.(onUpdateAvailable);
     chromeApi?.runtime?.onStartup?.removeListener?.(onStartup);
     chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
@@ -897,6 +992,7 @@ export function initBackgroundServiceWorker({
     reconcileOpenGeminiTabs,
     injectIntoExistingGeminiTabs,
     getPollIntervalMs: () => currentPollIntervalMs,
+    getPendingUpdateVersion: () => pendingUpdateVersion,
     dispose,
   };
 }

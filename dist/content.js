@@ -11,6 +11,7 @@
     // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
     const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
     const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+    const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
     const ACTION_TIERS = Object.freeze({
       CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -148,11 +149,22 @@
       return tabEnabledOverride !== false;
     }
 
-    function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
+    function createTabSessionState(pathname = '/app', nowMs = Date.now(), initial = {}) {
+      const rawOverride = initial?.tabEnabledOverride;
+      const tabEnabledOverride = typeof rawOverride === 'boolean' ? rawOverride : null;
+      const rawApproved = initial?.approvedCount;
+      const approvedCount =
+        typeof rawApproved === 'number' &&
+        Number.isInteger(rawApproved) &&
+        rawApproved >= 0 &&
+        rawApproved <= 1_000_000
+          ? rawApproved
+          : 0;
+
       return {
         sessionId: generateRuntimeId('gwap'),
         routePath: String(pathname || '/app'),
-        tabEnabledOverride: null,
+        tabEnabledOverride,
         initialHistoricalNodes: new WeakSet(),
         clickedCooldownMap: new WeakMap(),
         settlingFirstSeenMap: new WeakMap(),
@@ -161,7 +173,7 @@
         isStreamingActive: false,
         hasLiveSessionActivity: false,
         consecutiveContinues: 0,
-        approvedCount: 0,
+        approvedCount,
         subframeApprovedCount: 0,
         lastActionLabel: '',
         lastResponseFingerprint: '',
@@ -174,7 +186,7 @@
       };
     }
 
-    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
+    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
   })();
 
   // --- src/shared/chrome-bridge.mjs ---
@@ -1282,7 +1294,7 @@
 
   // --- src/shared/matcher.mjs ---
   const __gwap_m4_matcher = (() => {
-    const { ACTION_TIERS, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
+    const { ACTION_TIERS, CLICKED_AT_ATTR, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
     const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __gwap_m3_rules;
     const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isCandidateTemporarilySettling, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
 
@@ -1637,9 +1649,21 @@
       let nextCooldownRemainingMs = 0;
       let earliestCooldownExpiryMs = 0;
       for (const winner of bestByGroup.values()) {
-        if (tabState?.clickedCooldownMap) {
-          const lastClickedAt = tabState.clickedCooldownMap.get(winner.button);
-          if (lastClickedAt !== undefined) {
+        let lastClickedAt = tabState?.clickedCooldownMap?.get(winner.button);
+        if (lastClickedAt === undefined && typeof winner.button?.getAttribute === 'function') {
+          const rawAttr = winner.button.getAttribute(CLICKED_AT_ATTR);
+          if (typeof rawAttr === 'string' && rawAttr.length > 0) {
+            const parsed = Number(rawAttr);
+            if (Number.isFinite(parsed)) {
+              if (parsed <= nowMs) {
+                lastClickedAt = parsed;
+              } else if (parsed - nowMs <= cfg.elementCooldownMs) {
+                lastClickedAt = nowMs;
+              }
+            }
+          }
+        }
+        if (lastClickedAt !== undefined) {
             const elapsed = nowMs - lastClickedAt;
             if (elapsed < cfg.elementCooldownMs) {
               const expiresAt = lastClickedAt + cfg.elementCooldownMs;
@@ -1658,7 +1682,6 @@
               }
               continue;
             }
-          }
         }
         results.push(winner);
       }
@@ -2926,7 +2949,7 @@
 
   // --- src/content/engine.mjs ---
   const __gwap_m10_engine = (() => {
-    const { ACTION_TIERS, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
+    const { ACTION_TIERS, BREAKER_STATES, CLICKED_AT_ATTR, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
     const { createTimerDriver } = __gwap_m1_chrome_bridge;
     const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
     const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
@@ -2948,13 +2971,14 @@
         location = win?.location || globalThis.location,
         timerApi = globalThis,
         initialPolicy,
+        initialTabState,
         onStateChange,
         onContextInvalidated,
       } = env;
 
       const { now: getNow, setTimer, clearTimer } = createTimerDriver(timerApi);
 
-      const tabState = createTabSessionState(location?.pathname || '/app', getNow());
+      const tabState = createTabSessionState(location?.pathname || '/app', getNow(), initialTabState);
       let policy = normalizePolicyConfig(initialPolicy);
       let started = false;
       let contextInvalidated = false;
@@ -3349,7 +3373,13 @@
               win,
               onDispatched: () => {
                 if (handle !== null) pendingClickTimers.delete(handle);
-                tabState.clickedCooldownMap.set(candidate.button, getNow());
+                const dispatchedAt = getNow();
+                tabState.clickedCooldownMap.set(candidate.button, dispatchedAt);
+                try {
+                  candidate.button.setAttribute?.(CLICKED_AT_ATTR, String(dispatchedAt));
+                } catch {
+                  // ignore read-only host nodes
+                }
                 tabState.approvedCount += 1;
                 tabState.lastActionLabel = candidate.label;
                 if (candidate.tier === ACTION_TIERS.CONTINUE_STREAM) {
@@ -4021,6 +4051,27 @@
     const { createContentAutoPilot } = __gwap_m10_engine;
     const { createInPageHud } = __gwap_m11_hud;
 
+    function readHotReloadHandoverState(doc) {
+      const ds = doc?.documentElement?.dataset;
+      if (!ds) return { tabEnabledOverride: null, approvedCount: 0 };
+
+      const rawOverride = ds.gwapTabOverride;
+      const tabEnabledOverride =
+        rawOverride === 'false' ? false : rawOverride === 'true' ? true : null;
+
+      const rawCount = ds.gwapApprovedCount;
+      const parsedCount =
+        typeof rawCount === 'string' && /^\d+$/.test(rawCount)
+          ? Number.parseInt(rawCount, 10)
+          : 0;
+      const approvedCount =
+        Number.isInteger(parsedCount) && parsedCount >= 0 && parsedCount <= 1_000_000
+          ? parsedCount
+          : 0;
+
+      return { tabEnabledOverride, approvedCount };
+    }
+
     function bootContentScript(globalEnv = globalThis) {
       const { window: win, document: doc, chrome, navigator: nav, location } = globalEnv;
       if (!win || !doc || !chrome?.runtime?.id) {
@@ -4040,11 +4091,26 @@
         }
       })();
 
+      if (!isTopFrame) {
+        const proto = (location || win.location)?.protocol;
+        if (
+          typeof proto === 'string' &&
+          proto !== 'https:' &&
+          proto !== 'http:' &&
+          proto !== 'about:' &&
+          proto !== 'blob:'
+        ) {
+          return null;
+        }
+      }
+
+      const initialTabState = readHotReloadHandoverState(doc);
       const instanceOwnerToken = generateRuntimeId('owner');
       let engine = null;
       let hud = null;
       let destroyed = false;
       let currentPolicy = normalizePolicyConfig();
+      let pendingPolicyFromEvent = null;
       let lastPathname = location?.pathname || '/app';
 
       const claimMainWorldOwnership = () => {
@@ -4053,19 +4119,36 @@
         rootEl.dataset.gwapOwner = instanceOwnerToken;
       };
 
-      const syncMainWorldEnableHint = (active, { releaseOwnership = false } = {}) => {
+      const syncMainWorldEnableHint = (
+        active,
+        { releaseOwnership = false, snapshot = null } = {},
+      ) => {
         const rootEl = doc?.documentElement;
         if (!rootEl?.dataset) return;
+        if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
+          return;
+        }
         if (releaseOwnership) {
-          if (rootEl.dataset.gwapOwner && rootEl.dataset.gwapOwner !== instanceOwnerToken) {
-            return;
-          }
           delete rootEl.dataset.gwapOwner;
           rootEl.dataset.gwapActive = '0';
           return;
         }
         rootEl.dataset.gwapOwner = instanceOwnerToken;
         rootEl.dataset.gwapActive = active ? '1' : '0';
+        if (snapshot && typeof snapshot === 'object') {
+          if ('tabEnabledOverride' in snapshot) {
+            if (snapshot.tabEnabledOverride === false) {
+              rootEl.dataset.gwapTabOverride = 'false';
+            } else if (snapshot.tabEnabledOverride === true) {
+              rootEl.dataset.gwapTabOverride = 'true';
+            } else {
+              delete rootEl.dataset.gwapTabOverride;
+            }
+          }
+          if (typeof snapshot.approvedCount === 'number' && Number.isFinite(snapshot.approvedCount)) {
+            rootEl.dataset.gwapApprovedCount = String(Math.max(0, Math.floor(snapshot.approvedCount)));
+          }
+        }
       };
 
       // Claim ownership token synchronously on boot without flipping gwapActive='1' before storage hydration,
@@ -4073,9 +4156,9 @@
       claimMainWorldOwnership();
 
       const syncHudFromEngine = () => {
-        if (destroyed) return;
-        const snap = engine ? engine.getStateSnapshot() : {};
-        syncMainWorldEnableHint(snap.effectiveEnabled !== false);
+        if (destroyed || !engine) return;
+        const snap = engine.getStateSnapshot();
+        syncMainWorldEnableHint(snap.effectiveEnabled !== false, { snapshot: snap });
         hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
       };
 
@@ -4109,7 +4192,11 @@
       const onStorageChanged = (changes, areaName) => {
         if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
         currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
-        engine?.updatePolicy(currentPolicy);
+        if (!engine) {
+          pendingPolicyFromEvent = currentPolicy;
+          return;
+        }
+        engine.updatePolicy(currentPolicy);
         syncHudFromEngine();
       };
 
@@ -4184,9 +4271,10 @@
           navigator: nav,
           location: location || win.location,
           initialPolicy: currentPolicy,
+          initialTabState,
           onStateChange: (snap) => {
             if (!destroyed) {
-              syncMainWorldEnableHint(snap.effectiveEnabled !== false);
+              syncMainWorldEnableHint(snap.effectiveEnabled !== false, { snapshot: snap });
               hud?.update({ ...snap, showInPageHud: currentPolicy.showInPageHud });
             }
           },
@@ -4198,7 +4286,7 @@
 
       void (async () => {
         const storedPolicy = await readPolicyStorage(chrome);
-        startWithPolicy(storedPolicy);
+        startWithPolicy(pendingPolicyFromEvent ?? storedPolicy);
       })();
 
       chrome?.storage?.onChanged?.addListener?.(onStorageChanged);

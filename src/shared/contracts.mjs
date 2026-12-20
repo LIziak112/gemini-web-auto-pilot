@@ -6,6 +6,7 @@ export const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
 // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
 export const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
 export const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+export const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
 export const ACTION_TIERS = Object.freeze({
   CUSTOM_ALLOW: 'CUSTOM_ALLOW',
@@ -143,11 +144,22 @@ export function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
   return tabEnabledOverride !== false;
 }
 
-export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
+export function createTabSessionState(pathname = '/app', nowMs = Date.now(), initial = {}) {
+  const rawOverride = initial?.tabEnabledOverride;
+  const tabEnabledOverride = typeof rawOverride === 'boolean' ? rawOverride : null;
+  const rawApproved = initial?.approvedCount;
+  const approvedCount =
+    typeof rawApproved === 'number' &&
+    Number.isInteger(rawApproved) &&
+    rawApproved >= 0 &&
+    rawApproved <= 1_000_000
+      ? rawApproved
+      : 0;
+
   return {
     sessionId: generateRuntimeId('gwap'),
     routePath: String(pathname || '/app'),
-    tabEnabledOverride: null,
+    tabEnabledOverride,
     initialHistoricalNodes: new WeakSet(),
     clickedCooldownMap: new WeakMap(),
     settlingFirstSeenMap: new WeakMap(),
@@ -156,7 +168,7 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now()) {
     isStreamingActive: false,
     hasLiveSessionActivity: false,
     consecutiveContinues: 0,
-    approvedCount: 0,
+    approvedCount,
     subframeApprovedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',

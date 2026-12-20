@@ -8,6 +8,7 @@ import {
 } from '../shared/contracts.mjs';
 import {
   createTimerDriver,
+  invokeChromeMethod,
   readPolicyStorage,
   sendRuntimeRpc,
   writePolicyStorage,
@@ -35,6 +36,32 @@ function formatTabDisplayName(tab) {
   return `Tab #${tab.tabId}`;
 }
 
+function parseExplicitTabParam(win) {
+  const search = win?.location?.search;
+  if (typeof search !== 'string' || search.length === 0) return null;
+  try {
+    const raw = new URLSearchParams(search).get('tab');
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFocusedTabId(win, chromeApi) {
+  const explicitId = parseExplicitTabParam(win);
+  if (explicitId !== null) return explicitId;
+  const tabsApi = chromeApi?.tabs;
+  if (!tabsApi || typeof tabsApi.query !== 'function') return null;
+  const activeTabs = await invokeChromeMethod(tabsApi, tabsApi.query, {
+    active: true,
+    currentWindow: true,
+  });
+  const firstId = Array.isArray(activeTabs) ? activeTabs[0]?.id : null;
+  return typeof firstId === 'number' && Number.isFinite(firstId) ? firstId : null;
+}
+
 export function initPopup(env = globalThis) {
   const doc = env.document || globalThis.document;
   const win = env.window || globalThis.window;
@@ -55,6 +82,7 @@ export function initPopup(env = globalThis) {
 
   let policy = normalizePolicyConfig();
   let lastTabs = [];
+  let focusedTabId = parseExplicitTabParam(win);
   let customLabelsDebounceTimer = null;
 
   const syncForm = () => {
@@ -94,6 +122,13 @@ export function initPopup(env = globalThis) {
     await refreshTabs();
   };
 
+  const orderTabsForDisplay = (tabs) => {
+    if (!Array.isArray(tabs) || focusedTabId === null) return tabs;
+    const idx = tabs.findIndex((t) => t && t.tabId === focusedTabId);
+    if (idx <= 0) return tabs;
+    return [tabs[idx], ...tabs.slice(0, idx), ...tabs.slice(idx + 1)];
+  };
+
   const renderTabs = (tabs = []) => {
     lastTabs = Array.isArray(tabs) ? tabs : [];
     if (!tabsListEl) return;
@@ -107,10 +142,12 @@ export function initPopup(env = globalThis) {
       return;
     }
 
-    for (let i = 0; i < lastTabs.length; i++) {
-      const tab = lastTabs[i];
+    const orderedTabs = orderTabsForDisplay(lastTabs);
+    for (let i = 0; i < orderedTabs.length; i++) {
+      const tab = orderedTabs[i];
       if (!tab || typeof tab.tabId !== 'number') continue;
 
+      const isFocused = focusedTabId !== null && tab.tabId === focusedTabId;
       const tripped = Boolean(tab.breakerState && tab.breakerState !== BREAKER_STATES.CLOSED);
       const effectiveEnabled = isEffectiveEnabled(tab, policy.globalEnabled);
       const approvedCount = Number.isFinite(Number(tab.approvedCount))
@@ -121,6 +158,9 @@ export function initPopup(env = globalThis) {
       row.className = 'tab-row';
       row.setAttribute?.('role', 'listitem');
       row.setAttribute?.('data-tab-id', String(tab.tabId));
+      if (isFocused) {
+        row.setAttribute?.('data-focused-tab', 'true');
+      }
 
       const meta = doc.createElement('div');
       meta.className = 'tab-meta';
@@ -149,15 +189,19 @@ export function initPopup(env = globalThis) {
       title.appendChild(nameSpan);
       title.appendChild(badge);
 
+      const subParts = [`已放行 ${approvedCount}`];
+      if (isFocused) {
+        subParts.push('当前标签页');
+      }
+      if (tripped && tab.breakerReason) {
+        subParts.push(tab.breakerReason);
+      } else if (tab.discarded === true || tab.frozen === true) {
+        subParts.push('标签页休眠中');
+      }
+
       const sub = doc.createElement('div');
       sub.className = 'tab-sub';
-      if (tripped && tab.breakerReason) {
-        sub.textContent = `已放行 ${approvedCount} · ${tab.breakerReason}`;
-      } else if (tab.discarded === true) {
-        sub.textContent = `已放行 ${approvedCount} · 标签页休眠中`;
-      } else {
-        sub.textContent = `已放行 ${approvedCount}`;
-      }
+      sub.textContent = subParts.join(' · ');
 
       meta.appendChild(title);
       meta.appendChild(sub);
@@ -271,7 +315,14 @@ export function initPopup(env = globalThis) {
   win?.addEventListener?.('pagehide', dispose);
 
   const ready = (async () => {
-    policy = await readPolicyStorage(chromeApi);
+    const [storedPolicy, resolvedFocusId] = await Promise.all([
+      readPolicyStorage(chromeApi),
+      resolveFocusedTabId(win, chromeApi),
+    ]);
+    policy = storedPolicy;
+    if (resolvedFocusId !== null) {
+      focusedTabId = resolvedFocusId;
+    }
     syncForm();
     await refreshTabs();
   })();
@@ -283,6 +334,7 @@ export function initPopup(env = globalThis) {
     dispose,
     getPolicy: () => ({ ...policy }),
     getTabs: () => lastTabs.slice(),
+    getFocusedTabId: () => focusedTabId,
   };
 }
 
