@@ -438,7 +438,7 @@ export function isElementVisibleAndEnabled(btn) {
     const isFlatTreeVisible = btn.checkVisibility({
       checkOpacity: !isHiddenTab,
       checkVisibilityCSS: true,
-      contentVisibilityAuto: !isHiddenTab,
+      contentVisibilityAuto: false,
     });
     if (!isFlatTreeVisible) return false;
   }

@@ -190,7 +190,8 @@ test('Interrogate Regression 9-13: SW restart auto-reconnect, frozen background 
   assert.equal(tabBg.engine.getStateSnapshot().consecutiveContinues, 0);
   assert.equal(tabBg.engine.getStateSnapshot().breakerState, 'CLOSED');
 
-  // #13: Foreground tab queues 180ms click, then user immediately pauses tab (`setTabOverride(false)`) at +50ms -> click is cancelled!
+  // #13: Foreground tab configured with clickDelayMs=180 queues click, then user pauses tab at +50ms -> click is cancelled!
+  tabFg.engine.updatePolicy({ clickDelayMs: 180 });
   let fgClicks = 0;
   const fgCard = createMaterialCard(tabFg.doc, {
     title: 'MCP Permission',

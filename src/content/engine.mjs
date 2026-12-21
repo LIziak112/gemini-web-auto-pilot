@@ -62,11 +62,10 @@ export function createContentAutoPilot(env = {}) {
   let hasPendingDeferredScan = false;
   let hasUnscannedMutation = false;
   let needsHistoricalCapture = false;
-  let lastHiddenScheduleSentAt = -Infinity;
-  let hasArmedHiddenMutationTick = false;
   let lastEmittedSignature = '';
   let postWakeMicrotaskInFlight = false;
   const pendingClickTimers = new Set();
+  const inFlightClickByButton = new Map();
 
   function schedulePostWakeMicrotaskScan() {
     if (postWakeMicrotaskInFlight || doc?.hidden !== true) return;
@@ -85,13 +84,13 @@ export function createContentAutoPilot(env = {}) {
         postWakeMicrotaskInFlight = false;
         return;
       }
+      if (hop < 6) {
+        enqueue(stepCheck);
+        return;
+      }
+      postWakeMicrotaskInFlight = false;
       if (hasUnscannedMutation) {
         scanNow();
-      }
-      if (hop < 6 && started && !contextInvalidated && doc?.hidden === true) {
-        enqueue(stepCheck);
-      } else {
-        postWakeMicrotaskInFlight = false;
       }
     };
     enqueue(stepCheck);
@@ -111,6 +110,17 @@ export function createContentAutoPilot(env = {}) {
     );
   }
 
+  function cancelInFlightClickForButton(btn) {
+    const handle = inFlightClickByButton.get(btn);
+    if (handle !== undefined) {
+      inFlightClickByButton.delete(btn);
+      if (handle !== null) {
+        clearTimer(handle);
+        pendingClickTimers.delete(handle);
+      }
+    }
+  }
+
   function cancelPendingActionTimers() {
     clearTimer(debounceTimer);
     debounceTimer = null;
@@ -118,11 +128,11 @@ export function createContentAutoPilot(env = {}) {
     deferTimer = null;
     hasPendingDeferredScan = false;
     hasUnscannedMutation = false;
-    hasArmedHiddenMutationTick = false;
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
     }
     pendingClickTimers.clear();
+    inFlightClickByButton.clear();
   }
 
   function getStateSnapshot() {
@@ -180,13 +190,7 @@ export function createContentAutoPilot(env = {}) {
     clearTimer,
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
-      if (msg.type === MSG_TYPES.WAKE_TICK) {
-        if (msg.reason === 'hidden_mutation') {
-          hasArmedHiddenMutationTick = false;
-        }
-        pulseHiddenRaf();
-        scanNow();
-      } else if (msg.type === MSG_TYPES.PING) {
+      if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
         pulseHiddenRaf();
         scanNow();
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
@@ -231,6 +235,9 @@ export function createContentAutoPilot(env = {}) {
     onStopIndicatorRemoved: () => {
       hasUnscannedMutation = true;
       scheduleDebouncedScan();
+    },
+    onTextOnlyActivity: () => {
+      tabState.lastDomMutationAt = getNow();
     },
     onContentMutation: () => {
       tabState.lastDomMutationAt = getNow();
@@ -312,22 +319,6 @@ export function createContentAutoPilot(env = {}) {
 
   function scheduleDebouncedScan() {
     if (!started || !isEffectiveEnabled()) return;
-
-    const now = getNow();
-    if (
-      doc?.hidden === true &&
-      (!hasArmedHiddenMutationTick || now - lastHiddenScheduleSentAt >= DEBOUNCE_MS)
-    ) {
-      lastHiddenScheduleSentAt = now;
-      hasArmedHiddenMutationTick = true;
-      transport.send({
-        type: MSG_TYPES.SCHEDULE_TICK,
-        delayMs: DEBOUNCE_MS,
-        sessionId: tabState.sessionId,
-        reason: 'hidden_mutation',
-      });
-    }
-
     if (debounceTimer !== null) return;
     debounceTimer = setTimer(() => {
       debounceTimer = null;
@@ -354,6 +345,7 @@ export function createContentAutoPilot(env = {}) {
   }
 
   function scanNow() {
+    hasUnscannedMutation = false;
     if (doc?.hidden === true) {
       clearTimer(debounceTimer);
       debounceTimer = null;
@@ -390,8 +382,6 @@ export function createContentAutoPilot(env = {}) {
     }
 
     tabState.isStreamingActive = pageSnapshot.isStreaming;
-    if (pageSnapshot.isStreaming) {
-    }
 
     const nowMs = getNow();
     const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
@@ -408,6 +398,7 @@ export function createContentAutoPilot(env = {}) {
     }
 
     const hadBlockingModalAtStart = Boolean(pageSnapshot.blockingModal);
+    const isHiddenTab = doc?.hidden === true;
     let executed = 0;
     let deferred = 0;
     let tripped = false;
@@ -418,6 +409,14 @@ export function createContentAutoPilot(env = {}) {
       }
 
       const candidate = actions[i];
+      if (inFlightClickByButton.has(candidate.button)) {
+        if (!isHiddenTab) {
+          continue;
+        }
+        // Tab switched to hidden while a foreground delay timer was still pending (and now throttled)
+        cancelInFlightClickForButton(candidate.button);
+      }
+
       const evalResult = evaluateCandidateWithBreaker({
         root,
         candidate,
@@ -445,20 +444,19 @@ export function createContentAutoPilot(env = {}) {
 
       if (evalResult.decision === 'EXECUTE_NOW') {
         tabState.isStreamingActive = false;
-          const clickedAt = getNow();
-        tabState.clickedCooldownMap.set(candidate.button, clickedAt);
-            executed += 1;
+        executed += 1;
 
-        const isHiddenTab = doc?.hidden === true;
+        const effectiveDelay = isHiddenTab ? 0 : policy.clickDelayMs;
         const candidateInsideModal = Boolean(
           findAncestorAcrossShadow(candidate.button, isBlockingModalElement),
         );
         let handle = null;
+        let dispatchedSync = false;
         handle = dispatchHumanClickSequence(candidate.clickTarget, candidate.button, {
-          delayMs: isHiddenTab ? 0 : policy.clickDelayMs,
-          syncWhenZero: isHiddenTab,
+          delayMs: effectiveDelay,
+          syncWhenZero: true,
           shouldAbort: () => {
-            if (handle !== null) pendingClickTimers.delete(handle);
+            cancelInFlightClickForButton(candidate.button);
             if (!started || !isEffectiveEnabled()) return true;
             if (tabState.breakerState !== BREAKER_STATES.CLOSED) return true;
             if (extractCleanButtonLabel(candidate.button) !== candidate.label) return true;
@@ -470,7 +468,8 @@ export function createContentAutoPilot(env = {}) {
           timerApi,
           win,
           onDispatched: () => {
-            if (handle !== null) pendingClickTimers.delete(handle);
+            dispatchedSync = true;
+            cancelInFlightClickForButton(candidate.button);
             const dispatchedAt = getNow();
             tabState.clickedCooldownMap.set(candidate.button, dispatchedAt);
             try {
@@ -491,8 +490,9 @@ export function createContentAutoPilot(env = {}) {
             emitState({ force: true });
           },
         });
-        if (handle !== null) {
+        if (!dispatchedSync && handle !== null) {
           pendingClickTimers.add(handle);
+          inFlightClickByButton.set(candidate.button, handle);
         }
 
         if (candidate.tier !== ACTION_TIERS.CONTINUE_STREAM && actions.length > 1) {
@@ -607,8 +607,8 @@ export function createContentAutoPilot(env = {}) {
     } else {
       emitState({ force: true });
     }
-    if (doc?.hidden !== true && isEffectiveEnabled()) {
-        scanNow();
+    if (isEffectiveEnabled()) {
+      scanNow();
     }
   }
 

@@ -454,29 +454,29 @@ test('v0.2.6 [Repro-4]: Hidden tab under 60s throttled setTimeout never drops tr
   main.appendChild(card);
   emitMutations([{ type: 'childList', target: main, addedNodes: [card], removedNodes: [] }]);
 
-  const ticksAfterShell = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
-  assert.equal(ticksAfterShell, 1);
+  assert.equal(outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length, 0);
 
-  // t = 10_050ms: Consumed hidden_mutation WAKE_TICK fires early BEFORE button is inserted
+  // t = 10_050ms: Periodic WAKE_TICK fires early BEFORE button is inserted
   nowMs = 10_050;
   for (const fn of inboundOnPort) {
-    fn({ type: MSG_TYPES.WAKE_TICK, reason: 'hidden_mutation', sentAt: nowMs });
+    fn({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
   }
-  outbound.length = 0;
 
-  // t = 10_080ms (< 120ms since 10_000ms!): <button><span>允许</span></button> mounts while setTimeout is frozen!
+  // t = 10_080ms: <button>允许</button> mounts while setTimeout is frozen; next steady WAKE_TICK clicks it cleanly
   nowMs = 10_080;
+  let btnClicks = 0;
   const btn = doc.createElement('button');
   btn.textContent = '允许';
+  btn.click = () => { btnClicks += 1; };
   card.appendChild(btn);
   emitMutations([{ type: 'childList', target: card, addedNodes: [btn], removedNodes: [] }]);
+  assert.equal(outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length, 0);
 
-  const ticksAfterBtn = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
-  assert.equal(
-    ticksAfterBtn,
-    1,
-    'Mutation arriving <120ms after an early scanNow() MUST emit a fresh SCHEDULE_TICK instead of waiting 60s on throttled setTimeout',
-  );
+  nowMs = 11_550;
+  for (const fn of inboundOnPort) {
+    fn({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
+  }
+  assert.equal(btnClicks, 1, 'Steady SW WAKE_TICK clicks late-mounted button under frozen setTimeout with 0 SCHEDULE_TICK spam');
 
   engine.stop();
 });
@@ -782,7 +782,7 @@ test('v0.2.7 [First-Principles Perf & Coalescing]: 120ms SCHEDULE_TICK coalescin
       engine.scanNow();
     }
     const burstScheduleTicks = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
-    assert.equal(burstScheduleTicks, 1, '10 mutations within 100ms must coalesce to 1 hidden_mutation SCHEDULE_TICK');
+    assert.equal(burstScheduleTicks, 0, 'Hidden mutations emit 0 SCHEDULE_TICK IPC messages under steady SW heartbeat');
     engine.stop();
   }
 

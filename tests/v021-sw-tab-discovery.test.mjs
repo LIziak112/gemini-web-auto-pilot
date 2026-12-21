@@ -434,12 +434,12 @@ test('v0.2.1 [Repro-4]: Isolated-world visibilitychange & pageshow sync isHidden
 
   await new Promise((r) => setTimeout(r, 15));
 
-  // Tab 301 started visible (isHidden === false) with 0 scheduled timers -> SW must NOT spin useless 1.5s interval!
+  // Tab 301 connected -> SW maintains steady 1.5s heartbeat so stale isHidden=false never starves wakeups
   assert.equal(sw.registry.get(301)?.isHidden, false);
   assert.equal(
     sw.getPollIntervalMs(),
-    0,
-    'Foreground visible idle tab (isHidden === false) must not keep a useless 1.5s SW setInterval spinning',
+    SW_ACTIVE_POLL_INTERVAL_MS,
+    'Connected active Gemini tab maintains steady 1.5s SW heartbeat',
   );
 
   // User switches away -> doc.hidden becomes true + visibilitychange fires!
@@ -464,7 +464,7 @@ test('v0.2.1 [Repro-4]: Isolated-world visibilitychange & pageshow sync isHidden
 
   assert.equal(contentPorts.length, 2, 'pageshow after bfcache disconnect must reconnect Port');
   assert.equal(sw.registry.get(301)?.isHidden, false);
-  assert.equal(sw.getPollIntervalMs(), 0);
+  assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
 
   booted.teardown();
   sw.dispose();

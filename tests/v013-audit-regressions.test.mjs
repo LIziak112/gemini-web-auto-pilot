@@ -573,7 +573,7 @@ test('v0.1.3 [P1-2, P1-4, P1-5, P1-6, P1-7, P1-8]: Shared observer, excluded typ
   assert.equal(tab.engine.getStateSnapshot().tabEnabledOverride, null, 'Resuming when global is ON resets override to null');
   tab.engine.updatePolicy({ ...DEFAULT_POLICY_CONFIG, globalEnabled: false });
   assert.equal(tab.engine.getStateSnapshot().effectiveEnabled, false, 'Global kill-switch must stop resumed tab');
-  tab.engine.updatePolicy({ ...DEFAULT_POLICY_CONFIG, globalEnabled: true, maxConsecutiveContinues: 5 });
+  tab.engine.updatePolicy({ ...DEFAULT_POLICY_CONFIG, globalEnabled: true, clickDelayMs: 180, maxConsecutiveContinues: 5 });
 
   // P1-7: Foreground 180ms delay aborts if Angular mutates button text in-place from "Always allow" -> "Delete"
   let mutatedClicks = 0;

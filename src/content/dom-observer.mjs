@@ -1,6 +1,7 @@
 import {
   findAncestorAcrossShadow,
   getUpperTag,
+  isButtonCandidateElement,
   isExcludedSubtreeNode,
 } from '../shared/dom-walker.mjs';
 import { isStopOrStreamingElement } from './circuit-breaker.mjs';
@@ -18,6 +19,13 @@ function isExcludedOrHudTarget(node) {
   const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
   if (!el) return false;
   return Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode));
+}
+
+function isInsideButtonCandidate(node) {
+  if (!node) return false;
+  const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+  if (!el) return false;
+  return Boolean(findAncestorAcrossShadow(el, (cur) => isButtonCandidateElement(cur)));
 }
 
 function containsUserQueryElement(node) {
@@ -48,6 +56,7 @@ export function createDomMutationMonitor({
   window: win,
   observedShadowRoots,
   onContentMutation,
+  onTextOnlyActivity,
   onUserPromptSubmitted,
   onStopIndicatorRemoved,
 }) {
@@ -114,7 +123,8 @@ export function createDomMutationMonitor({
 
   function handleMutations(mutations) {
     if (!active) return;
-    let hasContentMutation = false;
+    let hasStructuralMutation = false;
+    let hasTextActivity = false;
     let userSubmittedPrompt = false;
     let stopRemoved = false;
 
@@ -122,6 +132,17 @@ export function createDomMutationMonitor({
       for (let i = 0; i < mutations.length; i++) {
         const m = mutations[i];
         if (!m) continue;
+
+        if (m.type === 'characterData') {
+          if (!isExcludedOrHudTarget(m.target)) {
+            if (isInsideButtonCandidate(m.target)) {
+              hasStructuralMutation = true;
+            } else {
+              hasTextActivity = true;
+            }
+          }
+          continue;
+        }
 
         if (m.type === 'attributes' && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
           stopRemoved = true;
@@ -133,7 +154,7 @@ export function createDomMutationMonitor({
               if (containsStopElement(rem)) {
                 stopRemoved = true;
               } else if (!isExcludedOrHudTarget(m.target)) {
-                hasContentMutation = true;
+                hasStructuralMutation = true;
               }
             }
           }
@@ -148,31 +169,37 @@ export function createDomMutationMonitor({
                 userSubmittedPrompt = true;
               }
               if (!isExcludedOrHudTarget(added)) {
-                hasContentMutation = true;
+                hasStructuralMutation = true;
                 attachShadowObservers(added);
               }
             } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
-              hasContentMutation = true;
+              if (isInsideButtonCandidate(m.target)) {
+                hasStructuralMutation = true;
+              } else {
+                hasTextActivity = true;
+              }
             }
           }
-        } else if (m.target && !isExcludedOrHudTarget(m.target)) {
-          hasContentMutation = true;
+        } else if (!m.removedNodes?.length && m.target && !isExcludedOrHudTarget(m.target)) {
+          hasStructuralMutation = true;
           if (m.target.nodeType === 1 && m.target.shadowRoot) {
             attachShadowObservers(m.target);
           }
         }
       }
     } else {
-      hasContentMutation = true;
+      hasStructuralMutation = true;
     }
 
     if (userSubmittedPrompt) {
       onUserPromptSubmitted?.();
     }
-    if (hasContentMutation || userSubmittedPrompt) {
+    if (hasStructuralMutation || userSubmittedPrompt) {
       onContentMutation?.();
     } else if (stopRemoved) {
       onStopIndicatorRemoved?.();
+    } else if (hasTextActivity) {
+      onTextOnlyActivity?.();
     }
   }
 

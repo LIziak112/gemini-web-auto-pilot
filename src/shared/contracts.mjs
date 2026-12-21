@@ -43,7 +43,7 @@ export const DEFAULT_POLICY_CONFIG = Object.freeze({
   autoClickContinue: true,
   allowQuickYesChips: true,
   showInPageHud: true,
-  clickDelayMs: 180,
+  clickDelayMs: 0,
   settleWindowMs: 1800,
   elementCooldownMs: 2500,
   maxConsecutiveContinues: 12,

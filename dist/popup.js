@@ -45,7 +45,7 @@ const __gwap_m0_contracts = (() => {
     autoClickContinue: true,
     allowQuickYesChips: true,
     showInPageHud: true,
-    clickDelayMs: 180,
+    clickDelayMs: 0,
     settleWindowMs: 1800,
     elementCooldownMs: 2500,
     maxConsecutiveContinues: 12,

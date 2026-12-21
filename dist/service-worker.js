@@ -45,7 +45,7 @@ const __gwap_m0_contracts = (() => {
     autoClickContinue: true,
     allowQuickYesChips: true,
     showInPageHud: true,
-    clickDelayMs: 180,
+    clickDelayMs: 0,
     settleWindowMs: 1800,
     elementCooldownMs: 2500,
     maxConsecutiveContinues: 12,
@@ -1418,7 +1418,6 @@ const __gwap_m4_service_worker = (() => {
         if (!hasAnyPort) continue;
         if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
         if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
-        if (entry.isHidden === false && entry.timers.size === 0) continue;
         return SW_ACTIVE_POLL_INTERVAL_MS;
       }
       return 0;
@@ -1455,7 +1454,6 @@ const __gwap_m4_service_worker = (() => {
             !entry.discarded &&
             !entry.frozen &&
             (entry.port || entry.subframePorts?.size > 0) &&
-            entry.isHidden !== false &&
             isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
             entry.breakerState === BREAKER_STATES.CLOSED
           ) {

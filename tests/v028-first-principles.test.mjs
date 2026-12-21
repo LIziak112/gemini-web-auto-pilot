@@ -392,7 +392,7 @@ test('v0.2.8 [Repro-5]: 10s of hidden-tab streaming prose mutations emit 0 SCHED
     getAttribute: (k) => (k === 'data-test-id' ? 'stop-button' : null),
     isConnected: true,
   };
-  Object.defineProperty(stopBtn, 'shadowRoot', {
+  Object.defineProperty(p0, 'shadowRoot', {
     get() {
       scans += 1;
       return null;

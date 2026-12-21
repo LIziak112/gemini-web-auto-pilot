@@ -116,7 +116,6 @@ export function initBackgroundServiceWorker({
       if (!hasAnyPort) continue;
       if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
       if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
-      if (entry.isHidden === false && entry.timers.size === 0) continue;
       return SW_ACTIVE_POLL_INTERVAL_MS;
     }
     return 0;
@@ -153,7 +152,6 @@ export function initBackgroundServiceWorker({
           !entry.discarded &&
           !entry.frozen &&
           (entry.port || entry.subframePorts?.size > 0) &&
-          entry.isHidden !== false &&
           isEntryEffectiveEnabled(entry, policy.globalEnabled) &&
           entry.breakerState === BREAKER_STATES.CLOSED
         ) {
