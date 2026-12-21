@@ -6,8 +6,8 @@
 
 ### 方式一：解压到固定文件夹加载（推荐，重启电脑不丢失）
 
-1. 下载 Release 中的 **`gemini-web-auto-pilot-v0.2.8.zip`**（或直接 `git clone` 本仓库，仓库已内置预构建好的 `dist/` 与 `icons/`）。
-2. 右键压缩包选择 **解压到 `gemini-web-auto-pilot-v0.2.8\`**（解压后打开该文件夹，应能直接看到顶层的 `manifest.json`）。
+1. 下载 Release 中的 **`gemini-web-auto-pilot-v0.2.9.zip`**（或直接 `git clone` 本仓库，仓库已内置预构建好的 `dist/` 与 `icons/`）。
+2. 右键压缩包选择 **解压到 `gemini-web-auto-pilot-v0.2.9\`**（解压后打开该文件夹，应能直接看到顶层的 `manifest.json`）。
 3. 浏览器打开 `chrome://extensions`（或 `edge://extensions`），开启右上角 **开发者模式（Developer mode）**。
 4. 点击左上角 **加载已解压的扩展程序（Load unpacked）**，直接选中刚才包含 `manifest.json` 的文件夹即可（已打开的 `gemini.google.com` 标签页会自动平滑升级生效，旧实例自动销毁，无需手动刷新）。
 
@@ -22,9 +22,9 @@
 
 在使用本扩展前，建议先打开 Gemini 官方连接器设置页 `https://gemini.google.com/customize/connectors`，将常用连接器的总开关设为 **Always allow（始终允许）**（切勿只在聊天流的单张卡片上点单次允许，否则会退回逐工具弹窗）。配置好官方总开关后，本扩展负责自动处理官方无法跳过的任务确认、自动浏览、Workspace 写操作、Deep Research 与流式续跑确认。
 
-## 核心特性与架构亮点（v0.2.8 第一性原理极简架构 + 单一数据源状态机）
+## 核心特性与架构亮点（v0.2.9 第一性原理极简架构 + 单一数据源状态机）
 
-- **第一性原理减法与单一真实数据源（v0.2.8）**：移除 `storage.session` 镜像表、Web Locks 与手写词法扫描器，由顶层页面 Content Script 唯一持有会话状态，Popup 直接通过 `chrome.tabs.query` + 点对点 `PING` 获取实时状态（即使 MV3 Service Worker 休眠或被终止仍可查看与操控），后台活跃聊天页仅维持低成本 `1.5s` `WAKE_TICK` 稳态心跳，流式吐字与非聊天路由零无效 IPC 唤醒。
+- **第一性原理减法与单一真实数据源（v0.2.9）**：移除 `storage.session` 镜像表与手写词法扫描器，由顶层页面 Content Script 唯一持有会话状态，Popup 直接通过 `chrome.tabs.query` + 点对点 `PING` 获取实时状态（即使 MV3 Service Worker 休眠或被终止仍可查看与操控）；同时完整保留前台切后台在途 `requestAnimationFrame` 迁移抢救（支持 `v2 -> v3` 原地热升级）、活跃会话 `navigator.locks` 防 5 分钟页面冻结锁、扫描期延迟 `ShadowRoot` 自动补绑与 `swInstanceId` 幂等端口自愈。
 - **高内聚模块化与词法闭包隔离打包**：拆解为 `rules`（纯词法策略）、`scan-context`（单遍页面快照）、`dom-observer`（结构/流式变更分离监听）、`keepalive-port`（MV3 传输与 Web Lock 保活）及 `chrome-bridge`（统一存储、原生定时器驱动与 RPC），通过零外部依赖的 Token 级词法依赖图打包器实现模块私有作用域完全隔离。
 - **单遍 DOM 快照与 ~17x 主线程性能提速**：将原先单次 6 遍全树 DFS 遍历合并为单遍零闭包 `collectPageScanSnapshot`，配合流式纯文本吐字旁路与后台空闲 `WAKE_TICK` O(1) 脏世代短路，在 150 轮重负载长对话下主线程耗时降低 **94.1%**（`159.5ms → 9.4ms`）。
 - **更少 Hack、更准边界**：采用原生 Web Animations `getAnimations()` 精准区分后台第 0 帧入场动画与静态 `opacity: 0` / `pointer-events: none` 隐藏陷阱；物理隔离 AI Markdown 聊天正文与工具确认卡片风控；全局关闭下恢复单标签页单条原子指令隔离兄弟标签页；暂停态下 `MAIN` 世界 `rAF` 零包装原生直通。
@@ -45,8 +45,8 @@
 
 ```bash
 npm run build
-npm test           # 91 项契约、CSP、语料等价性与 MV3 生命周期单测
-npm run test:browser # 8 大真实无头 Chromium (--headless=new) 混沌与热重载 E2E
+npm test           # 100 项契约、CSP、语料等价性与 MV3 生命周期单测
+npm run test:browser # 9 大真实无头 Chromium (--headless=new) 混沌与热重载 E2E
 npm run verify     # 一键全量门禁 (Node + Real Chromium)
 npm run fixture:snippet # 输出线上 Gemini DOM 脱敏快照提取片段
 npm run pack
@@ -54,6 +54,6 @@ npm run pack
 
 ## English Quick Start
 
-1. Extract **`gemini-web-auto-pilot-v0.2.8.zip`** to a permanent local folder (where `manifest.json` sits directly inside that folder) or `git clone` this repository (`dist/` and `icons/` are pre-built and included).
+1. Extract **`gemini-web-auto-pilot-v0.2.9.zip`** to a permanent local folder (where `manifest.json` sits directly inside that folder) or `git clone` this repository (`dist/` and `icons/` are pre-built and included).
 2. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, click **Load unpacked**, and select the folder containing `manifest.json` (already-open `gemini.google.com` tabs activate immediately without refreshing).
-3. Run `npm run verify` to execute all 91 Node unit/corpus checks plus 8 real headless Chromium (`--headless=new`) MV3 chaos & hot-reload E2E scenarios, CSP, 3-tab background E2E marathon, adversarial audit regression, MV3 wake/reconciliation, and official `chrome-extensions` compliance checks.
+3. Run `npm run verify` to execute all 100 Node unit/corpus checks plus 9 real headless Chromium (`--headless=new`) MV3 chaos & hot-reload E2E scenarios, CSP, 3-tab background E2E marathon, adversarial audit regression, MV3 wake/reconciliation, and official `chrome-extensions` compliance checks.

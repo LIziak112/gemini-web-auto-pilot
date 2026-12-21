@@ -667,7 +667,7 @@ async function runBrowserSuite() {
         return { badge, subBefore, badgeAfter };
       })()`,
     );
-    assert.equal(deadSwPopupCheck.badge, 'v0.2.8');
+    assert.equal(deadSwPopupCheck.badge, 'v0.2.9');
     assert.ok(
       deadSwPopupCheck.subBefore.includes('已放行 5'),
       `Popup must read live frame-0 approved count without SW or about:blank clobber (got: ${deadSwPopupCheck.subBefore})`,
@@ -677,7 +677,7 @@ async function runBrowserSuite() {
       async () => (await getHudSnapshot()).state === 'paused',
       { label: 'Live Gemini tab HUD paused directly from Popup while SW is dead' },
     );
-    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.8 badge, live count, direct pause)');
+    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.9 badge, live count, direct pause)');
 
     // Scenario 7: Never-focused background tab (background: true, document.hidden === true throughout)
     //   1) Off-viewport 4200px content-visibility:auto card
