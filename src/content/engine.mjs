@@ -569,14 +569,20 @@ export function createContentAutoPilot(env = {}) {
     policy = normalizePolicyConfig(nextPolicy);
     if (!isEffectiveEnabled()) cancelPendingActionTimers();
     emitState({ force: true });
-    if (started && isEffectiveEnabled()) scanNow();
+    if (started && isEffectiveEnabled()) {
+      pulseHiddenRaf();
+      scanNow();
+    }
   }
 
   function setTabOverride(enabledOrNull) {
     tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
     if (!isEffectiveEnabled()) cancelPendingActionTimers();
     emitState({ force: true });
-    if (started && isEffectiveEnabled()) scanNow();
+    if (started && isEffectiveEnabled()) {
+      pulseHiddenRaf();
+      scanNow();
+    }
   }
 
   function cycleApprovalTier() {
@@ -590,7 +596,10 @@ export function createContentAutoPilot(env = {}) {
   function resetBreaker() {
     resetTabBreaker(tabState);
     emitState({ force: true });
-    if (started && isEffectiveEnabled()) scanNow();
+    if (started && isEffectiveEnabled()) {
+      pulseHiddenRaf();
+      scanNow();
+    }
   }
 
   function notifyUserPromptSubmitted() {
@@ -608,9 +617,9 @@ export function createContentAutoPilot(env = {}) {
     emitState({ force: true });
   }
 
-  function notifyVisibilityOrResume({ forceReconnect = false } = {}) {
+  function notifyVisibilityOrResume({ forceReconnect = false, expectedSwId = '' } = {}) {
     if (!started || contextInvalidated) return;
-    const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected();
+    const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected(expectedSwId);
     if (!ok && contextInvalidated) return;
     if (location?.pathname && location.pathname !== tabState.routePath) {
       handleRouteTransition(location.pathname);
@@ -623,8 +632,9 @@ export function createContentAutoPilot(env = {}) {
   function handleRuntimeMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === MSG_TYPES.PING) {
-      if (msg.reconnectPort) transport.reconnect();
-      else transport.ensureConnected();
+      const expectedSwId = typeof msg.swInstanceId === 'string' ? msg.swInstanceId : '';
+      if (msg.reconnectPort && !expectedSwId) transport.reconnect();
+      else transport.ensureConnected(expectedSwId);
       if (started) {
         pulseHiddenRaf();
         scanNow();

@@ -21,6 +21,7 @@ export function createKeepaliveTransport({
   let port = null;
   let connectedAt = 0;
   let lastInboundAckAt = 0;
+  let boundSwId = '';
   let rapidDrops = 0;
   let rotateTimer = null;
   let reconnectTimer = null;
@@ -108,6 +109,7 @@ export function createKeepaliveTransport({
       const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
       if (!nextPort) return;
       port = nextPort;
+      boundSwId = '';
       connectedAt = Number(now()) || 0;
       lastInboundAckAt = connectedAt;
 
@@ -122,7 +124,12 @@ export function createKeepaliveTransport({
       nextPort.onMessage?.addListener?.((msg) => {
         if (!msg || typeof msg !== 'object' || port !== nextPort) return;
         rapidDrops = 0;
+        if (typeof msg.swInstanceId === 'string' && msg.swInstanceId) {
+          boundSwId = msg.swInstanceId;
+        }
         const nowTs = Number(now()) || 0;
+        if (connectedAt > 0 && nowTs < connectedAt) connectedAt = nowTs;
+        if (lastInboundAckAt > 0 && nowTs < lastInboundAckAt) lastInboundAckAt = nowTs;
         if (msg.type === MSG_TYPES.PING && active && !invalidated) {
           const threshold =
             typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
@@ -148,6 +155,7 @@ export function createKeepaliveTransport({
         if (port !== nextPort) return;
         const livedMs = connectedAt > 0 ? Math.max(0, (Number(now()) || 0) - connectedAt) : 0;
         port = null;
+        boundSwId = '';
         connectedAt = 0;
         if (!isContextValid()) {
           markInvalidated();
@@ -191,6 +199,7 @@ export function createKeepaliveTransport({
     if (port) {
       const toClose = port;
       port = null;
+      boundSwId = '';
       connectedAt = 0;
       try {
         toClose.disconnect?.();
@@ -212,12 +221,17 @@ export function createKeepaliveTransport({
     disconnectPort();
   }
 
-  function ensureConnected() {
+  function ensureConnected(expectedSwId = '') {
     if (!isContextValid()) {
       markInvalidated();
       return false;
     }
-    if (!port && active) connect();
+    if (
+      active &&
+      (!port || (typeof expectedSwId === 'string' && expectedSwId.length > 0 && boundSwId !== expectedSwId))
+    ) {
+      connect();
+    }
     return true;
   }
 

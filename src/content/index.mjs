@@ -161,7 +161,11 @@ export function bootContentScript(globalEnv = globalThis) {
   const onRuntimeMessage = (msg, sender, sendResponse) => {
     if (destroyed || !engine) return false;
     if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
-      engine.notifyVisibilityOrResume({ forceReconnect: Boolean(msg.reconnectPort) });
+      const expectedSwId = typeof msg.swInstanceId === 'string' ? msg.swInstanceId : '';
+      engine.notifyVisibilityOrResume({
+        forceReconnect: Boolean(msg.reconnectPort && !expectedSwId),
+        expectedSwId,
+      });
       return false;
     }
     return engine.handleRuntimeMessage(msg, sender, sendResponse);

@@ -55,7 +55,7 @@
 
       const HIDDEN_FRAME_INTERVAL_MS = 32;
       const MAX_WAKE_BATCHES = 4;
-      const VIRTUAL_ID_MIN = 0x40000000;
+      const VIRTUAL_ID_MIN = 0x60000000;
       const VIRTUAL_ID_MAX = 0x7ffffff0;
 
       let nextVirtualId = VIRTUAL_ID_MIN;

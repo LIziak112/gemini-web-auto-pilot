@@ -120,7 +120,11 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
 
       if (node.shadowRoot) {
         if (typeof onShadowRoot === 'function' && (nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
-          onShadowRoot(node.shadowRoot);
+          try {
+            onShadowRoot(node.shadowRoot);
+          } catch {
+            // isolate observer callback errors from DOM scan
+          }
         }
         stackNodes.push(node.shadowRoot);
         stackFlags.push(nextFlags);

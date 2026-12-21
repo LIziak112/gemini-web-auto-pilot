@@ -1285,7 +1285,11 @@
 
           if (node.shadowRoot) {
             if (typeof onShadowRoot === 'function' && (nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
-              onShadowRoot(node.shadowRoot);
+              try {
+                onShadowRoot(node.shadowRoot);
+              } catch {
+                // isolate observer callback errors from DOM scan
+              }
             }
             stackNodes.push(node.shadowRoot);
             stackFlags.push(nextFlags);
@@ -2227,6 +2231,7 @@
       let port = null;
       let connectedAt = 0;
       let lastInboundAckAt = 0;
+      let boundSwId = '';
       let rapidDrops = 0;
       let rotateTimer = null;
       let reconnectTimer = null;
@@ -2314,6 +2319,7 @@
           const nextPort = chrome.runtime.connect({ name: PORT_NAME_KEEPALIVE });
           if (!nextPort) return;
           port = nextPort;
+          boundSwId = '';
           connectedAt = Number(now()) || 0;
           lastInboundAckAt = connectedAt;
 
@@ -2328,7 +2334,12 @@
           nextPort.onMessage?.addListener?.((msg) => {
             if (!msg || typeof msg !== 'object' || port !== nextPort) return;
             rapidDrops = 0;
+            if (typeof msg.swInstanceId === 'string' && msg.swInstanceId) {
+              boundSwId = msg.swInstanceId;
+            }
             const nowTs = Number(now()) || 0;
+            if (connectedAt > 0 && nowTs < connectedAt) connectedAt = nowTs;
+            if (lastInboundAckAt > 0 && nowTs < lastInboundAckAt) lastInboundAckAt = nowTs;
             if (msg.type === MSG_TYPES.PING && active && !invalidated) {
               const threshold =
                 typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
@@ -2354,6 +2365,7 @@
             if (port !== nextPort) return;
             const livedMs = connectedAt > 0 ? Math.max(0, (Number(now()) || 0) - connectedAt) : 0;
             port = null;
+            boundSwId = '';
             connectedAt = 0;
             if (!isContextValid()) {
               markInvalidated();
@@ -2397,6 +2409,7 @@
         if (port) {
           const toClose = port;
           port = null;
+          boundSwId = '';
           connectedAt = 0;
           try {
             toClose.disconnect?.();
@@ -2418,12 +2431,17 @@
         disconnectPort();
       }
 
-      function ensureConnected() {
+      function ensureConnected(expectedSwId = '') {
         if (!isContextValid()) {
           markInvalidated();
           return false;
         }
-        if (!port && active) connect();
+        if (
+          active &&
+          (!port || (typeof expectedSwId === 'string' && expectedSwId.length > 0 && boundSwId !== expectedSwId))
+        ) {
+          connect();
+        }
         return true;
       }
 
@@ -2989,14 +3007,20 @@
         policy = normalizePolicyConfig(nextPolicy);
         if (!isEffectiveEnabled()) cancelPendingActionTimers();
         emitState({ force: true });
-        if (started && isEffectiveEnabled()) scanNow();
+        if (started && isEffectiveEnabled()) {
+          pulseHiddenRaf();
+          scanNow();
+        }
       }
 
       function setTabOverride(enabledOrNull) {
         tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
         if (!isEffectiveEnabled()) cancelPendingActionTimers();
         emitState({ force: true });
-        if (started && isEffectiveEnabled()) scanNow();
+        if (started && isEffectiveEnabled()) {
+          pulseHiddenRaf();
+          scanNow();
+        }
       }
 
       function cycleApprovalTier() {
@@ -3010,7 +3034,10 @@
       function resetBreaker() {
         resetTabBreaker(tabState);
         emitState({ force: true });
-        if (started && isEffectiveEnabled()) scanNow();
+        if (started && isEffectiveEnabled()) {
+          pulseHiddenRaf();
+          scanNow();
+        }
       }
 
       function notifyUserPromptSubmitted() {
@@ -3028,9 +3055,9 @@
         emitState({ force: true });
       }
 
-      function notifyVisibilityOrResume({ forceReconnect = false } = {}) {
+      function notifyVisibilityOrResume({ forceReconnect = false, expectedSwId = '' } = {}) {
         if (!started || contextInvalidated) return;
-        const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected();
+        const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected(expectedSwId);
         if (!ok && contextInvalidated) return;
         if (location?.pathname && location.pathname !== tabState.routePath) {
           handleRouteTransition(location.pathname);
@@ -3043,8 +3070,9 @@
       function handleRuntimeMessage(msg, _sender, sendResponse) {
         if (!msg || typeof msg !== 'object') return false;
         if (msg.type === MSG_TYPES.PING) {
-          if (msg.reconnectPort) transport.reconnect();
-          else transport.ensureConnected();
+          const expectedSwId = typeof msg.swInstanceId === 'string' ? msg.swInstanceId : '';
+          if (msg.reconnectPort && !expectedSwId) transport.reconnect();
+          else transport.ensureConnected(expectedSwId);
           if (started) {
             pulseHiddenRaf();
             scanNow();
@@ -3718,7 +3746,11 @@
       const onRuntimeMessage = (msg, sender, sendResponse) => {
         if (destroyed || !engine) return false;
         if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
-          engine.notifyVisibilityOrResume({ forceReconnect: Boolean(msg.reconnectPort) });
+          const expectedSwId = typeof msg.swInstanceId === 'string' ? msg.swInstanceId : '';
+          engine.notifyVisibilityOrResume({
+            forceReconnect: Boolean(msg.reconnectPort && !expectedSwId),
+            expectedSwId,
+          });
           return false;
         }
         return engine.handleRuntimeMessage(msg, sender, sendResponse);

@@ -586,7 +586,7 @@ const __mod_3 = (() => {
 
 // --- src/background/service-worker.mjs ---
 const __mod_0 = (() => {
-  const { STORAGE_KEY_POLICY, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, extractGeminiPathname, normalizePolicyConfig, normalizeTabOverride } = __mod_1;
+  const { STORAGE_KEY_POLICY, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, BREAKER_STATES, MSG_TYPES, computeEffectiveEnabled, extractGeminiPathname, generateRuntimeId, normalizePolicyConfig, normalizeTabOverride } = __mod_1;
   const { createTimerDriver, invokeChromeMethod, queryGeminiTabs, readStorageKey, safeAsync, safePortPost, sendTabRpc } = __mod_2;
   const { isEligibleChatRoute } = __mod_3;
 
@@ -615,6 +615,7 @@ const __mod_0 = (() => {
     const timers = createTimerDriver(timerApi);
     const getNow = typeof nowFn === 'function' ? nowFn : timers.now;
 
+    const swInstanceId = generateRuntimeId('sw');
     const tabs = new Map();
     let policy = normalizePolicyConfig();
     let disposed = false;
@@ -739,6 +740,7 @@ const __mod_0 = (() => {
               type: MSG_TYPES.WAKE_TICK,
               reason: 'sw_active_poll',
               sentAt,
+              swInstanceId,
             });
           }
         }
@@ -824,7 +826,7 @@ const __mod_0 = (() => {
       const rpcPromise = sendTabRpc(
         chromeApi,
         tabId,
-        { type: MSG_TYPES.PING, ts: getNow(), reconnectPort: true },
+        { type: MSG_TYPES.PING, ts: getNow(), reconnectPort: true, swInstanceId },
         { frameId: 0 },
       );
       let timeoutId = null;
@@ -960,6 +962,7 @@ const __mod_0 = (() => {
 
       if (isSubframe) {
         entry.subframePorts.add(port);
+        safePortPost(port, { type: MSG_TYPES.PONG, ts: getNow(), swInstanceId });
         const subOverride = isEligibleChatRoute(entry.routePath) ? entry.tabEnabledOverride : false;
         if (subOverride !== null) {
           safePortPost(port, { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: subOverride });
@@ -973,7 +976,7 @@ const __mod_0 = (() => {
               void sendTabRpc(chromeApi, tabId, msg, { frameId: 0 });
             }
           } else if (msg.type === MSG_TYPES.PING) {
-            safePortPost(port, { type: MSG_TYPES.PONG, ts: getNow() });
+            safePortPost(port, { type: MSG_TYPES.PONG, ts: getNow(), swInstanceId });
           }
         });
         port.onDisconnect?.addListener?.(() => {
@@ -985,6 +988,7 @@ const __mod_0 = (() => {
 
       lastInjectedAtByTab.delete(tabId);
       entry.port = port;
+      safePortPost(port, { type: MSG_TYPES.PONG, ts: getNow(), swInstanceId });
       syncTabSideEffects(entry);
       ensureActivePoll();
 
@@ -993,7 +997,7 @@ const __mod_0 = (() => {
         if (msg.type === MSG_TYPES.TAB_READY || msg.type === MSG_TYPES.TAB_TELEMETRY) {
           applyTelemetry(entry, msg);
         } else if (msg.type === MSG_TYPES.PING) {
-          safePortPost(entry.port ?? port, { type: MSG_TYPES.PONG, ts: getNow() });
+          safePortPost(entry.port ?? port, { type: MSG_TYPES.PONG, ts: getNow(), swInstanceId });
         }
       });
 
@@ -1140,7 +1144,16 @@ const __mod_0 = (() => {
             type: MSG_TYPES.PING,
             ts,
             rotateIntervalMs: PORT_ROTATE_INTERVAL_MS,
+            swInstanceId,
           });
+        }
+        if (
+          policy.globalEnabled &&
+          isEligibleChatRoute(entry.routePath) &&
+          computeEffectiveEnabled(policy.globalEnabled, entry.tabEnabledOverride) &&
+          typeof chromeApi?.tabs?.sendMessage === 'function'
+        ) {
+          void sendTabRpc(chromeApi, entry.tabId, { type: MSG_TYPES.PING, ts, swInstanceId });
         }
       }
       void reconcileOpenGeminiTabs({ heal: true });
