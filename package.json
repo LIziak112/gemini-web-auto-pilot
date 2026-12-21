@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-auto-pilot",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "description": "Zero-dependency MV3 extension for unattended multi-tab background auto-approval and task continuation on Gemini Web (CN/EN).",
   "type": "module",
   "license": "MIT",

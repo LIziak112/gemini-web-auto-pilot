@@ -899,6 +899,94 @@
       return false;
     }
 
+    function parseCssTimeTokenMs(rawToken) {
+      if (typeof rawToken !== 'string') return 0;
+      const token = rawToken.trim().toLowerCase();
+      if (!token) return 0;
+      const val = Number.parseFloat(token);
+      if (!Number.isFinite(val) || val <= 0) return 0;
+      return token.endsWith('ms') ? val : token.endsWith('s') ? val * 1000 : 0;
+    }
+
+    function hasOpacityTransitionConfig(st) {
+      if (!st || typeof st.transitionDuration !== 'string' || st.transitionDuration.length === 0) {
+        return false;
+      }
+      const durations = st.transitionDuration.split(',');
+      const rawProp = typeof st.transitionProperty === 'string' ? st.transitionProperty.trim() : '';
+      if (!rawProp) {
+        for (let i = 0; i < durations.length; i++) {
+          if (parseCssTimeTokenMs(durations[i]) > 0) return true;
+        }
+        return false;
+      }
+      const props = rawProp.split(',');
+      for (let i = 0; i < props.length; i++) {
+        const prop = props[i].trim().toLowerCase();
+        if (prop !== 'all' && prop !== 'opacity') continue;
+        const durToken = durations[i % durations.length];
+        if (parseCssTimeTokenMs(durToken) > 0) return true;
+      }
+      return false;
+    }
+
+    function isApprovalCardAncestorElement(el) {
+      if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') return false;
+      const testId = String(el.getAttribute('data-test-id') || '').toLowerCase();
+      if (
+        testId === 'confirmation-action-card' ||
+        testId === 'confirmation-card' ||
+        testId.includes('confirmation-action-card') ||
+        testId.includes('tool-confirmation') ||
+        testId.includes('approval-card')
+      ) {
+        return true;
+      }
+      const cardStyle = String(el.getAttribute('data-card-style') || '').toLowerCase();
+      return cardStyle.includes('approval') || cardStyle.includes('confirmation');
+    }
+
+    function isInheritedApprovalCardTransition(btn, win, hasActiveAnimation) {
+      if (!win || typeof win.getComputedStyle !== 'function') return false;
+      if (typeof btn?.getAttribute === 'function' && btn.getAttribute('data-gwap-clicked-at')) {
+        return false;
+      }
+      const approvalCard = findAncestorAcrossShadow(
+        btn,
+        (el) => el !== btn && isApprovalCardAncestorElement(el),
+      );
+      if (!approvalCard) return false;
+
+      // Every ancestor from btn's parent up to approvalCard MUST carry pointer-events:none so that
+      // a button or nested wrapper disabled independently inside a pointer-events:auto card is rejected.
+      let cur = getParentAcrossShadow(btn);
+      if (!cur) return false;
+      let reachedCard = false;
+      let depth = 0;
+      while (cur && depth < 16) {
+        if (cur.nodeType === 1) {
+          const st = win.getComputedStyle(cur);
+          if (!st || st.pointerEvents !== 'none') return false;
+        }
+        if (cur === approvalCard) {
+          reachedCard = true;
+          break;
+        }
+        cur = getParentAcrossShadow(cur);
+        depth += 1;
+      }
+      if (!reachedCard) return false;
+
+      if (hasActiveAnimation) return true;
+
+      const cardStyle = win.getComputedStyle(approvalCard);
+      return Boolean(
+        cardStyle &&
+          Number.parseFloat(cardStyle.opacity ?? '1') === 0 &&
+          hasOpacityTransitionConfig(cardStyle),
+      );
+    }
+
     function isElementVisibleAndEnabled(btn) {
       if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
@@ -933,19 +1021,7 @@
               const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
               if (!animAllowed) return false;
             } else if (!chain.hasCoupledAnimatedFadeNode) {
-              const inAnimatedApprovalCard =
-                chain.hasActiveAnimation &&
-                Boolean(
-                  findAncestorAcrossShadow(
-                    btn,
-                    (el) =>
-                      el !== btn &&
-                      typeof el.getAttribute === 'function' &&
-                      (el.getAttribute('data-test-id') === 'confirmation-action-card' ||
-                        /approval$/i.test(String(el.getAttribute('data-card-style') || ''))),
-                  ),
-                );
-              if (!inAnimatedApprovalCard) {
+              if (!isInheritedApprovalCardTransition(btn, win, chain.hasActiveAnimation)) {
                 return false;
               }
             }
@@ -2736,6 +2812,7 @@
     function createKeepaliveTransport({
       chrome,
       navigator: nav,
+      now = () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now()),
       setTimer,
       clearTimer,
       getReadyPayload,
@@ -2746,6 +2823,28 @@
       let keepaliveDesired = false;
       let invalidated = false;
       let port = null;
+      let portConnectedAt = 0;
+      let lastRawNow = null;
+      let lastPerfNow = null;
+      let monotonicSkewOffset = 0;
+
+      function readPerfNow() {
+        return typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : null;
+      }
+
+      function monoNow() {
+        const raw = Number(now());
+        const safeRaw = Number.isFinite(raw) ? raw : 0;
+        const perf = readPerfNow();
+        if (lastRawNow !== null && safeRaw < lastRawNow) {
+          const perfElapsed =
+            perf !== null && lastPerfNow !== null && perf > lastPerfNow ? perf - lastPerfNow : 0;
+          monotonicSkewOffset += lastRawNow - safeRaw + perfElapsed;
+        }
+        lastRawNow = safeRaw;
+        if (perf !== null) lastPerfNow = perf;
+        return safeRaw + monotonicSkewOffset;
+      }
       let retiringPort = null;
       let retiringPortTimer = null;
       let isConnecting = false;
@@ -2818,10 +2917,28 @@
         }, PORT_RECONNECT_DELAY_MS);
       }
 
-      function handleMessage(msg) {
+      function handleMessage(msg, sourcePort) {
         if (!msg || typeof msg !== 'object') return;
+        const monoTs = monoNow();
+        if (sourcePort && sourcePort !== port) {
+          // Ignore stale buffered PINGs on retiringPort; allow non-PING in-flight commands (e.g. WAKE_TICK) through
+          if (msg.type === MSG_TYPES.PING) return;
+          onInboundMessage?.(msg);
+          return;
+        }
         if (retiringPort) {
           closeRetiringPort();
+        }
+        if (msg.type === MSG_TYPES.PING && active && !invalidated) {
+          const rotateThreshold =
+            typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
+              ? msg.rotateIntervalMs
+              : PORT_ROTATE_INTERVAL_MS;
+          if (keepaliveDesired && portConnectedAt > 0 && monoTs - portConnectedAt >= rotateThreshold) {
+            connect();
+          } else {
+            send({ type: MSG_TYPES.PONG, ts: now() });
+          }
         }
         onInboundMessage?.(msg);
       }
@@ -2840,6 +2957,7 @@
           return true;
         } catch (err) {
           port = null;
+          portConnectedAt = 0;
           if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
             markInvalidated();
           }
@@ -2872,6 +2990,7 @@
             return;
           }
           port = nextPort;
+          portConnectedAt = monoNow();
 
           // Connect-before-retire prevents Mojo IPC CloseMessagePort racing ahead of OpenChannelToExtension
           if (prevPort && prevPort !== nextPort) {
@@ -2880,16 +2999,30 @@
             retiringPortTimer = setTimer(closeRetiringPort, PORT_RETIRING_GRACE_MS);
           }
 
-          port.onMessage?.addListener?.(handleMessage);
+          port.onMessage?.addListener?.((msg) => handleMessage(msg, nextPort));
           port.onDisconnect?.addListener?.(() => {
             if (port === nextPort) {
+              const livedMs = portConnectedAt > 0 ? Math.max(0, monoNow() - portConnectedAt) : 0;
               port = null;
+              portConnectedAt = 0;
               if (!isContextValid()) {
                 markInvalidated();
                 return;
               }
               if (active) {
-                scheduleReconnect();
+                if (livedMs >= 1000 && typeof queueMicrotask === 'function') {
+                  queueMicrotask(() => {
+                    if (!isContextValid()) {
+                      markInvalidated();
+                      return;
+                    }
+                    if (active && !port && reconnectTimer === null) {
+                      connect();
+                    }
+                  });
+                } else {
+                  scheduleReconnect();
+                }
               }
             }
           });
@@ -2903,6 +3036,7 @@
         } catch (err) {
           isConnecting = false;
           port = null;
+          portConnectedAt = 0;
           if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
             markInvalidated();
             return;
@@ -2922,6 +3056,7 @@
         if (port) {
           const toClose = port;
           port = null;
+          portConnectedAt = 0;
           try {
             toClose.disconnect?.();
           } catch {
@@ -3058,8 +3193,44 @@
       let domGeneration = 1;
       let lastScannedGeneration = 0;
       let lastHiddenScheduleSentAt = -Infinity;
+      let hasArmedHiddenMutationTick = false;
       let lastEmittedSignature = '';
+      let postWakeMicrotaskInFlight = false;
+      let postWakeBaselineGen = 0;
       const pendingClickTimers = new Set();
+
+      function schedulePostWakeMicrotaskScan() {
+        if (doc?.hidden !== true) return;
+        postWakeBaselineGen = domGeneration;
+        if (postWakeMicrotaskInFlight) return;
+        const enqueue =
+          typeof win?.queueMicrotask === 'function'
+            ? win.queueMicrotask.bind(win)
+            : typeof globalThis.queueMicrotask === 'function'
+              ? globalThis.queueMicrotask.bind(globalThis)
+              : null;
+        if (!enqueue) return;
+        postWakeMicrotaskInFlight = true;
+        let hop = 0;
+        const stepCheck = () => {
+          hop += 1;
+          if (!started || contextInvalidated || doc?.hidden !== true) {
+            postWakeMicrotaskInFlight = false;
+            return;
+          }
+          if (domGeneration !== postWakeBaselineGen) {
+            postWakeBaselineGen = domGeneration;
+            scanNow();
+            postWakeBaselineGen = domGeneration;
+          }
+          if (hop < 8 && started && !contextInvalidated && doc?.hidden === true) {
+            enqueue(stepCheck);
+          } else {
+            postWakeMicrotaskInFlight = false;
+          }
+        };
+        enqueue(stepCheck);
+      }
 
       function markDirty() {
         domGeneration += 1;
@@ -3097,6 +3268,7 @@
         clearTimer(deferTimer);
         deferTimer = null;
         hasPendingDeferredScan = false;
+        hasArmedHiddenMutationTick = false;
         pendingCooldownExpiresAtMs = 0;
         for (const handle of pendingClickTimers) {
           clearTimer(handle);
@@ -3138,33 +3310,41 @@
         return snap;
       }
 
+      const pulseHiddenRaf = () => {
+        if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
+          const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
+          const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
+          try {
+            doc.dispatchEvent(evt);
+          } catch {
+            // ignore synthetic doc mocks without EventTarget
+          }
+          schedulePostWakeMicrotaskScan();
+        }
+      };
+
       const transport = createKeepaliveTransport({
         chrome,
         navigator: nav,
+        ...(typeof timerApi?.now === 'function' ? { now: getNow } : {}),
         setTimer,
         clearTimer,
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
-          const pulseHiddenRaf = () => {
-            if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
-              const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
-              const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
-              try {
-                doc.dispatchEvent(evt);
-              } catch {
-                // ignore synthetic doc mocks without EventTarget
-              }
-            }
-          };
           if (msg.type === MSG_TYPES.WAKE_TICK) {
+            if (msg.reason === 'hidden_mutation') {
+              hasArmedHiddenMutationTick = false;
+            }
             pulseHiddenRaf();
             if (shouldScanOnWakePulse()) {
               scanNow();
+              postWakeBaselineGen = domGeneration;
             }
           } else if (msg.type === MSG_TYPES.PING) {
             pulseHiddenRaf();
             if (doc?.hidden === true || shouldScanOnWakePulse()) {
               scanNow();
+              postWakeBaselineGen = domGeneration;
             }
           } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
             resetBreaker();
@@ -3298,8 +3478,12 @@
         if (!started || !isEffectiveEnabled()) return;
 
         const now = getNow();
-        if (doc?.hidden === true && now - lastHiddenScheduleSentAt >= DEBOUNCE_MS) {
+        if (
+          doc?.hidden === true &&
+          (!hasArmedHiddenMutationTick || now - lastHiddenScheduleSentAt >= DEBOUNCE_MS)
+        ) {
           lastHiddenScheduleSentAt = now;
+          hasArmedHiddenMutationTick = true;
           transport.send({
             type: MSG_TYPES.SCHEDULE_TICK,
             delayMs: DEBOUNCE_MS,
@@ -3334,6 +3518,10 @@
       }
 
       function scanNow() {
+        if (doc?.hidden === true) {
+          clearTimer(debounceTimer);
+          debounceTimer = null;
+        }
         clearTimer(deferTimer);
         deferTimer = null;
         hasPendingDeferredScan = false;
@@ -3612,8 +3800,11 @@
         if (!msg || typeof msg !== 'object') return false;
         if (msg.type === MSG_TYPES.PING) {
           transport.ensureConnected();
-          if (started && (doc?.hidden === true || shouldScanOnWakePulse())) {
-            scanNow();
+          if (started) {
+            pulseHiddenRaf();
+            if (doc?.hidden === true || shouldScanOnWakePulse()) {
+              scanNow();
+            }
           }
           emitState({ force: true });
           sendResponse?.({ ok: true, telemetry: getStateSnapshot() });

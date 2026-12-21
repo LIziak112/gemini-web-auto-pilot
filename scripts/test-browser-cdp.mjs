@@ -165,6 +165,37 @@ const HOST_PAGES = {
   </script>
 </body>
 </html>`,
+  '/agent/bg-unfocused': `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Unfocused Background Long Chat E2E</title>
+  <style>
+    .spacer { height: 4200px; }
+    .cv-turn { content-visibility: auto; contain-intrinsic-size: 400px; }
+    .fade-pending { opacity: 0; pointer-events: none; transition: opacity 250ms ease; }
+    .fade-active { opacity: 1; pointer-events: auto; }
+    .static-trap { opacity: 0; pointer-events: none; transition-duration: 0s; }
+  </style>
+</head>
+<body>
+  <main id="bg-app-root">
+    <div class="spacer"></div>
+  </main>
+  <script>
+    window.__bgClicks = {};
+    document.getElementById('bg-app-root').addEventListener('click', (e) => {
+      const btn = e.target.closest && e.target.closest('button');
+      if (btn && btn.id) {
+        window.__bgClicks[btn.id] = {
+          count: (window.__bgClicks[btn.id]?.count || 0) + 1,
+          hiddenAtClick: document.hidden,
+        };
+      }
+    }, true);
+  </script>
+</body>
+</html>`,
   '/agent/subframe-card': `<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8" /><title>Subframe Tool Card</title></head>
@@ -594,7 +625,7 @@ async function runBrowserSuite() {
         return { badge, subBefore, badgeAfter };
       })()`,
     );
-    assert.equal(deadSwPopupCheck.badge, 'v0.2.5');
+    assert.equal(deadSwPopupCheck.badge, 'v0.2.6');
     assert.ok(
       deadSwPopupCheck.subBefore.includes('已放行 5'),
       `Popup must read live frame-0 approved count without SW or about:blank clobber (got: ${deadSwPopupCheck.subBefore})`,
@@ -604,9 +635,120 @@ async function runBrowserSuite() {
       async () => (await getHudSnapshot()).state === 'paused',
       { label: 'Live Gemini tab HUD paused directly from Popup while SW is dead' },
     );
-    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.5 badge, live count, direct pause)');
+    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.6 badge, live count, direct pause)');
 
-    console.log('\nALL 6 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
+    // Scenario 7: Never-focused background tab (background: true, document.hidden === true throughout)
+    //   1) Off-viewport 4200px content-visibility:auto card
+    //   2) IntersectionObserver-gated .fade-pending CSS-transition card (0 running WebAnimations)
+    //   3) Multi-frame rAF -> Promise microtask -> rAF async card mount under frozen 60s window.setTimeout
+    //   4) Static opacity:0 (0s transition) trap & destructive card remain strictly blocked
+    const { targetId: bgTargetId } = await browserCdp.send('Target.createTarget', {
+      url: 'https://gemini.google.com/agent/bg-unfocused',
+      background: true,
+    });
+    const { sessionId: bgSession } = await browserCdp.send('Target.attachToTarget', {
+      targetId: bgTargetId,
+      flatten: true,
+    });
+    await browserCdp.send('Page.enable', {}, bgSession);
+    await browserCdp.send('Runtime.enable', {}, bgSession);
+
+    await waitFor(
+      () =>
+        browserCdp.evalInSession(
+          bgSession,
+          `document.hidden === true && document.documentElement.dataset.gwapActive === '1'`,
+        ),
+      { timeoutMs: 6000, label: 'never-focused background tab hydrated while hidden' },
+    );
+
+    await browserCdp.evalInSession(
+      bgSession,
+      `(() => {
+        const root = document.getElementById('bg-app-root');
+
+        // 1. Off-viewport content-visibility: auto card below 4200px fold
+        const cvWrap = document.createElement('div');
+        cvWrap.className = 'cv-turn';
+        cvWrap.innerHTML = '<section id="bg-card-cv" data-card-style="draftApproval" data-test-id="confirmation-action-card"><h3>运行命令</h3><button id="btn-bg-cv" type="button"><span>允许</span></button></section>';
+        root.appendChild(cvWrap);
+
+        // 2. IntersectionObserver-gated CSS transition card (IntersectionObserver never fires while hidden)
+        const ioSec = document.createElement('section');
+        ioSec.id = 'bg-card-io';
+        ioSec.className = 'fade-pending';
+        ioSec.setAttribute('data-card-style', 'draftApproval');
+        ioSec.setAttribute('data-test-id', 'confirmation-action-card');
+        ioSec.innerHTML = '<h3>检查云端目录</h3><button id="btn-bg-io" type="button"><span>允许</span></button>';
+        root.appendChild(ioSec);
+        new IntersectionObserver((entries) => {
+          for (const e of entries) if (e.isIntersecting) ioSec.classList.add('fade-active');
+        }).observe(ioSec);
+
+        // 3. Guardrails: static opacity:0 (0s transition) trap + destructive card
+        const trapSec = document.createElement('section');
+        trapSec.className = 'static-trap';
+        trapSec.setAttribute('data-card-style', 'draftApproval');
+        trapSec.setAttribute('data-test-id', 'confirmation-action-card');
+        trapSec.innerHTML = '<h3>Hidden Trap</h3><button id="btn-bg-trap" class="static-trap" type="button"><span>允许</span></button>';
+        root.appendChild(trapSec);
+
+        const destSec = document.createElement('section');
+        destSec.setAttribute('data-card-style', 'draftApproval');
+        destSec.setAttribute('data-test-id', 'confirmation-action-card');
+        destSec.innerHTML = '<h3>高危操作</h3><p>删除旧临时文件并清空数据</p><button id="btn-bg-destruct" type="button"><span>允许</span></button>';
+        root.appendChild(destSec);
+
+        // 4. Freeze window.setTimeout (simulating >5-min Chrome 60s Intensive Throttling) and queue rAF #1 -> Promise -> rAF #2
+        window.setTimeout = () => 999999;
+        window.requestAnimationFrame(() => {
+          void Promise.resolve().then(() => {
+            window.requestAnimationFrame(() => {
+              const rafSec = document.createElement('section');
+              rafSec.id = 'bg-card-raf';
+              rafSec.setAttribute('data-card-style', 'draftApproval');
+              rafSec.setAttribute('data-test-id', 'confirmation-action-card');
+              rafSec.innerHTML = '<h3>推送分支</h3><button id="btn-bg-raf" type="button"><span>允许</span></button>';
+              root.appendChild(rafSec);
+            });
+          });
+        });
+      })()`,
+    );
+
+    const bgVerify = await waitFor(
+      async () => {
+        const res = await browserCdp.evalInSession(
+          bgSession,
+          `({
+            stillHidden: document.hidden,
+            clicks: window.__bgClicks,
+            hudCount: document.documentElement?.dataset?.gwapApprovedCount || '',
+            hudLabel: document.getElementById('gwap-hud-host')?.shadowRoot?.querySelector('.gwap-label')?.textContent?.trim() || '',
+          })`,
+        );
+        if (
+          res?.clicks?.['btn-bg-cv']?.count === 1 &&
+          res?.clicks?.['btn-bg-io']?.count === 1 &&
+          res?.clicks?.['btn-bg-raf']?.count === 1
+        ) {
+          return res;
+        }
+        return null;
+      },
+      { timeoutMs: 6000, label: 'all 3 unfocused background-tab confirmation cards auto-click under frozen setTimeout' },
+    );
+
+    assert.equal(bgVerify.stillHidden, true, 'Background tab must remain hidden throughout Scenario 7');
+    assert.equal(bgVerify.clicks['btn-bg-cv'].hiddenAtClick, true);
+    assert.equal(bgVerify.clicks['btn-bg-io'].hiddenAtClick, true);
+    assert.equal(bgVerify.clicks['btn-bg-raf'].hiddenAtClick, true);
+    assert.equal(bgVerify.clicks['btn-bg-trap'], undefined, 'Static opacity:0 trap must never click in hidden tab');
+    assert.equal(bgVerify.clicks['btn-bg-destruct'], undefined, 'Destructive card must never click in hidden tab');
+    assert.equal(bgVerify.hudCount, '3');
+    console.log('✔ [Scenario 7] Never-focused background tab auto-clicked off-viewport CV, IO-transition, and async-rAF cards under frozen setTimeout (HUD=3, 0 traps)');
+
+    console.log('\nALL 7 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
   } finally {
     browserCdp?.close();
     try {
@@ -614,7 +756,7 @@ async function runBrowserSuite() {
     } catch {
       // ignore
     }
-    fs.rmSync(profileDir, { recursive: true, force: true });
+    fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 60 });
   }
 }
 

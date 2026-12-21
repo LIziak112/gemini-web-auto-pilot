@@ -252,17 +252,61 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
       },
       true,
     );
+    const MAX_WAKE_BATCHES = 4;
+    const drainHiddenBudget = (budgetRef) => {
+      while (
+        budgetRef.remaining > 0 &&
+        pendingHidden.size > 0 &&
+        doc.hidden === true &&
+        !isExtensionExplicitlyPaused()
+      ) {
+        budgetRef.remaining -= 1;
+        if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
+          origClearTimeout.call(win, hiddenBatchTimer);
+          hiddenBatchTimer = null;
+        }
+        flushHiddenBatch();
+      }
+    };
+
+    const enqueueMicrotask =
+      typeof win?.queueMicrotask === 'function'
+        ? win.queueMicrotask.bind(win)
+        : typeof globalThis.queueMicrotask === 'function'
+          ? globalThis.queueMicrotask.bind(globalThis)
+          : null;
+
+    let wakeMicrotaskInFlight = false;
     doc.addEventListener(
       RAF_WAKE_EVENT,
       () => {
         if (doc.hidden !== true || isExtensionExplicitlyPaused()) return;
-        for (let pass = 0; pass < 4 && pendingHidden.size > 0 && doc.hidden === true; pass++) {
-          if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
-            origClearTimeout.call(win, hiddenBatchTimer);
-            hiddenBatchTimer = null;
+        const budgetRef = { remaining: MAX_WAKE_BATCHES };
+        drainHiddenBudget(budgetRef);
+        if (!enqueueMicrotask || wakeMicrotaskInFlight || budgetRef.remaining <= 0) return;
+        wakeMicrotaskInFlight = true;
+        let hop = 0;
+        const stepMicrotaskDrain = () => {
+          hop += 1;
+          if (doc.hidden !== true || isExtensionExplicitlyPaused() || budgetRef.remaining <= 0) {
+            wakeMicrotaskInFlight = false;
+            return;
           }
-          flushHiddenBatch();
-        }
+          if (pendingHidden.size > 0) {
+            drainHiddenBudget(budgetRef);
+          }
+          if (
+            hop < 6 &&
+            budgetRef.remaining > 0 &&
+            doc.hidden === true &&
+            !isExtensionExplicitlyPaused()
+          ) {
+            enqueueMicrotask(stepMicrotaskDrain);
+          } else {
+            wakeMicrotaskInFlight = false;
+          }
+        };
+        enqueueMicrotask(stepMicrotaskDrain);
       },
       true,
     );

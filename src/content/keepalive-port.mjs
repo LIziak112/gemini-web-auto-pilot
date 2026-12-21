@@ -10,6 +10,7 @@ const PORT_RETIRING_GRACE_MS = 1500;
 export function createKeepaliveTransport({
   chrome,
   navigator: nav,
+  now = () => (typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : Date.now()),
   setTimer,
   clearTimer,
   getReadyPayload,
@@ -20,6 +21,28 @@ export function createKeepaliveTransport({
   let keepaliveDesired = false;
   let invalidated = false;
   let port = null;
+  let portConnectedAt = 0;
+  let lastRawNow = null;
+  let lastPerfNow = null;
+  let monotonicSkewOffset = 0;
+
+  function readPerfNow() {
+    return typeof globalThis.performance?.now === 'function' ? globalThis.performance.now() : null;
+  }
+
+  function monoNow() {
+    const raw = Number(now());
+    const safeRaw = Number.isFinite(raw) ? raw : 0;
+    const perf = readPerfNow();
+    if (lastRawNow !== null && safeRaw < lastRawNow) {
+      const perfElapsed =
+        perf !== null && lastPerfNow !== null && perf > lastPerfNow ? perf - lastPerfNow : 0;
+      monotonicSkewOffset += lastRawNow - safeRaw + perfElapsed;
+    }
+    lastRawNow = safeRaw;
+    if (perf !== null) lastPerfNow = perf;
+    return safeRaw + monotonicSkewOffset;
+  }
   let retiringPort = null;
   let retiringPortTimer = null;
   let isConnecting = false;
@@ -92,10 +115,28 @@ export function createKeepaliveTransport({
     }, PORT_RECONNECT_DELAY_MS);
   }
 
-  function handleMessage(msg) {
+  function handleMessage(msg, sourcePort) {
     if (!msg || typeof msg !== 'object') return;
+    const monoTs = monoNow();
+    if (sourcePort && sourcePort !== port) {
+      // Ignore stale buffered PINGs on retiringPort; allow non-PING in-flight commands (e.g. WAKE_TICK) through
+      if (msg.type === MSG_TYPES.PING) return;
+      onInboundMessage?.(msg);
+      return;
+    }
     if (retiringPort) {
       closeRetiringPort();
+    }
+    if (msg.type === MSG_TYPES.PING && active && !invalidated) {
+      const rotateThreshold =
+        typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
+          ? msg.rotateIntervalMs
+          : PORT_ROTATE_INTERVAL_MS;
+      if (keepaliveDesired && portConnectedAt > 0 && monoTs - portConnectedAt >= rotateThreshold) {
+        connect();
+      } else {
+        send({ type: MSG_TYPES.PONG, ts: now() });
+      }
     }
     onInboundMessage?.(msg);
   }
@@ -114,6 +155,7 @@ export function createKeepaliveTransport({
       return true;
     } catch (err) {
       port = null;
+      portConnectedAt = 0;
       if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
         markInvalidated();
       }
@@ -146,6 +188,7 @@ export function createKeepaliveTransport({
         return;
       }
       port = nextPort;
+      portConnectedAt = monoNow();
 
       // Connect-before-retire prevents Mojo IPC CloseMessagePort racing ahead of OpenChannelToExtension
       if (prevPort && prevPort !== nextPort) {
@@ -154,16 +197,30 @@ export function createKeepaliveTransport({
         retiringPortTimer = setTimer(closeRetiringPort, PORT_RETIRING_GRACE_MS);
       }
 
-      port.onMessage?.addListener?.(handleMessage);
+      port.onMessage?.addListener?.((msg) => handleMessage(msg, nextPort));
       port.onDisconnect?.addListener?.(() => {
         if (port === nextPort) {
+          const livedMs = portConnectedAt > 0 ? Math.max(0, monoNow() - portConnectedAt) : 0;
           port = null;
+          portConnectedAt = 0;
           if (!isContextValid()) {
             markInvalidated();
             return;
           }
           if (active) {
-            scheduleReconnect();
+            if (livedMs >= 1000 && typeof queueMicrotask === 'function') {
+              queueMicrotask(() => {
+                if (!isContextValid()) {
+                  markInvalidated();
+                  return;
+                }
+                if (active && !port && reconnectTimer === null) {
+                  connect();
+                }
+              });
+            } else {
+              scheduleReconnect();
+            }
           }
         }
       });
@@ -177,6 +234,7 @@ export function createKeepaliveTransport({
     } catch (err) {
       isConnecting = false;
       port = null;
+      portConnectedAt = 0;
       if (!isContextValid() || String(err?.message || '').includes('context invalidated')) {
         markInvalidated();
         return;
@@ -196,6 +254,7 @@ export function createKeepaliveTransport({
     if (port) {
       const toClose = port;
       port = null;
+      portConnectedAt = 0;
       try {
         toClose.disconnect?.();
       } catch {

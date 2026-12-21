@@ -65,8 +65,44 @@ export function createContentAutoPilot(env = {}) {
   let domGeneration = 1;
   let lastScannedGeneration = 0;
   let lastHiddenScheduleSentAt = -Infinity;
+  let hasArmedHiddenMutationTick = false;
   let lastEmittedSignature = '';
+  let postWakeMicrotaskInFlight = false;
+  let postWakeBaselineGen = 0;
   const pendingClickTimers = new Set();
+
+  function schedulePostWakeMicrotaskScan() {
+    if (doc?.hidden !== true) return;
+    postWakeBaselineGen = domGeneration;
+    if (postWakeMicrotaskInFlight) return;
+    const enqueue =
+      typeof win?.queueMicrotask === 'function'
+        ? win.queueMicrotask.bind(win)
+        : typeof globalThis.queueMicrotask === 'function'
+          ? globalThis.queueMicrotask.bind(globalThis)
+          : null;
+    if (!enqueue) return;
+    postWakeMicrotaskInFlight = true;
+    let hop = 0;
+    const stepCheck = () => {
+      hop += 1;
+      if (!started || contextInvalidated || doc?.hidden !== true) {
+        postWakeMicrotaskInFlight = false;
+        return;
+      }
+      if (domGeneration !== postWakeBaselineGen) {
+        postWakeBaselineGen = domGeneration;
+        scanNow();
+        postWakeBaselineGen = domGeneration;
+      }
+      if (hop < 8 && started && !contextInvalidated && doc?.hidden === true) {
+        enqueue(stepCheck);
+      } else {
+        postWakeMicrotaskInFlight = false;
+      }
+    };
+    enqueue(stepCheck);
+  }
 
   function markDirty() {
     domGeneration += 1;
@@ -104,6 +140,7 @@ export function createContentAutoPilot(env = {}) {
     clearTimer(deferTimer);
     deferTimer = null;
     hasPendingDeferredScan = false;
+    hasArmedHiddenMutationTick = false;
     pendingCooldownExpiresAtMs = 0;
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
@@ -145,33 +182,41 @@ export function createContentAutoPilot(env = {}) {
     return snap;
   }
 
+  const pulseHiddenRaf = () => {
+    if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
+      const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
+      const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
+      try {
+        doc.dispatchEvent(evt);
+      } catch {
+        // ignore synthetic doc mocks without EventTarget
+      }
+      schedulePostWakeMicrotaskScan();
+    }
+  };
+
   const transport = createKeepaliveTransport({
     chrome,
     navigator: nav,
+    ...(typeof timerApi?.now === 'function' ? { now: getNow } : {}),
     setTimer,
     clearTimer,
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
-      const pulseHiddenRaf = () => {
-        if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
-          const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
-          const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
-          try {
-            doc.dispatchEvent(evt);
-          } catch {
-            // ignore synthetic doc mocks without EventTarget
-          }
-        }
-      };
       if (msg.type === MSG_TYPES.WAKE_TICK) {
+        if (msg.reason === 'hidden_mutation') {
+          hasArmedHiddenMutationTick = false;
+        }
         pulseHiddenRaf();
         if (shouldScanOnWakePulse()) {
           scanNow();
+          postWakeBaselineGen = domGeneration;
         }
       } else if (msg.type === MSG_TYPES.PING) {
         pulseHiddenRaf();
         if (doc?.hidden === true || shouldScanOnWakePulse()) {
           scanNow();
+          postWakeBaselineGen = domGeneration;
         }
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
         resetBreaker();
@@ -305,8 +350,12 @@ export function createContentAutoPilot(env = {}) {
     if (!started || !isEffectiveEnabled()) return;
 
     const now = getNow();
-    if (doc?.hidden === true && now - lastHiddenScheduleSentAt >= DEBOUNCE_MS) {
+    if (
+      doc?.hidden === true &&
+      (!hasArmedHiddenMutationTick || now - lastHiddenScheduleSentAt >= DEBOUNCE_MS)
+    ) {
       lastHiddenScheduleSentAt = now;
+      hasArmedHiddenMutationTick = true;
       transport.send({
         type: MSG_TYPES.SCHEDULE_TICK,
         delayMs: DEBOUNCE_MS,
@@ -341,6 +390,10 @@ export function createContentAutoPilot(env = {}) {
   }
 
   function scanNow() {
+    if (doc?.hidden === true) {
+      clearTimer(debounceTimer);
+      debounceTimer = null;
+    }
     clearTimer(deferTimer);
     deferTimer = null;
     hasPendingDeferredScan = false;
@@ -619,8 +672,11 @@ export function createContentAutoPilot(env = {}) {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === MSG_TYPES.PING) {
       transport.ensureConnected();
-      if (started && (doc?.hidden === true || shouldScanOnWakePulse())) {
-        scanNow();
+      if (started) {
+        pulseHiddenRaf();
+        if (doc?.hidden === true || shouldScanOnWakePulse()) {
+          scanNow();
+        }
       }
       emitState({ force: true });
       sendResponse?.({ ok: true, telemetry: getStateSnapshot() });

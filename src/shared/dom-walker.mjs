@@ -483,6 +483,94 @@ function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) 
   return false;
 }
 
+function parseCssTimeTokenMs(rawToken) {
+  if (typeof rawToken !== 'string') return 0;
+  const token = rawToken.trim().toLowerCase();
+  if (!token) return 0;
+  const val = Number.parseFloat(token);
+  if (!Number.isFinite(val) || val <= 0) return 0;
+  return token.endsWith('ms') ? val : token.endsWith('s') ? val * 1000 : 0;
+}
+
+function hasOpacityTransitionConfig(st) {
+  if (!st || typeof st.transitionDuration !== 'string' || st.transitionDuration.length === 0) {
+    return false;
+  }
+  const durations = st.transitionDuration.split(',');
+  const rawProp = typeof st.transitionProperty === 'string' ? st.transitionProperty.trim() : '';
+  if (!rawProp) {
+    for (let i = 0; i < durations.length; i++) {
+      if (parseCssTimeTokenMs(durations[i]) > 0) return true;
+    }
+    return false;
+  }
+  const props = rawProp.split(',');
+  for (let i = 0; i < props.length; i++) {
+    const prop = props[i].trim().toLowerCase();
+    if (prop !== 'all' && prop !== 'opacity') continue;
+    const durToken = durations[i % durations.length];
+    if (parseCssTimeTokenMs(durToken) > 0) return true;
+  }
+  return false;
+}
+
+function isApprovalCardAncestorElement(el) {
+  if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') return false;
+  const testId = String(el.getAttribute('data-test-id') || '').toLowerCase();
+  if (
+    testId === 'confirmation-action-card' ||
+    testId === 'confirmation-card' ||
+    testId.includes('confirmation-action-card') ||
+    testId.includes('tool-confirmation') ||
+    testId.includes('approval-card')
+  ) {
+    return true;
+  }
+  const cardStyle = String(el.getAttribute('data-card-style') || '').toLowerCase();
+  return cardStyle.includes('approval') || cardStyle.includes('confirmation');
+}
+
+function isInheritedApprovalCardTransition(btn, win, hasActiveAnimation) {
+  if (!win || typeof win.getComputedStyle !== 'function') return false;
+  if (typeof btn?.getAttribute === 'function' && btn.getAttribute('data-gwap-clicked-at')) {
+    return false;
+  }
+  const approvalCard = findAncestorAcrossShadow(
+    btn,
+    (el) => el !== btn && isApprovalCardAncestorElement(el),
+  );
+  if (!approvalCard) return false;
+
+  // Every ancestor from btn's parent up to approvalCard MUST carry pointer-events:none so that
+  // a button or nested wrapper disabled independently inside a pointer-events:auto card is rejected.
+  let cur = getParentAcrossShadow(btn);
+  if (!cur) return false;
+  let reachedCard = false;
+  let depth = 0;
+  while (cur && depth < 16) {
+    if (cur.nodeType === 1) {
+      const st = win.getComputedStyle(cur);
+      if (!st || st.pointerEvents !== 'none') return false;
+    }
+    if (cur === approvalCard) {
+      reachedCard = true;
+      break;
+    }
+    cur = getParentAcrossShadow(cur);
+    depth += 1;
+  }
+  if (!reachedCard) return false;
+
+  if (hasActiveAnimation) return true;
+
+  const cardStyle = win.getComputedStyle(approvalCard);
+  return Boolean(
+    cardStyle &&
+      Number.parseFloat(cardStyle.opacity ?? '1') === 0 &&
+      hasOpacityTransitionConfig(cardStyle),
+  );
+}
+
 export function isElementVisibleAndEnabled(btn) {
   if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
@@ -517,19 +605,7 @@ export function isElementVisibleAndEnabled(btn) {
           const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
           if (!animAllowed) return false;
         } else if (!chain.hasCoupledAnimatedFadeNode) {
-          const inAnimatedApprovalCard =
-            chain.hasActiveAnimation &&
-            Boolean(
-              findAncestorAcrossShadow(
-                btn,
-                (el) =>
-                  el !== btn &&
-                  typeof el.getAttribute === 'function' &&
-                  (el.getAttribute('data-test-id') === 'confirmation-action-card' ||
-                    /approval$/i.test(String(el.getAttribute('data-card-style') || ''))),
-              ),
-            );
-          if (!inAnimatedApprovalCard) {
+          if (!isInheritedApprovalCardTransition(btn, win, chain.hasActiveAnimation)) {
             return false;
           }
         }

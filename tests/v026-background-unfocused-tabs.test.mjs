@@ -485,10 +485,10 @@ test('v0.2.6 [Repro-4]: Hidden tab under 60s throttled setTimeout never drops tr
   const ticksAfterShell = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
   assert.equal(ticksAfterShell, 1);
 
-  // t = 10_050ms: An in-flight WAKE_TICK runs scanNow() BEFORE button is inserted
+  // t = 10_050ms: Consumed hidden_mutation WAKE_TICK fires early BEFORE button is inserted
   nowMs = 10_050;
   for (const fn of inboundOnPort) {
-    fn({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
+    fn({ type: MSG_TYPES.WAKE_TICK, reason: 'hidden_mutation', sentAt: nowMs });
   }
   outbound.length = 0;
 
@@ -591,4 +591,305 @@ test('v0.2.6 [Repro-5]: Keepalive port rotates on unthrottled SW alarm PING past
   );
 
   engine.stop();
+});
+
+import { createKeepaliveTransport } from '../src/content/keepalive-port.mjs';
+
+test('v0.2.6 [Interrogate 1-4]: onInstalled upgrades live old port, parallel heal never head-of-line blocks on hung tab, retiringPort drops buffered PING, and monotonic clock survives backward NTP skew', async () => {
+  // 1. Adv2-1: onInstalled(reason: 'update') MUST inject new dist/content.js even when cold-boot PING reconnected old content script port
+  {
+    const onInstalled = createEvent();
+    const onConnect = createEvent();
+    const injected = [];
+    const oldPort = {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { tab: { id: 42, url: 'https://gemini.google.com/app/chat-1', title: 'Chat' }, frameId: 0 },
+      onMessage: createEvent(),
+      onDisconnect: createEvent(),
+      postMessage() {},
+    };
+    const sw = initBackgroundServiceWorker({
+      chromeApi: {
+        runtime: { onInstalled, onUpdateAvailable: createEvent(), onStartup: createEvent(), onConnect, onMessage: createEvent() },
+        storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} }, onChanged: createEvent() },
+        tabs: {
+          query: async () => [{ id: 42, url: 'https://gemini.google.com/app/chat-1', title: 'Chat', status: 'complete', discarded: false, frozen: false }],
+          sendMessage: async () => {
+            onConnect.emit(oldPort);
+            return { ok: true, telemetry: { sessionId: 'old-v025-session', approvedCount: 2 } };
+          },
+          update: async () => ({}),
+          onRemoved: createEvent(),
+          onReplaced: createEvent(),
+          onUpdated: createEvent(),
+        },
+        scripting: {
+          executeScript: async ({ target, files }) => {
+            injected.push({ tabId: target.tabId, files });
+          },
+        },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+        alarms: { create: async () => {}, onAlarm: createEvent() },
+      },
+    });
+    onInstalled.emit({ reason: 'update', previousVersion: '0.2.5' });
+    await sw.ready;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(injected.length, 2, 'onInstalled(update) must upgrade tab 42 even if old v0.2.5 port answered PING');
+    sw.dispose();
+  }
+
+  // 2. Adv2-4: Hung tab #1 PING must NEVER head-of-line block healing/injection of disconnected tab #2
+  {
+    const injected = [];
+    const sw = initBackgroundServiceWorker({
+      chromeApi: {
+        runtime: { onInstalled: createEvent(), onUpdateAvailable: createEvent(), onStartup: createEvent(), onConnect: createEvent(), onMessage: createEvent() },
+        storage: { local: { get: async () => ({}) }, session: { get: async () => ({}), set: async () => {} }, onChanged: createEvent() },
+        tabs: {
+          query: async () => [
+            { id: 1, url: 'https://gemini.google.com/app/stuck', title: 'Stuck', status: 'complete', discarded: false, frozen: false },
+            { id: 2, url: 'https://gemini.google.com/app/fast', title: 'Fast', status: 'complete', discarded: false, frozen: false },
+          ],
+          sendMessage: (tabId) =>
+            tabId === 1 ? new Promise(() => {}) : Promise.reject(new Error('Receiving end does not exist.')),
+          update: async () => ({}),
+          onRemoved: createEvent(),
+          onReplaced: createEvent(),
+          onUpdated: createEvent(),
+        },
+        scripting: {
+          executeScript: async ({ target, files }) => {
+            injected.push({ tabId: target.tabId, files });
+          },
+        },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+        alarms: { create: async () => {}, onAlarm: createEvent() },
+      },
+    });
+    await sw.ready;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      injected.filter((x) => x.tabId === 2).length,
+      2,
+      'Fast tab #2 must heal in parallel while stuck tab #1 PING is hanging',
+    );
+    sw.dispose();
+  }
+
+  // 3. Adv2-2 & Adv2-3: retiringPort ignores buffered PING, and backward NTP clock skew preserves rotation & microtask reconnect
+  {
+    let nowMs = 500_000;
+    const ports = [];
+    const inboundSeen = [];
+    const transport = createKeepaliveTransport({
+      chrome: {
+        runtime: {
+          id: 'ext-test',
+          connect: () => {
+            const msgListeners = new Set();
+            const discListeners = new Set();
+            const p = {
+              id: ports.length + 1,
+              name: PORT_NAME_KEEPALIVE,
+              posted: [],
+              disconnected: false,
+              postMessage(m) {
+                this.posted.push(m);
+              },
+              disconnect() {
+                this.disconnected = true;
+              },
+              onMessage: { addListener: (fn) => msgListeners.add(fn) },
+              onDisconnect: { addListener: (fn) => discListeners.add(fn) },
+              deliver(m) {
+                for (const fn of msgListeners) fn(m);
+              },
+              drop() {
+                for (const fn of discListeners) fn();
+              },
+            };
+            ports.push(p);
+            return p;
+          },
+        },
+      },
+      now: () => nowMs,
+      setTimer: () => 1,
+      clearTimer: () => {},
+      getReadyPayload: () => ({ approvedCount: 0 }),
+      onInboundMessage: (msg) => inboundSeen.push(msg),
+    });
+    transport.start('sess-adv2', true);
+
+    // Step wall clock backward -10s on intermediate heartbeat (NTP skew), then advance +245s elapsed
+    nowMs -= 10_000;
+    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs, rotateIntervalMs: 240_000 });
+    assert.equal(ports.length, 1, 'Intermediate PING at 0s monotonic age replies PONG without rotating');
+    nowMs += 245_000;
+    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs, rotateIntervalMs: 240_000 });
+    assert.equal(ports.length, 2, 'Monotonic clock must rotate port past 240s despite initial -10s NTP skew');
+    assert.equal(inboundSeen.length, 2);
+
+    // Deliver buffered duplicate PING on retiring ports[0] -> must be ignored!
+    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs + 1, rotateIntervalMs: 240_000 });
+    assert.equal(ports[0].disconnected, false, 'Buffered PING on retiringPort must not prematurely kill grace period');
+    assert.equal(inboundSeen.length, 2, 'Buffered PING on retiringPort must not invoke onInboundMessage again');
+    assert.deepEqual(
+      ports[1].posted.map((m) => m.type),
+      ['TAB_READY', 'PING'],
+      'Buffered PING on retiringPort must not emit spurious PONG on new port',
+    );
+
+    // Advance +2s with normal WAKE_TICK activity, then step wall clock backward -50s (NTP skew) right before SW drops port!
+    nowMs += 2_000;
+    ports[1].deliver({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
+    nowMs -= 50_000;
+    ports[1].drop();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(ports.length, 3, 'Monotonic clock must preserve livedMs >= 1000 microtask reconnect across backward NTP skew');
+    transport.stop();
+  }
+});
+
+test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guards hold, 120ms SCHEDULE_TICK coalescing holds, streaming WAKE_TICK runs 1 scan, and continuous rAF caps at <= 4 batches', async () => {
+  // 1. Adv1-1, Adv1-2, Adv1-3: transition-property:color/none, nested non-card pointer-events:none, and mid-fade 0.4 opacity cards rejected
+  {
+    const { doc, main } = createHiddenDom('/app/adv1-dom');
+
+    const makeCardAndBtn = (cardStyle, btnStyle, wrapperStyle = null) => {
+      const card = doc.createElement(
+        'section',
+        { 'data-card-style': 'draftApproval', 'data-test-id': 'confirmation-action-card' },
+        cardStyle,
+      );
+      const btn = doc.createElement('button', { type: 'button' }, btnStyle);
+      btn.textContent = '允许';
+      if (wrapperStyle) {
+        const wrap = doc.createElement('div', {}, wrapperStyle);
+        wrap.appendChild(btn);
+        card.appendChild(wrap);
+      } else {
+        card.appendChild(btn);
+      }
+      main.appendChild(card);
+      return { card, btn };
+    };
+
+    const colorOnly = makeCardAndBtn(
+      { opacity: '0', pointerEvents: 'none', transitionProperty: 'color', transitionDuration: '0.25s' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    assert.equal(isElementVisibleAndEnabled(colorOnly.btn), false, 'transition-property:color must not unlock static opacity:0');
+
+    const noneProp = makeCardAndBtn(
+      { opacity: '0', pointerEvents: 'none', transitionProperty: 'none', transitionDuration: '200ms' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    assert.equal(isElementVisibleAndEnabled(noneProp.btn), false, 'transition-property:none must not unlock static opacity:0');
+
+    const nestedDisabledWrap = makeCardAndBtn(
+      { opacity: '0.8', pointerEvents: 'auto', transitionProperty: 'opacity', transitionDuration: '0.2s' },
+      { opacity: '1', pointerEvents: 'none' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    assert.equal(isElementVisibleAndEnabled(nestedDisabledWrap.btn), false, 'Nested pointer-events:none wrapper inside pointer-events:auto card must be rejected');
+
+    const animAutoCard = makeCardAndBtn(
+      { opacity: '1', pointerEvents: 'auto' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    animAutoCard.card._anims = [{ playState: 'running' }];
+    assert.equal(isElementVisibleAndEnabled(animAutoCard.btn), false, 'Explicit pointer-events:none button inside pointer-events:auto animated card must be rejected');
+
+    const midFadeOut = makeCardAndBtn(
+      { opacity: '0.4', pointerEvents: 'none', transitionProperty: 'opacity', transitionDuration: '0.25s' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    assert.equal(isElementVisibleAndEnabled(midFadeOut.btn), false, 'Mid-fade opacity:0.4 card without active enter animation must be rejected');
+
+    const validOpacityTr = makeCardAndBtn(
+      { opacity: '0', pointerEvents: 'none', transitionProperty: 'transform, opacity', transitionDuration: '0.25s' },
+      { opacity: '1', pointerEvents: 'none' },
+    );
+    assert.equal(isElementVisibleAndEnabled(validOpacityTr.btn), true, 'Frame-0 opacity:0 card with transition-property covering opacity must be allowed');
+  }
+
+  // 2. Adv1-4 & Adv1-5: 10 hidden mutations in 100ms interleaved with sw_active_poll coalesce to 1 SCHEDULE_TICK, and 1 streaming WAKE_TICK runs 1 scan (not 9)
+  {
+    const { doc, win, body, main, emitMutations } = createHiddenDom('/app/adv1-perf');
+    let nowMs = 20_000;
+    const inboundOnPort = new Set();
+    const outbound = [];
+    const engine = createContentAutoPilot({
+      document: doc,
+      window: win,
+      chrome: {
+        runtime: {
+          id: 'ext-v026',
+          connect: () => ({
+            name: PORT_NAME_KEEPALIVE,
+            postMessage: (m) => outbound.push(m),
+            disconnect: () => {},
+            onMessage: { addListener: (fn) => inboundOnPort.add(fn) },
+            onDisconnect: { addListener: () => {} },
+          }),
+        },
+      },
+      location: win.location,
+      timerApi: { now: () => nowMs, setTimeout: () => 99, clearTimeout: () => {} },
+      initialPolicy: DEFAULT_POLICY_CONFIG,
+    });
+    engine.start();
+    outbound.length = 0;
+
+    // Add visible stop button so tabState.isStreamingActive === true
+    const inputArea = doc.createElement('input-area');
+    const stopBtn = doc.createElement('button', { 'data-test-id': 'stop-button', 'aria-label': '停止回应' });
+    inputArea.appendChild(stopBtn);
+    body.appendChild(inputArea);
+    engine.scanNow();
+
+    let bodyReads = 0;
+    const rawChildNodes = body.childNodes;
+    Object.defineProperty(body, 'childNodes', {
+      get() {
+        bodyReads += 1;
+        return rawChildNodes;
+      },
+    });
+
+    for (const fn of inboundOnPort) {
+      fn({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(bodyReads, 1, 'Single streaming WAKE_TICK without new DOM mutations must execute exactly 1 DOM scan, not 9');
+
+    outbound.length = 0;
+    for (let i = 0; i < 10; i++) {
+      nowMs += 10; // 10 mutations across 100ms (< 120ms debounce)
+      const n = doc.createElement('div');
+      main.appendChild(n);
+      emitMutations([{ type: 'childList', target: main, addedNodes: [n], removedNodes: [] }]);
+      engine.scanNow();
+    }
+    const burstScheduleTicks = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
+    assert.equal(burstScheduleTicks, 1, '10 mutations within 100ms must coalesce to 1 hidden_mutation SCHEDULE_TICK');
+    engine.stop();
+  }
+
+  // 3. Adv1-6: Continuous requestAnimationFrame loop caps at <= 4 batches per single RAF_WAKE_EVENT
+  {
+    const { doc, win } = createHiddenDom('/app/adv1-rafloop');
+    installMainWorldRafKeepalive(win, doc);
+    let frames = 0;
+    const loop = () => {
+      frames += 1;
+      win.requestAnimationFrame(loop);
+    };
+    win.requestAnimationFrame(loop);
+    doc.dispatchEvent(new win.Event(RAF_WAKE_EVENT));
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(frames, 4, 'Continuous rAF loop must be bounded to MAX_WAKE_BATCHES (4) per RAF_WAKE_EVENT');
+  }
 });

@@ -28,6 +28,8 @@ export const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
 export const UPDATE_QUIET_WINDOW_MS = 15_000;
 const ACTIVE_WINDOW_MS = 90_000;
 const COLD_IDLE_WINDOW_MS = 300_000;
+const HEAL_REINJECT_COOLDOWN_MS = 2_000;
+const HEAL_PING_TIMEOUT_MS = 400;
 
 function isEntryEffectiveEnabled(entry, globalEnabled) {
   return computeEffectiveEnabled(globalEnabled, entry?.tabEnabledOverride ?? null);
@@ -74,7 +76,9 @@ export function initBackgroundServiceWorker({
   let reconcileInFlight = null;
   let pendingUpdateVersion = null;
   let pendingUpdateTimer = null;
-  const healingTabIds = new Set();
+  const healingPromises = new Map();
+  const lastInjectedAtByTab = new Map();
+  let injectMutex = Promise.resolve();
   const lastDiscardSettingByTab = new Map();
   const lastBadgeByTab = new Map();
 
@@ -320,44 +324,88 @@ export function initBackgroundServiceWorker({
     maybeApplyPendingUpdate();
   };
 
+  const isWithinInjectCooldown = (tabId) => {
+    const prev = lastInjectedAtByTab.get(tabId);
+    if (prev === undefined) return false;
+    const elapsed = getNow() - prev;
+    return elapsed >= 0 && elapsed < HEAL_REINJECT_COOLDOWN_MS;
+  };
+
   const injectScriptsIntoTab = async (tabId) => {
     if (disposed || !chromeApi?.scripting?.executeScript) return;
-    if (policy.globalEnabled && chromeApi?.tabs?.update) {
-      lastDiscardSettingByTab.set(tabId, false);
-      void safeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
+    if (isWithinInjectCooldown(tabId)) return;
+    lastInjectedAtByTab.set(tabId, getNow());
+
+    const prevMutex = injectMutex;
+    let releaseMutex;
+    injectMutex = new Promise((resolve) => {
+      releaseMutex = resolve;
+    });
+    await prevMutex;
+    try {
+      if (disposed) return;
+      if (policy.globalEnabled && chromeApi?.tabs?.update) {
+        lastDiscardSettingByTab.set(tabId, false);
+        void safeAsync(() => chromeApi.tabs.update(tabId, { autoDiscardable: false }));
+      }
+      await safeAsync(() =>
+        chromeApi.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          files: ['dist/raf-keepalive-main.js'],
+          world: 'MAIN',
+        }),
+      );
+      await safeAsync(() =>
+        chromeApi.scripting.executeScript({
+          target: { tabId, allFrames: true },
+          files: ['dist/content.js'],
+        }),
+      );
+    } finally {
+      releaseMutex();
     }
-    await safeAsync(() =>
-      chromeApi.scripting.executeScript({
-        target: { tabId, allFrames: true },
-        files: ['dist/raf-keepalive-main.js'],
-        world: 'MAIN',
-      }),
+  };
+
+  const pingTabBounded = async (tabId) => {
+    const rpcPromise = sendTabRpc(
+      chromeApi,
+      tabId,
+      {
+        type: MSG_TYPES.PING,
+        ts: getNow(),
+      },
+      { frameId: 0 },
     );
-    await safeAsync(() =>
-      chromeApi.scripting.executeScript({
-        target: { tabId, allFrames: true },
-        files: ['dist/content.js'],
-      }),
-    );
+    let timeoutId = null;
+    try {
+      const timeoutPromise = new Promise((resolve) => {
+        timeoutId = timers.setTimer(() => {
+          timeoutId = null;
+          resolve({ ok: false, response: null, timedOut: true });
+        }, HEAL_PING_TIMEOUT_MS);
+      });
+      return await Promise.race([rpcPromise, timeoutPromise]);
+    } finally {
+      if (timeoutId !== null) {
+        timers.clearTimer(timeoutId);
+      }
+    }
   };
 
   const healSingleTab = async (tabId) => {
-    if (disposed || healingTabIds.has(tabId)) return;
+    if (disposed) return;
+    const inflight = healingPromises.get(tabId);
+    if (inflight) {
+      await inflight;
+      return;
+    }
     const entry = registry.get(tabId);
     if (!entry || entry.port || entry.discarded || entry.frozen || entry.loading) return;
+    if (isWithinInjectCooldown(tabId)) return;
 
-    healingTabIds.add(tabId);
-    try {
+    const task = (async () => {
       if (typeof chromeApi?.tabs?.sendMessage === 'function') {
-        const pingRes = await sendTabRpc(
-          chromeApi,
-          tabId,
-          {
-            type: MSG_TYPES.PING,
-            ts: getNow(),
-          },
-          { frameId: 0 },
-        );
+        const pingRes = await pingTabBounded(tabId);
         if (pingRes.ok) {
           if (!disposed && pingRes.response?.telemetry) {
             const updated = registry.updateTelemetry(tabId, pingRes.response.telemetry);
@@ -375,8 +423,15 @@ export function initBackgroundServiceWorker({
       if (!disposed && latest && !latest.port && !latest.discarded && !latest.frozen && !latest.loading) {
         await injectScriptsIntoTab(tabId);
       }
+    })();
+
+    healingPromises.set(tabId, task);
+    try {
+      await task;
     } finally {
-      healingTabIds.delete(tabId);
+      if (healingPromises.get(tabId) === task) {
+        healingPromises.delete(tabId);
+      }
     }
   };
 
@@ -384,9 +439,14 @@ export function initBackgroundServiceWorker({
     if (disposed || healMode === 'none') return;
     const tasks = [];
     for (const entry of registry.tabs.values()) {
+      if (disposed) break;
       if (entry.port || entry.discarded || entry.frozen || entry.loading) continue;
       if (healMode === 'orphans') {
         if (entry.sessionId || typeof chromeApi?.scripting?.executeScript !== 'function') {
+          continue;
+        }
+      } else if (healMode === 'active_cold_boot') {
+        if (!shouldProtectTabFromDiscard(entry, policy.globalEnabled)) {
           continue;
         }
       }
@@ -461,6 +521,9 @@ export function initBackgroundServiceWorker({
       hydrated = true;
       refreshAllSideEffects();
       void persistSessionSnapshots();
+      if (policy.globalEnabled) {
+        void healDisconnectedTabs('active_cold_boot');
+      }
     } else {
       tabsHydrated = true;
       hydrated = true;
@@ -477,6 +540,10 @@ export function initBackgroundServiceWorker({
     for (let i = 0; i < openTabs.length; i++) {
       const tab = openTabs[i];
       if (!tab || typeof tab.id !== 'number' || tab.discarded === true || tab.frozen === true) continue;
+      const inflight = healingPromises.get(tab.id);
+      if (inflight) {
+        await inflight;
+      }
       await injectScriptsIntoTab(tab.id);
     }
   };
@@ -683,6 +750,7 @@ export function initBackgroundServiceWorker({
       void persistSessionSnapshots();
     };
 
+    lastInjectedAtByTab.delete(tabId);
     const entry = registry.attachPort(tabId, port, {
       url: port.sender?.tab?.url,
       title: port.sender?.tab?.title,
@@ -799,7 +867,8 @@ export function initBackgroundServiceWorker({
   };
 
   const onTabRemoved = (tabId) => {
-    healingTabIds.delete(tabId);
+    healingPromises.delete(tabId);
+    lastInjectedAtByTab.delete(tabId);
     lastDiscardSettingByTab.delete(tabId);
     lastBadgeByTab.delete(tabId);
     if (registry.removeTab(tabId)) {
@@ -810,7 +879,8 @@ export function initBackgroundServiceWorker({
   };
 
   const onTabReplaced = (addedTabId, removedTabId) => {
-    healingTabIds.delete(removedTabId);
+    healingPromises.delete(removedTabId);
+    lastInjectedAtByTab.delete(removedTabId);
     lastDiscardSettingByTab.delete(removedTabId);
     lastBadgeByTab.delete(removedTabId);
     const migrated = registry.replaceTab(addedTabId, removedTabId);
@@ -835,6 +905,9 @@ export function initBackgroundServiceWorker({
       typeof changeInfo?.discarded === 'boolean' ||
       typeof changeInfo?.frozen === 'boolean'
     ) {
+      if (changeInfo?.status === 'complete' || changeInfo?.frozen === false) {
+        lastInjectedAtByTab.delete(tab.id);
+      }
       const healMode =
         changeInfo?.frozen === false
           ? 'disconnected'
@@ -1002,7 +1075,8 @@ export function initBackgroundServiceWorker({
     stopActivePoll();
     clearPendingUpdateTimer();
     pendingUpdateVersion = null;
-    healingTabIds.clear();
+    healingPromises.clear();
+    lastInjectedAtByTab.clear();
     chromeApi?.runtime?.onInstalled?.removeListener?.(onInstalled);
     chromeApi?.runtime?.onUpdateAvailable?.removeListener?.(onUpdateAvailable);
     chromeApi?.runtime?.onStartup?.removeListener?.(onStartup);
