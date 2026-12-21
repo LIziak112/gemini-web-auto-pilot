@@ -485,3 +485,314 @@ test('v0.2.8 [Repro-5]: 10s of hidden-tab streaming prose mutations emit 0 SCHED
   assert.ok(scans <= 10, `Expected <= 10 steady scans in 10s of hidden streaming, got ${scans}`);
   eng.stop();
 });
+
+
+test('v0.2.8 [Interrogate Adv1 & Adv2]: slotted shadow aria-hidden/inert, hidden inner shadow button, template-literal ${sink} masking, stop-button attribute churn, /settings SW poll shutoff, subframe reset broadcast, HUD isolateOthers RPC ordering, and hot-reload breaker handover', async () => {
+  const { maskNonCodeRegions } = await import('../scripts/build.mjs');
+  const { createDomMutationMonitor } = await import('../src/content/dom-observer.mjs');
+  const { bootContentScript } = await import('../src/content/index.mjs');
+  const { initPopup } = await import('../src/popup/popup.mjs');
+  const { BREAKER_STATES, STORAGE_KEY_POLICY } = await import('../src/shared/contracts.mjs');
+
+  // 1. Adv2-1 & Adv2-2: Slotted Light DOM button inside aria-hidden shadow wrapper & hidden inner shadow button
+  const hostDoc = {
+    hidden: false,
+    defaultView: {
+      getComputedStyle: (el) => el._style || { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    },
+  };
+  const shadowHost = { nodeType: 1, tagName: 'MY-DIALOG', ownerDocument: hostDoc, isConnected: true, getAttribute: () => null };
+  const shadowWrapper = {
+    nodeType: 1,
+    tagName: 'DIV',
+    ownerDocument: hostDoc,
+    parentNode: { nodeType: 11, host: shadowHost },
+    getAttribute: (k) => (k === 'aria-hidden' ? 'true' : null),
+  };
+  const slotEl = { nodeType: 1, tagName: 'SLOT', ownerDocument: hostDoc, parentElement: shadowWrapper, parentNode: shadowWrapper, getAttribute: () => null };
+  shadowHost.shadowRoot = { nodeType: 11, host: shadowHost, childNodes: [shadowWrapper], querySelector: () => slotEl };
+  const slottedBtn = {
+    nodeType: 1,
+    tagName: 'BUTTON',
+    ownerDocument: hostDoc,
+    parentElement: shadowHost,
+    parentNode: shadowHost,
+    assignedSlot: slotEl,
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ width: 80, height: 32 }),
+    checkVisibility: () => true,
+  };
+  assert.equal(isElementVisibleAndEnabled(slottedBtn), false, 'Slotted button inside aria-hidden shadow wrapper must be rejected');
+
+  const innerHiddenBtn = {
+    nodeType: 1,
+    tagName: 'BUTTON',
+    ownerDocument: hostDoc,
+    isConnected: true,
+    disabled: false,
+    _style: { display: 'none', visibility: 'visible', opacity: '1', pointerEvents: 'auto' },
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    checkVisibility: () => false,
+  };
+  const customBtnHost = {
+    nodeType: 1,
+    tagName: 'MD-FILLED-BUTTON',
+    ownerDocument: hostDoc,
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    getBoundingClientRect: () => ({ width: 80, height: 32 }),
+    checkVisibility: () => true,
+  };
+  customBtnHost.shadowRoot = { nodeType: 11, host: customBtnHost, childNodes: [innerHiddenBtn] };
+  innerHiddenBtn.parentNode = customBtnHost.shadowRoot;
+  assert.equal(isElementVisibleAndEnabled(customBtnHost), false, 'Custom button host with display:none inner <button> must be rejected');
+
+  // 2. Adv2-3: maskNonCodeRegions keeps ${...} expressions unmasked while masking nested template strings
+  const maskedSink = maskNonCodeRegions('const msg = `val: ${el.innerHTML}`;');
+  assert.ok(maskedSink.includes('el.innerHTML'), 'Executable ${el.innerHTML} inside template literal must stay unmasked');
+  const maskedNested = maskNonCodeRegions('const s = `outer ${`innerHTML`} tail`;');
+  assert.ok(!maskedNested.includes('innerHTML'), 'String text inside nested template literal must be masked');
+
+  // 3. Adv2-5: Active stop-button / streaming-cursor attribute churn does not fire onContentMutation; excluded <nav> stop-button ignored
+  let obsCb = null;
+  let contentMutCount = 0;
+  let stopRemovedCount = 0;
+  const mon = createDomMutationMonitor({
+    window: {
+      MutationObserver: class {
+        constructor(cb) { obsCb = cb; }
+        observe() {}
+        disconnect() {}
+      },
+    },
+    onContentMutation: () => { contentMutCount += 1; },
+    onStopIndicatorRemoved: () => { stopRemovedCount += 1; },
+  });
+  mon.start({ nodeType: 1, tagName: 'BODY', childNodes: [] });
+  const activeStopBtn = {
+    nodeType: 1,
+    tagName: 'BUTTON',
+    isConnected: true,
+    disabled: false,
+    ownerDocument: hostDoc,
+    getAttribute: (k) => (k === 'data-test-id' ? 'stop-button' : null),
+    hasAttribute: (k) => k === 'data-test-id',
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    checkVisibility: () => true,
+  };
+  obsCb([{ type: 'attributes', target: activeStopBtn, addedNodes: [], removedNodes: [] }]);
+  assert.equal(contentMutCount, 0, 'Stop-button attribute mutation must never fall through to onContentMutation (preserving settleWindowMs)');
+  assert.equal(stopRemovedCount, 1, 'Chat stop-button attribute mutation routes exclusively to onStopIndicatorRemoved');
+
+  stopRemovedCount = 0;
+  const navEl = { nodeType: 1, tagName: 'NAV', ownerDocument: hostDoc, getAttribute: () => null };
+  const hiddenNavStop = {
+    nodeType: 1,
+    tagName: 'BUTTON',
+    parentElement: navEl,
+    parentNode: navEl,
+    isConnected: true,
+    disabled: true,
+    ownerDocument: hostDoc,
+    getAttribute: (k) => (k === 'data-test-id' ? 'stop-button' : null),
+    hasAttribute: (k) => k === 'data-test-id',
+    checkVisibility: () => false,
+  };
+  obsCb([{ type: 'attributes', target: hiddenNavStop, addedNodes: [], removedNodes: [] }]);
+  assert.equal(contentMutCount, 0, 'Excluded <nav> stop-button must not trigger onContentMutation');
+  assert.equal(stopRemovedCount, 0, 'Excluded <nav> stop-button must not trigger onStopIndicatorRemoved');
+  mon.stop();
+
+  // 4. Adv1-1, Adv1-2, Adv1-3: Popup isolateOthers SW sync, /settings SW poll shutoff, and disconnected-subframe RESET_TAB_BREAKER broadcast
+  let onConnectCb = null;
+  let onMsgCb = null;
+  const localStore = { [STORAGE_KEY_POLICY]: { globalEnabled: false } };
+  const badges = new Map();
+  const swSentTabRpcs = [];
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onConnect: { addListener: (fn) => { onConnectCb = fn; }, removeListener: () => {} },
+        onMessage: { addListener: (fn) => { onMsgCb = fn; }, removeListener: () => {} },
+      },
+      tabs: {
+        query: async () => [
+          { id: 1, url: 'https://gemini.google.com/app/1', title: 'T1' },
+          { id: 2, url: 'https://gemini.google.com/app/2', title: 'T2', discarded: true },
+        ],
+        sendMessage: async (tabId, msg, opts) => {
+          swSentTabRpcs.push({ tabId, msg, opts });
+          return tabId === 1 ? { ok: true } : { ok: false };
+        },
+        update: async () => ({}),
+      },
+      storage: {
+        local: {
+          get: async (k) => (k in localStore ? { [k]: localStore[k] } : {}),
+          set: async (o) => Object.assign(localStore, o),
+        },
+        onChanged: { addListener: () => {}, removeListener: () => {} },
+      },
+      action: { setBadgeText: async ({ tabId, text }) => badges.set(tabId, text), setBadgeBackgroundColor: async () => {} },
+      alarms: { create: async () => {}, onAlarm: { addListener: () => {}, removeListener: () => {} } },
+    },
+  });
+  await sw.ready;
+
+  const makeEl = () => ({
+    children: [],
+    style: {},
+    dataset: {},
+    attachShadow() {
+      this.shadowRoot = { appendChild() {}, querySelector: () => null, addEventListener() {} };
+      return this.shadowRoot;
+    },
+    appendChild(c) { this.children.push(c); return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); },
+    remove() {},
+    get firstChild() { return this.children[0] || null; },
+    setAttribute() {},
+    getAttribute: () => null,
+    addEventListener(t, fn) {
+      if (t === 'click') this._click = fn;
+      if (t === 'keydown') this._keydown = fn;
+    },
+    removeEventListener() {},
+  });
+  const tabsList = makeEl();
+  const popup = initPopup({
+    document: {
+      getElementById: (id) => (id === 'tabsList' ? tabsList : makeEl()),
+      createElement: () => makeEl(),
+    },
+    window: { location: { search: '' }, addEventListener() {} },
+    chrome: {
+      runtime: {
+        id: 'ext',
+        sendMessage: (msg, cb) => onMsgCb(msg, {}, cb),
+      },
+      tabs: {
+        query: async () => [
+          { id: 1, url: 'https://gemini.google.com/app/1', title: 'T1' },
+          { id: 2, url: 'https://gemini.google.com/app/2', title: 'T2', discarded: true },
+        ],
+        sendMessage: async (tabId) => (tabId === 1 ? { ok: true, telemetry: { approvedCount: 0 } } : { ok: false }),
+      },
+      storage: {
+        local: {
+          get: async (k) => (k in localStore ? { [k]: localStore[k] } : {}),
+          set: async (o) => Object.assign(localStore, o),
+        },
+        onChanged: { addListener: () => {}, removeListener: () => {} },
+      },
+    },
+  });
+  await popup.ready;
+  const resumeBtn = tabsList.children[0].children[1].children[0];
+  await resumeBtn._click();
+  assert.equal(sw.tabs.get(2)?.tabEnabledOverride, false, 'Discarded sibling Tab 2 must remain isolated/paused in SW');
+  assert.equal(badges.get(2), 'OFF');
+
+  const portListeners = [];
+  onConnectCb({
+    name: PORT_NAME_KEEPALIVE,
+    sender: { tab: { id: 1, url: 'https://gemini.google.com/app/1', title: 'T1' }, frameId: 0 },
+    postMessage: () => {},
+    onMessage: { addListener: (fn) => portListeners.push(fn) },
+    onDisconnect: { addListener: () => {} },
+  });
+  portListeners[0]({ type: MSG_TYPES.TAB_READY, payload: { routePath: '/app/1', approvedCount: 0, breakerState: BREAKER_STATES.CLOSED } });
+  assert.equal(sw.getPollIntervalMs(), 1500);
+
+  // Adv1-3: Top-frame port connected while subframe port disconnected -> RESET_TAB_BREAKER must still sendTabRpc to all frames
+  swSentTabRpcs.length = 0;
+  onMsgCb({ type: MSG_TYPES.RESET_TAB_BREAKER }, { tab: { id: 1 }, frameId: 0 }, () => {});
+  assert.equal(
+    swSentTabRpcs.filter((r) => r.tabId === 1 && r.msg.type === MSG_TYPES.RESET_TAB_BREAKER).length,
+    1,
+    'RESET_TAB_BREAKER must broadcast via tabs.sendMessage even when top-frame port is connected so transiently disconnected subframes reset too',
+  );
+
+  portListeners[0]({ type: MSG_TYPES.TAB_TELEMETRY, payload: { routePath: '/settings', approvedCount: 0, breakerState: BREAKER_STATES.CLOSED } });
+  assert.equal(sw.getPollIntervalMs(), 0, 'SW must stop 1500ms WAKE_TICK polling when active tab moves to /settings');
+  popup.dispose();
+  sw.dispose();
+
+  // 5. Adv1-5 & Adv1-4: HUD isolateOthers awaits SW isolation before globalEnabled=true, and hot-reload dataset handover preserves tripped breaker
+  const hudEls = [];
+  const hudOrder = [];
+  const sharedDataset = {
+    gwapBreakerState: BREAKER_STATES.TRIPPED_QUOTA,
+    gwapBreakerReason: 'quota exceeded',
+    gwapApprovedCount: '3',
+  };
+  const docReload = {
+    hidden: false,
+    title: 'G',
+    body: { nodeType: 1, tagName: 'BODY', childNodes: [], appendChild() {}, getAttribute: () => null },
+    documentElement: { dataset: sharedDataset },
+    getElementById: () => null,
+    createElement: () => {
+      const el = makeEl();
+      hudEls.push(el);
+      return el;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const winReload = {
+    location: { pathname: '/app/r', href: 'https://gemini.google.com/app/r' },
+    MutationObserver: class { observe() {} disconnect() {} },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const inst = bootContentScript({
+    window: winReload,
+    document: docReload,
+    location: winReload.location,
+    chrome: {
+      runtime: {
+        id: 'ext',
+        connect: () => ({ postMessage() {}, disconnect() {}, onMessage: { addListener() {} }, onDisconnect: { addListener() {} } }),
+        sendMessage: async (msg) => {
+          hudOrder.push(`rpc:${msg.type}:${Boolean(msg.isolateOthers)}`);
+          await new Promise((r) => setTimeout(r, 10));
+          hudOrder.push('sw_isolated');
+          return { ok: true };
+        },
+        onMessage: { addListener() {}, removeListener() {} },
+      },
+      storage: {
+        local: {
+          get: async () => ({ [STORAGE_KEY_POLICY]: { globalEnabled: false, showInPageHud: true } }),
+          set: async () => { hudOrder.push('cs_storage_set'); },
+        },
+        onChanged: { addListener() {}, removeListener() {} },
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(inst.getEngine().getStateSnapshot().breakerState, BREAKER_STATES.TRIPPED_QUOTA);
+  assert.equal(inst.getEngine().getStateSnapshot().breakerReason, 'quota exceeded');
+
+  const pill = hudEls.find((el) => typeof el._keydown === 'function');
+  assert.ok(pill, 'Expected HUD pill keydown handler');
+  // First Enter resets the restored TRIPPED_QUOTA breaker; second Enter resumes single tab via isolateOthers
+  pill._keydown({ key: 'Enter', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  hudOrder.length = 0;
+  pill._keydown({ key: 'Enter', preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.deepEqual(
+    hudOrder,
+    ['rpc:SET_TAB_OVERRIDE:true', 'sw_isolated'],
+    'Content script HUD must await SW isolateOthers RPC and not prematurely write globalEnabled:true before SW isolates siblings',
+  );
+  inst.teardown();
+});
