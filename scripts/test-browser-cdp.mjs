@@ -196,6 +196,48 @@ const HOST_PAGES = {
   </script>
 </body>
 </html>`,
+  '/agent/fg-to-bg-stream': `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8" /><title>OwnClass v2.2 全链路验收 - Google Gemini</title></head>
+<body>
+  <main id="stream-root"><p>Streaming verification...</p></main>
+  <script>
+    window.__streamClicks = 0;
+    let rafScheduled = false;
+    let streamingActive = true;
+    const renderQueue = [];
+    function scheduleRender(fn) {
+      if (fn) renderQueue.push(fn);
+      if (!rafScheduled) {
+        rafScheduled = true;
+        requestAnimationFrame(() => {
+          rafScheduled = false;
+          const tasks = renderQueue.splice(0);
+          for (let i = 0; i < tasks.length; i++) tasks[i]();
+          if (streamingActive) scheduleRender();
+        });
+      }
+    }
+    scheduleRender();
+
+    window.__pushCardWhileHidden = () => {
+      streamingActive = false;
+      scheduleRender(() => {
+        const s = document.createElement('section');
+        s.id = 'fg2bg-card';
+        s.setAttribute('data-card-style', 'draftApproval');
+        s.setAttribute('data-test-id', 'confirmation-action-card');
+        s.innerHTML = '<h3>运行命令</h3><button id="btn-fg2bg-allow" type="button"><span>允许</span></button>';
+        s.querySelector('#btn-fg2bg-allow').addEventListener('click', () => {
+          window.__streamClicks += 1;
+          s.remove();
+        });
+        document.getElementById('stream-root').appendChild(s);
+      });
+    };
+  </script>
+</body>
+</html>`,
   '/agent/subframe-card': `<!DOCTYPE html>
 <html lang="zh-CN">
 <head><meta charset="utf-8" /><title>Subframe Tool Card</title></head>
@@ -788,7 +830,66 @@ async function runBrowserSuite() {
     );
     console.log('✔ [Scenario 8] Foreground scrolled-up off-viewport content-visibility:auto card auto-clicked without manual scrolling');
 
-    console.log('\nALL 8 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
+    // Scenario 9: Foreground active streaming rAF loop -> user switches tab -> hidden confirmation card
+    // MUST rescue in-flight native rAF, mount & auto-click while hidden, AND hold a Web Lock against 5-min Chrome freezing
+    const { targetId: streamTargetId } = await browserCdp.send('Target.createTarget', {
+      url: 'https://gemini.google.com/agent/fg-to-bg-stream',
+    });
+    const { sessionId: streamSession } = await browserCdp.send('Target.attachToTarget', {
+      targetId: streamTargetId,
+      flatten: true,
+    });
+    await browserCdp.send('Page.enable', {}, streamSession);
+    await browserCdp.send('Runtime.enable', {}, streamSession);
+    await browserCdp.send('Target.activateTarget', { targetId: streamTargetId });
+
+    await waitFor(
+      () =>
+        browserCdp.evalInSession(
+          streamSession,
+          `document.hidden === false && document.documentElement.dataset.gwapActive === '1'`,
+        ),
+      { timeoutMs: 6000, label: 'Scenario 9 foreground streaming tab active' },
+    );
+
+    // Switch focus away to geminiTargetId while single-flight rAF loop has an in-flight native frame!
+    await browserCdp.send('Target.activateTarget', { targetId: geminiTargetId });
+    await waitFor(
+      () => browserCdp.evalInSession(streamSession, `document.hidden === true`),
+      { label: 'Scenario 9 tab switched to hidden background' },
+    );
+
+    // Push confirmation card into the single-flight rAF scheduler while hidden
+    await browserCdp.evalInSession(streamSession, `window.__pushCardWhileHidden()`);
+
+    const fg2bgResult = await waitFor(
+      async () => {
+        const d = await browserCdp.evalInSession(
+          streamSession,
+          `({ hidden: document.hidden, clicks: window.__streamClicks, approved: document.documentElement.dataset.gwapApprovedCount })`,
+        );
+        return d.clicks === 1 && d.hidden === true ? d : false;
+      },
+      { timeoutMs: 4500, label: 'Scenario 9 hidden auto-click after foreground->background streaming switch' },
+    );
+    assert.equal(fg2bgResult.hidden, true);
+    assert.equal(fg2bgResult.clicks, 1);
+    assert.equal(fg2bgResult.approved, '1');
+
+    const heldLocksWhileHidden = await waitFor(
+      async () => {
+        const locks = await browserCdp.evalInSession(
+          streamSession,
+          `navigator.locks.query().then((s) => (s.held || []).map((l) => l.name))`,
+        );
+        return Array.isArray(locks) && locks.some((n) => n.startsWith('gwap-keepalive-')) ? locks : false;
+      },
+      { timeoutMs: 3000, label: 'Scenario 9 Web Lock held against 5-min Chrome Page Freezing' },
+    );
+    assert.ok(heldLocksWhileHidden.length >= 1);
+    console.log('✔ [Scenario 9] Foreground->background in-flight rAF rescued & auto-clicked while hidden + Web Lock held (HUD=1)');
+
+    console.log('\nALL 9 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
   } finally {
     browserCdp?.close();
     try {
