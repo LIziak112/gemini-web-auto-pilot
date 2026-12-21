@@ -60,21 +60,16 @@ export function createContentAutoPilot(env = {}) {
   let debounceTimer = null;
   let deferTimer = null;
   let hasPendingDeferredScan = false;
-  let pendingCooldownExpiresAtMs = 0;
+  let hasUnscannedMutation = false;
   let needsHistoricalCapture = false;
-  let domGeneration = 1;
-  let lastScannedGeneration = 0;
   let lastHiddenScheduleSentAt = -Infinity;
   let hasArmedHiddenMutationTick = false;
   let lastEmittedSignature = '';
   let postWakeMicrotaskInFlight = false;
-  let postWakeBaselineGen = 0;
   const pendingClickTimers = new Set();
 
   function schedulePostWakeMicrotaskScan() {
-    if (doc?.hidden !== true) return;
-    postWakeBaselineGen = domGeneration;
-    if (postWakeMicrotaskInFlight) return;
+    if (postWakeMicrotaskInFlight || doc?.hidden !== true) return;
     const enqueue =
       typeof win?.queueMicrotask === 'function'
         ? win.queueMicrotask.bind(win)
@@ -90,22 +85,16 @@ export function createContentAutoPilot(env = {}) {
         postWakeMicrotaskInFlight = false;
         return;
       }
-      if (domGeneration !== postWakeBaselineGen) {
-        postWakeBaselineGen = domGeneration;
+      if (hasUnscannedMutation) {
         scanNow();
-        postWakeBaselineGen = domGeneration;
       }
-      if (hop < 8 && started && !contextInvalidated && doc?.hidden === true) {
+      if (hop < 6 && started && !contextInvalidated && doc?.hidden === true) {
         enqueue(stepCheck);
       } else {
         postWakeMicrotaskInFlight = false;
       }
     };
     enqueue(stepCheck);
-  }
-
-  function markDirty() {
-    domGeneration += 1;
   }
 
   function isEffectiveEnabled() {
@@ -122,26 +111,14 @@ export function createContentAutoPilot(env = {}) {
     );
   }
 
-  function shouldScanOnWakePulse() {
-    const cooldownExpired =
-      pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
-    return (
-      hasPendingDeferredScan ||
-      cooldownExpired ||
-      tabState.isStreamingActive ||
-      domGeneration !== lastScannedGeneration ||
-      (location?.pathname || tabState.routePath) !== tabState.routePath
-    );
-  }
-
   function cancelPendingActionTimers() {
     clearTimer(debounceTimer);
     debounceTimer = null;
     clearTimer(deferTimer);
     deferTimer = null;
     hasPendingDeferredScan = false;
+    hasUnscannedMutation = false;
     hasArmedHiddenMutationTick = false;
-    pendingCooldownExpiresAtMs = 0;
     for (const handle of pendingClickTimers) {
       clearTimer(handle);
     }
@@ -208,16 +185,10 @@ export function createContentAutoPilot(env = {}) {
           hasArmedHiddenMutationTick = false;
         }
         pulseHiddenRaf();
-        if (shouldScanOnWakePulse()) {
-          scanNow();
-          postWakeBaselineGen = domGeneration;
-        }
+        scanNow();
       } else if (msg.type === MSG_TYPES.PING) {
         pulseHiddenRaf();
-        if (doc?.hidden === true || shouldScanOnWakePulse()) {
-          scanNow();
-          postWakeBaselineGen = domGeneration;
-        }
+        scanNow();
       } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
         resetBreaker();
       } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
@@ -258,20 +229,15 @@ export function createContentAutoPilot(env = {}) {
     observedShadowRoots: tabState.observedShadowRoots,
     onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
     onStopIndicatorRemoved: () => {
-      markDirty();
+      hasUnscannedMutation = true;
       scheduleDebouncedScan();
     },
-    onContentMutation: ({ isStructural = true } = {}) => {
+    onContentMutation: () => {
       tabState.lastDomMutationAt = getNow();
-      tabState.hasLiveSessionActivity = true;
-      markDirty();
+      hasUnscannedMutation = true;
 
       if (location?.pathname && location.pathname !== tabState.routePath) {
         handleRouteTransition(location.pathname);
-      }
-
-      if (!isStructural && !hasPendingDeferredScan) {
-        return;
       }
       scheduleDebouncedScan();
     },
@@ -324,14 +290,12 @@ export function createContentAutoPilot(env = {}) {
     if (cleanNext === tabState.routePath) return;
 
     cancelPendingActionTimers();
-    markDirty();
     tabState.routePath = cleanNext;
     tabState.consecutiveContinues = 0;
     tabState.lastResponseFingerprint = '';
     tabState.recentResponseFingerprints = [];
     tabState.lastResponseLength = 0;
     tabState.isStreamingActive = false;
-    tabState.hasLiveSessionActivity = false;
     if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
       tabState.breakerState = BREAKER_STATES.CLOSED;
       tabState.breakerReason = '';
@@ -415,7 +379,6 @@ export function createContentAutoPilot(env = {}) {
       return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
     }
 
-    const scanStartGen = domGeneration;
     const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
     if (needsHistoricalCapture) {
@@ -428,19 +391,16 @@ export function createContentAutoPilot(env = {}) {
 
     tabState.isStreamingActive = pageSnapshot.isStreaming;
     if (pageSnapshot.isStreaming) {
-      tabState.hasLiveSessionActivity = true;
     }
 
     const nowMs = getNow();
     const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
-    pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
 
     const cooldownRetryMs = Number(actions.cooldownRetryMs) || 0;
     const settleRetryMs = Number(actions.settleRetryMs) || 0;
     if (actions.length === 0 && (cooldownRetryMs > 0 || settleRetryMs > 0)) {
       if (cooldownRetryMs > 0) {
         scheduleDeferTick(cooldownRetryMs, 'cooldown_wait');
-        lastScannedGeneration = scanStartGen;
       } else {
         scheduleDeferTick(settleRetryMs, 'animation_settle');
       }
@@ -485,12 +445,9 @@ export function createContentAutoPilot(env = {}) {
 
       if (evalResult.decision === 'EXECUTE_NOW') {
         tabState.isStreamingActive = false;
-        tabState.hasLiveSessionActivity = true;
-        const clickedAt = getNow();
+          const clickedAt = getNow();
         tabState.clickedCooldownMap.set(candidate.button, clickedAt);
-        pendingCooldownExpiresAtMs = clickedAt + policy.elementCooldownMs;
-        markDirty();
-        executed += 1;
+            executed += 1;
 
         const isHiddenTab = doc?.hidden === true;
         const candidateInsideModal = Boolean(
@@ -551,18 +508,14 @@ export function createContentAutoPilot(env = {}) {
       scheduleDeferTick(settleRetryMs, 'animation_settle');
     }
 
-    if (executed === 0 && deferred === 0) {
-      lastScannedGeneration = scanStartGen;
-    }
-
     return { executed, deferred, tripped, blocked: false, actionsCount: actions.length };
   }
 
   function start() {
     if (started || contextInvalidated) return;
     started = true;
+    tabState.lastDomMutationAt = getNow();
     tabState.routePath = location?.pathname || tabState.routePath;
-    markDirty();
 
     if (!isEffectiveEnabled() && doc?.body) {
       markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
@@ -588,7 +541,6 @@ export function createContentAutoPilot(env = {}) {
 
   function updatePolicy(nextPolicy) {
     policy = normalizePolicyConfig(nextPolicy);
-    markDirty();
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
@@ -599,7 +551,6 @@ export function createContentAutoPilot(env = {}) {
 
   function setTabOverride(enabledOrNull) {
     tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
-    markDirty();
     if (!isEffectiveEnabled()) {
       cancelPendingActionTimers();
     }
@@ -612,7 +563,6 @@ export function createContentAutoPilot(env = {}) {
     const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
     const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
     policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
-    markDirty();
     emitState({ force: true });
     return nextTier;
   }
@@ -621,19 +571,16 @@ export function createContentAutoPilot(env = {}) {
     resetTabBreaker(tabState);
     tabState.subframeBreakerState = BREAKER_STATES.CLOSED;
     tabState.subframeBreakerReason = '';
-    markDirty();
     syncKeepaliveState();
     emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
   function notifyUserPromptSubmitted() {
-    markDirty();
     tabState.consecutiveContinues = 0;
     tabState.lastResponseFingerprint = '';
     tabState.recentResponseFingerprints = [];
     tabState.lastResponseLength = 0;
-    tabState.hasLiveSessionActivity = true;
     if (
       tabState.breakerState === BREAKER_STATES.TRIPPED_CAP ||
       tabState.breakerState === BREAKER_STATES.TRIPPED_STAGNANT
@@ -649,8 +596,6 @@ export function createContentAutoPilot(env = {}) {
     if (!started || contextInvalidated) return;
     const newlyObserved = domMonitor.attachShadowObservers(doc?.body);
     if (newlyObserved === 0) return;
-    tabState.hasLiveSessionActivity = true;
-    markDirty();
     scheduleDebouncedScan();
   }
 
@@ -663,8 +608,7 @@ export function createContentAutoPilot(env = {}) {
       emitState({ force: true });
     }
     if (doc?.hidden !== true && isEffectiveEnabled()) {
-      markDirty();
-      scanNow();
+        scanNow();
     }
   }
 
@@ -674,9 +618,7 @@ export function createContentAutoPilot(env = {}) {
       transport.ensureConnected();
       if (started) {
         pulseHiddenRaf();
-        if (doc?.hidden === true || shouldScanOnWakePulse()) {
-          scanNow();
-        }
+        scanNow();
       }
       emitState({ force: true });
       sendResponse?.({ ok: true, telemetry: getStateSnapshot() });

@@ -1,7 +1,6 @@
 import {
   findAncestorAcrossShadow,
   getUpperTag,
-  isButtonCandidateElement,
   isExcludedSubtreeNode,
 } from '../shared/dom-walker.mjs';
 import { isStopOrStreamingElement } from './circuit-breaker.mjs';
@@ -13,20 +12,6 @@ const OBSERVER_OPTIONS = {
   attributes: true,
   attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
 };
-
-const PURE_PROSE_LEAF_TAGS = new Set([
-  'P',
-  'SPAN',
-  'STRONG',
-  'EM',
-  'B',
-  'I',
-  'CODE',
-  'PRE',
-  'BR',
-  'HR',
-  'LI',
-]);
 
 function isExcludedOrHudTarget(node) {
   if (!node) return true;
@@ -46,28 +31,6 @@ function containsUserQueryElement(node) {
     }
   }
   return false;
-}
-
-function isInsideInteractiveControl(node) {
-  if (!node) return false;
-  const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-  if (!el) return false;
-  return Boolean(findAncestorAcrossShadow(el, (anc) => isButtonCandidateElement(anc)));
-}
-
-function isPureProseElementAddition(el) {
-  const tag = getUpperTag(el);
-  if (!PURE_PROSE_LEAF_TAGS.has(tag) || el.shadowRoot) return false;
-  if (isInsideInteractiveControl(el)) return false;
-  if (typeof el.getAttribute === 'function' && el.getAttribute('role') !== null) {
-    return false;
-  }
-  const children = el.childNodes;
-  if (!children || children.length === 0) return true;
-  for (let i = 0; i < children.length; i++) {
-    if (children[i] && children[i].nodeType !== 3) return false;
-  }
-  return true;
 }
 
 function containsStopElement(node) {
@@ -152,7 +115,6 @@ export function createDomMutationMonitor({
   function handleMutations(mutations) {
     if (!active) return;
     let hasContentMutation = false;
-    let hasStructuralOrControlMutation = false;
     let userSubmittedPrompt = false;
     let stopRemoved = false;
 
@@ -161,8 +123,7 @@ export function createDomMutationMonitor({
         const m = mutations[i];
         if (!m) continue;
 
-        const isAttrMutation = m.type === 'attributes';
-        if (isAttrMutation && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
+        if (m.type === 'attributes' && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
           stopRemoved = true;
         }
         if (m.removedNodes && m.removedNodes.length > 0) {
@@ -172,53 +133,30 @@ export function createDomMutationMonitor({
               if (containsStopElement(rem)) {
                 stopRemoved = true;
               } else if (!isExcludedOrHudTarget(m.target)) {
-                hasStructuralOrControlMutation = true;
+                hasContentMutation = true;
               }
             }
           }
         }
 
         if (m.addedNodes && m.addedNodes.length > 0) {
-          let sawOnlyTextOrPureProse = true;
           for (let j = 0; j < m.addedNodes.length; j++) {
             const added = m.addedNodes[j];
             if (!added) continue;
             if (added.nodeType === 1) {
               if (containsUserQueryElement(added)) {
                 userSubmittedPrompt = true;
-                sawOnlyTextOrPureProse = false;
               }
               if (!isExcludedOrHudTarget(added)) {
                 hasContentMutation = true;
-                if (!isPureProseElementAddition(added)) {
-                  sawOnlyTextOrPureProse = false;
-                  hasStructuralOrControlMutation = true;
-                  attachShadowObservers(added);
-                }
+                attachShadowObservers(added);
               }
             } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
               hasContentMutation = true;
-              if (isInsideInteractiveControl(m.target)) {
-                sawOnlyTextOrPureProse = false;
-                hasStructuralOrControlMutation = true;
-              }
-            }
-          }
-          if (!sawOnlyTextOrPureProse && !isExcludedOrHudTarget(m.target)) {
-            hasStructuralOrControlMutation = true;
-          }
-        } else if (m.type === 'characterData') {
-          if (m.target && !isExcludedOrHudTarget(m.target)) {
-            hasContentMutation = true;
-            if (isInsideInteractiveControl(m.target)) {
-              hasStructuralOrControlMutation = true;
             }
           }
         } else if (m.target && !isExcludedOrHudTarget(m.target)) {
           hasContentMutation = true;
-          if (isAttrMutation || !m.addedNodes || m.addedNodes.length === 0) {
-            hasStructuralOrControlMutation = true;
-          }
           if (m.target.nodeType === 1 && m.target.shadowRoot) {
             attachShadowObservers(m.target);
           }
@@ -226,16 +164,13 @@ export function createDomMutationMonitor({
       }
     } else {
       hasContentMutation = true;
-      hasStructuralOrControlMutation = true;
     }
 
     if (userSubmittedPrompt) {
       onUserPromptSubmitted?.();
     }
     if (hasContentMutation || userSubmittedPrompt) {
-      onContentMutation?.({
-        isStructural: hasStructuralOrControlMutation || userSubmittedPrompt,
-      });
+      onContentMutation?.();
     } else if (stopRemoved) {
       onStopIndicatorRemoved?.();
     }

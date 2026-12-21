@@ -333,10 +333,9 @@ export function selectBestActions(
   }
 
   const recentMutationAgeMs =
-    tabState?.hasLiveSessionActivity && typeof tabState.lastDomMutationAt === 'number'
+    typeof tabState?.lastDomMutationAt === 'number'
       ? Math.max(0, nowMs - tabState.lastDomMutationAt)
       : Infinity;
-  const settlingFirstSeenMap = tabState?.settlingFirstSeenMap ?? null;
 
   const bestByGroup = new Map();
   let hasSettlingCandidate = false;
@@ -354,11 +353,7 @@ export function selectBestActions(
     if (isDisabledElement(btn) || !isElementVisibleAndEnabled(btn)) {
       if (
         !hasSettlingCandidate &&
-        isCandidateTemporarilySettling(btn, {
-          nowMs,
-          recentMutationAgeMs,
-          settlingFirstSeenMap,
-        }) &&
+        isCandidateTemporarilySettling(btn, { recentMutationAgeMs }) &&
         isSafeActionContext(btn, matchInfo, pathname)
       ) {
         hasSettlingCandidate = true;

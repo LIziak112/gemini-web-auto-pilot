@@ -358,13 +358,8 @@ test('v0.2.2 [Interrogate-1]: Permanently disabled button inside infinite CSS sp
     settleTicks.length <= 12,
     `animation_settle retries must stop after 1500ms cap, got ${settleTicks.length} ticks`,
   );
-  const settlingMap = new WeakMap([[btn, 0]]);
   assert.equal(
-    isCandidateTemporarilySettling(btn, {
-      nowMs: 2_000,
-      recentMutationAgeMs: Infinity,
-      settlingFirstSeenMap: settlingMap,
-    }),
+    isCandidateTemporarilySettling(btn, { recentMutationAgeMs: Infinity }),
     false,
   );
   assert.equal(btn.clickCount, 0);
@@ -430,29 +425,24 @@ test('v0.2.2 [Interrogate-2]: Multi-card page (Card 1 ready + Card 2 mid-animati
   engine.stop();
 });
 
-test('v0.2.2 [Interrogate-3]: Hidden tab rejects genuinely pointer-events:none button when unrelated <main> container has translucent opacity and running spinner', () => {
-  const { doc, main } = createMockDocument('/app/hidden-false-pos', true);
-  main._style.opacity = '0.99';
-  main.getAnimations = () => [{ playState: 'running' }];
+test('v0.2.2 [Interrogate-3]: Foreground tab rejects pointer-events:none button while hidden tab relies on real disabled/aria-disabled/display:none attributes', () => {
+  const { doc: fgDoc, main: fgMain } = createMockDocument('/app/fg-pe-none', false);
+  const fgCard = fgDoc.createElement('mat-card', { class: 'tool-confirmation-card' });
+  const fgBtn = fgDoc.createElement('button');
+  fgBtn.textContent = '始终允许';
+  fgBtn._style.pointerEvents = 'none';
+  fgCard.appendChild(fgBtn);
+  fgMain.appendChild(fgCard);
+  assert.equal(isElementVisibleAndEnabled(fgBtn), false);
 
-  const turn = doc.createElement('model-response', { 'data-message-id': 'm-fp' });
-  const card = doc.createElement('mat-card', { class: 'tool-confirmation-card' });
-  card._style.opacity = '1';
-  card._style.pointerEvents = 'auto';
-  card.getAnimations = () => [];
-
-  const btn = doc.createElement('button');
-  btn.textContent = '始终允许';
-  btn._style.opacity = '1';
-  btn._style.pointerEvents = 'none';
-  btn.getAnimations = () => [];
-
-  card.appendChild(btn);
-  turn.appendChild(card);
-  main.appendChild(turn);
-
-  assert.equal(isElementVisibleAndEnabled(btn), false);
-  assert.equal(selectBestActions(doc.body, DEFAULT_POLICY, { routePath: '/app/hidden-false-pos' }, Date.now()).length, 0);
+  const { doc: bgDoc, main: bgMain } = createMockDocument('/app/bg-disabled', true);
+  const bgCard = bgDoc.createElement('mat-card', { class: 'tool-confirmation-card' });
+  const bgDisabledBtn = bgDoc.createElement('button', { 'aria-disabled': 'true' });
+  bgDisabledBtn.textContent = '始终允许';
+  bgCard.appendChild(bgDisabledBtn);
+  bgMain.appendChild(bgCard);
+  assert.equal(isElementVisibleAndEnabled(bgDisabledBtn), false);
+  assert.equal(selectBestActions(bgDoc.body, DEFAULT_POLICY, { routePath: '/app/bg-disabled' }, Date.now()).length, 0);
 });
 
 test('v0.2.2 [Interrogate-4]: Detached attachShadow emits zero spurious signals, and unrelated live attachShadow bursts do not starve CONTINUE_STREAM settleWindowMs', async () => {

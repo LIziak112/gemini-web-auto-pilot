@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Web Auto-Pilot",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Auto-approves bilingual (CN/EN) tool permissions and advances Task Mode & Agent workflows across background Gemini tabs.",
   "minimum_chrome_version": "116",
   "icons": {

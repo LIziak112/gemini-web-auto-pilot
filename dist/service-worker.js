@@ -165,11 +165,9 @@ const __gwap_m0_contracts = (() => {
       tabEnabledOverride,
       initialHistoricalNodes: new WeakSet(),
       clickedCooldownMap: new WeakMap(),
-      settlingFirstSeenMap: new WeakMap(),
       observedShadowRoots: new WeakSet(),
       lastDomMutationAt: nowMs,
       isStreamingActive: false,
-      hasLiveSessionActivity: false,
       consecutiveContinues: 0,
       approvedCount,
       subframeApprovedCount: 0,
@@ -1328,10 +1326,7 @@ const __gwap_m4_service_worker = (() => {
   const { TabRegistry } = __gwap_m3_tab_registry;
 
   const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
-  const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
   const UPDATE_QUIET_WINDOW_MS = 15_000;
-  const ACTIVE_WINDOW_MS = 90_000;
-  const COLD_IDLE_WINDOW_MS = 300_000;
   const HEAL_REINJECT_COOLDOWN_MS = 2_000;
   const HEAL_PING_TIMEOUT_MS = 400;
 
@@ -1416,8 +1411,6 @@ const __gwap_m4_service_worker = (() => {
 
     const computeDesiredPollIntervalMs = () => {
       if (disposed || !policy.globalEnabled) return 0;
-      const now = getNow();
-      let hasWarmTab = false;
 
       for (const entry of registry.tabs.values()) {
         if (entry.discarded || entry.frozen) continue;
@@ -1425,28 +1418,10 @@ const __gwap_m4_service_worker = (() => {
         if (!hasAnyPort) continue;
         if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
         if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
-        // Foreground visible tabs (isHidden === false) run native MutationObserver & timers unthrottled;
-        // avoid spinning a no-op setInterval inside SW unless background/unknown tabs or scheduled timers exist.
         if (entry.isHidden === false && entry.timers.size === 0) continue;
-
-        let subframeStreaming = false;
-        if (entry.subframePorts?.size > 0) {
-          for (const sub of entry.subframePorts.values()) {
-            if (sub.isStreamingActive) {
-              subframeStreaming = true;
-              break;
-            }
-          }
-        }
-        const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
-        if (entry.isStreamingActive || subframeStreaming || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
-          return SW_ACTIVE_POLL_INTERVAL_MS;
-        }
-        if (idleMs < COLD_IDLE_WINDOW_MS) {
-          hasWarmTab = true;
-        }
+        return SW_ACTIVE_POLL_INTERVAL_MS;
       }
-      return hasWarmTab ? SW_WARM_IDLE_POLL_INTERVAL_MS : 0;
+      return 0;
     };
 
     const stopActivePoll = () => {
@@ -2409,8 +2384,8 @@ const __gwap_m4_service_worker = (() => {
     initBackgroundServiceWorker();
   }
 
-  return Object.freeze({ SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker });
+  return Object.freeze({ SW_ACTIVE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker });
 })();
 
-const { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker } = __gwap_m4_service_worker;
-export { SW_ACTIVE_POLL_INTERVAL_MS, SW_WARM_IDLE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker };
+const { SW_ACTIVE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker } = __gwap_m4_service_worker;
+export { SW_ACTIVE_POLL_INTERVAL_MS, UPDATE_QUIET_WINDOW_MS, initBackgroundServiceWorker };

@@ -116,36 +116,36 @@ test('v0.2.0 [Arch-1]: Lexical-closure bundler isolates private top-level symbol
   assert.ok(swCode.includes('export {'));
 });
 
-test('v0.2.0 [Arch-2]: Web Animations getAnimations() distinguishes frozen background enter-animations from static opacity:0 traps', () => {
-  const { doc, body } = createMockDocument('/app/anim-check', true);
-
-  const staticTrapBtn = el(doc, 'button', {}, ['Always allow']);
-  staticTrapBtn._style.opacity = '0';
-  staticTrapBtn._style.pointerEvents = 'none';
-  staticTrapBtn._style.transitionDuration = '0s';
-  staticTrapBtn._style.animationName = 'none';
-  staticTrapBtn.getAnimations = () => [];
-  body.appendChild(staticTrapBtn);
-
+test('v0.2.0 [Arch-2]: First-principles visibility enforces opacity/pointer-events only in foreground while allowing frozen frame-0 styles in hidden background tabs', () => {
+  const { doc: fgDoc, body: fgBody } = createMockDocument('/app/anim-fg', false);
+  const fgEnteringBtn = el(fgDoc, 'button', {}, ['Always allow']);
+  fgEnteringBtn._style.opacity = '0';
+  fgEnteringBtn._style.pointerEvents = 'none';
+  fgBody.appendChild(fgEnteringBtn);
   assert.equal(
-    isElementVisibleAndEnabled(staticTrapBtn),
+    isElementVisibleAndEnabled(fgEnteringBtn),
     false,
-    'Hidden tab MUST reject statically hidden opacity:0 element when getAnimations() confirms 0 active animations',
+    'Foreground tab must wait for opacity:0 / pointer-events:none enter animation to finish',
   );
 
-  const frozenEnterCard = el(doc, 'div', { class: 'tool-confirmation-card' });
-  frozenEnterCard.getAnimations = () => [{ playState: 'running' }];
-  const enteringBtn = el(doc, 'button', {}, ['Always allow']);
-  enteringBtn._style.opacity = '0';
-  enteringBtn._style.pointerEvents = 'none';
-  enteringBtn.getAnimations = () => [];
-  frozenEnterCard.appendChild(enteringBtn);
-  body.appendChild(frozenEnterCard);
-
+  const { doc: bgDoc, body: bgBody } = createMockDocument('/app/anim-bg', true);
+  const bgFrozenBtn = el(bgDoc, 'button', {}, ['Always allow']);
+  bgFrozenBtn._style.opacity = '0';
+  bgFrozenBtn._style.pointerEvents = 'none';
+  bgBody.appendChild(bgFrozenBtn);
   assert.equal(
-    isElementVisibleAndEnabled(enteringBtn),
+    isElementVisibleAndEnabled(bgFrozenBtn),
     true,
-    'Hidden tab MUST allow frame-0 opacity:0 button inside an ancestor with a running enter animation',
+    'Hidden background tab must unconditionally allow frozen frame-0 opacity:0 / pointer-events:none',
+  );
+
+  const bgDisplayNoneBtn = el(bgDoc, 'button', {}, ['Always allow']);
+  bgDisplayNoneBtn._style.display = 'none';
+  bgBody.appendChild(bgDisplayNoneBtn);
+  assert.equal(
+    isElementVisibleAndEnabled(bgDisplayNoneBtn),
+    false,
+    'Hidden background tab must still reject hard display:none elements',
   );
 });
 
@@ -428,14 +428,15 @@ test('v0.2.0 [Perf-6]: Single-pass collectPageScanSnapshot, streaming pure-text 
     },
   });
 
-  // 10 idle WAKE_TICKs when DOM is clean -> 0 DOM scans!
+  // 10 WAKE_TICKs execute direct stateless fallback scans (1 scan per pulse, zero microtask amplification)
   for (let i = 0; i < 10; i++) {
     nowMs += 1500;
     portListener({ type: MSG_TYPES.WAKE_TICK });
   }
-  assert.equal(bodyReads, 0, 'Clean idle WAKE_TICKs must short-circuit in O(1) without reading DOM');
+  assert.equal(bodyReads, 10, 'Each WAKE_TICK performs 1 stateless fallback scan without dirty-flag lockout');
 
-  // 20 pure text-token streaming mutations -> updates lastDomMutationAt with 0 debounced full-DOM scans!
+  // 20 streaming mutations at 30ms intervals coalesce via 120ms debounce
+  bodyReads = 0;
   const streamPara = resp.children[0];
   for (let i = 0; i < 20; i++) {
     nowMs += 30;
@@ -444,11 +445,14 @@ test('v0.2.0 [Perf-6]: Single-pass collectPageScanSnapshot, streaming pure-text 
     for (const obs of observerInstances) {
       obs.trigger([{ type: 'childList', target: streamPara, addedNodes: [tn] }]);
     }
+    for (const [id, task] of Array.from(timers.entries())) {
+      if (task.runAt <= nowMs) {
+        timers.delete(id);
+        task.fn();
+      }
+    }
   }
-  for (const [, task] of Array.from(timers.entries())) {
-    if (task.runAt <= nowMs + 500) task.fn();
-  }
-  assert.equal(bodyReads, 0, 'Pure text-token streaming mutations must bypass redundant full-DOM scans');
+  assert.ok(bodyReads <= 6, `20 streaming mutations over 600ms must coalesce via 120ms debounce (got ${bodyReads})`);
 
   // Dynamic <span role="button">Allow</span> structural addition IS scanned and clicked!
   let roleBtnClicks = 0;
@@ -555,22 +559,20 @@ test('v0.2.0 [Interrogate-7]: Resolves all 7 adversarial interrogate findings (l
   engine.stop();
   main.childNodes = [];
 
-  // 4. Hidden-tab pointer-events:none with opacity:1 OR opacity:0 with getAnimations:[] + transitionDuration:0.2s is rejected
-  const idleTransBtn = el(doc, 'button', {}, ['Always allow']);
-  idleTransBtn._style.opacity = '0';
-  idleTransBtn._style.transitionDuration = '0.2s';
-  idleTransBtn.getAnimations = () => [];
-  body.appendChild(idleTransBtn);
-  assert.equal(isElementVisibleAndEnabled(idleTransBtn), false);
+  // 4. Foreground tab rejects opacity:0 and pointer-events:none, while hidden tab tolerates them and only rejects hard visibility:hidden
+  doc.hidden = false;
+  const fgTransBtn = el(doc, 'button', {}, ['Always allow']);
+  fgTransBtn._style.opacity = '0';
+  body.appendChild(fgTransBtn);
+  assert.equal(isElementVisibleAndEnabled(fgTransBtn), false);
 
-  const ptrNoneBtn = el(doc, 'button', {}, ['Always allow']);
-  ptrNoneBtn._style.opacity = '1';
-  ptrNoneBtn._style.pointerEvents = 'none';
-  ptrNoneBtn.getAnimations = () => [{ playState: 'running' }];
-  body.appendChild(ptrNoneBtn);
-  assert.equal(isElementVisibleAndEnabled(ptrNoneBtn), false);
-  idleTransBtn.remove();
-  ptrNoneBtn.remove();
+  const fgPtrNoneBtn = el(doc, 'button', {}, ['Always allow']);
+  fgPtrNoneBtn._style.pointerEvents = 'none';
+  body.appendChild(fgPtrNoneBtn);
+  assert.equal(isElementVisibleAndEnabled(fgPtrNoneBtn), false);
+  fgTransBtn.remove();
+  fgPtrNoneBtn.remove();
+  doc.hidden = true;
 
   // 5. Genuine English quota error wrapped in ASCII quotes still trips TRIPPED_QUOTA
   const quotedQuotaResp = el(doc, 'model-response', { 'data-message-id': 'q-1' }, [

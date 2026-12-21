@@ -168,11 +168,9 @@
         tabEnabledOverride,
         initialHistoricalNodes: new WeakSet(),
         clickedCooldownMap: new WeakMap(),
-        settlingFirstSeenMap: new WeakMap(),
         observedShadowRoots: new WeakSet(),
         lastDomMutationAt: nowMs,
         isStreamingActive: false,
-        hasLiveSessionActivity: false,
         consecutiveContinues: 0,
         approvedCount,
         subframeApprovedCount: 0,
@@ -434,15 +432,7 @@
       'SVG',
     ]);
 
-    const ANIMATION_CHAIN_STOP_TAGS = new Set([
-      'MAIN',
-      'CHAT-WINDOW',
-      'BODY',
-      'HTML',
-    ]);
-
-    const MAX_ANIMATED_SETTLE_WINDOW_MS = 1500;
-    const MAX_PLAIN_SETTLE_WINDOW_MS = 500;
+    const MAX_SETTLE_WINDOW_MS = 1500;
 
     const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
@@ -818,55 +808,6 @@
       return null;
     }
 
-    function inspectEnterAnimationChain(btn, win) {
-      let sawAnimationApi = false;
-      let hasActiveAnimation = false;
-      let hasCoupledAnimatedFadeNode = false;
-      let cur = btn;
-      let depth = 0;
-
-      while (cur && depth < 16) {
-        if (cur.nodeType === 1) {
-          const tag = getUpperTag(cur);
-          if (cur !== btn && ANIMATION_CHAIN_STOP_TAGS.has(tag)) {
-            break;
-          }
-
-          let nodeHasActiveAnim = false;
-          if (typeof cur.getAnimations === 'function') {
-            sawAnimationApi = true;
-            try {
-              const anims = cur.getAnimations();
-              if (
-                Array.isArray(anims) &&
-                anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-              ) {
-                nodeHasActiveAnim = true;
-                hasActiveAnimation = true;
-              }
-            } catch {
-              // ignore restricted animation inspection
-            }
-          }
-
-          if (nodeHasActiveAnim && !hasCoupledAnimatedFadeNode && win && typeof win.getComputedStyle === 'function') {
-            try {
-              const st = win.getComputedStyle(cur);
-              if (st && Number.parseFloat(st.opacity ?? '1') < 1) {
-                hasCoupledAnimatedFadeNode = true;
-              }
-            } catch {
-              // ignore detached style inspection
-            }
-          }
-        }
-        cur = getParentAcrossShadow(cur);
-        depth += 1;
-      }
-
-      return { sawAnimationApi, hasActiveAnimation, hasCoupledAnimatedFadeNode };
-    }
-
     function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) {
       if (el.inert === true) return true;
       if (typeof el.getAttribute === 'function') {
@@ -899,94 +840,6 @@
       return false;
     }
 
-    function parseCssTimeTokenMs(rawToken) {
-      if (typeof rawToken !== 'string') return 0;
-      const token = rawToken.trim().toLowerCase();
-      if (!token) return 0;
-      const val = Number.parseFloat(token);
-      if (!Number.isFinite(val) || val <= 0) return 0;
-      return token.endsWith('ms') ? val : token.endsWith('s') ? val * 1000 : 0;
-    }
-
-    function hasOpacityTransitionConfig(st) {
-      if (!st || typeof st.transitionDuration !== 'string' || st.transitionDuration.length === 0) {
-        return false;
-      }
-      const durations = st.transitionDuration.split(',');
-      const rawProp = typeof st.transitionProperty === 'string' ? st.transitionProperty.trim() : '';
-      if (!rawProp) {
-        for (let i = 0; i < durations.length; i++) {
-          if (parseCssTimeTokenMs(durations[i]) > 0) return true;
-        }
-        return false;
-      }
-      const props = rawProp.split(',');
-      for (let i = 0; i < props.length; i++) {
-        const prop = props[i].trim().toLowerCase();
-        if (prop !== 'all' && prop !== 'opacity') continue;
-        const durToken = durations[i % durations.length];
-        if (parseCssTimeTokenMs(durToken) > 0) return true;
-      }
-      return false;
-    }
-
-    function isApprovalCardAncestorElement(el) {
-      if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') return false;
-      const testId = String(el.getAttribute('data-test-id') || '').toLowerCase();
-      if (
-        testId === 'confirmation-action-card' ||
-        testId === 'confirmation-card' ||
-        testId.includes('confirmation-action-card') ||
-        testId.includes('tool-confirmation') ||
-        testId.includes('approval-card')
-      ) {
-        return true;
-      }
-      const cardStyle = String(el.getAttribute('data-card-style') || '').toLowerCase();
-      return cardStyle.includes('approval') || cardStyle.includes('confirmation');
-    }
-
-    function isInheritedApprovalCardTransition(btn, win, hasActiveAnimation) {
-      if (!win || typeof win.getComputedStyle !== 'function') return false;
-      if (typeof btn?.getAttribute === 'function' && btn.getAttribute('data-gwap-clicked-at')) {
-        return false;
-      }
-      const approvalCard = findAncestorAcrossShadow(
-        btn,
-        (el) => el !== btn && isApprovalCardAncestorElement(el),
-      );
-      if (!approvalCard) return false;
-
-      // Every ancestor from btn's parent up to approvalCard MUST carry pointer-events:none so that
-      // a button or nested wrapper disabled independently inside a pointer-events:auto card is rejected.
-      let cur = getParentAcrossShadow(btn);
-      if (!cur) return false;
-      let reachedCard = false;
-      let depth = 0;
-      while (cur && depth < 16) {
-        if (cur.nodeType === 1) {
-          const st = win.getComputedStyle(cur);
-          if (!st || st.pointerEvents !== 'none') return false;
-        }
-        if (cur === approvalCard) {
-          reachedCard = true;
-          break;
-        }
-        cur = getParentAcrossShadow(cur);
-        depth += 1;
-      }
-      if (!reachedCard) return false;
-
-      if (hasActiveAnimation) return true;
-
-      const cardStyle = win.getComputedStyle(approvalCard);
-      return Boolean(
-        cardStyle &&
-          Number.parseFloat(cardStyle.opacity ?? '1') === 0 &&
-          hasOpacityTransitionConfig(cardStyle),
-      );
-    }
-
     function isElementVisibleAndEnabled(btn) {
       if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
@@ -1009,30 +862,23 @@
       );
       if (blockedAncestor) return false;
 
-      if (win && typeof win.getComputedStyle === 'function') {
-        const style = win.getComputedStyle(btn);
-        if (style) {
-          const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
-          const isPointerNone = style.pointerEvents === 'none';
-          if (isZeroOpacity || isPointerNone) {
-            if (!isHiddenTab) return false;
-            const chain = inspectEnterAnimationChain(btn, win);
-            if (isZeroOpacity) {
-              const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
-              if (!animAllowed) return false;
-            } else if (!chain.hasCoupledAnimatedFadeNode) {
-              if (!isInheritedApprovalCardTransition(btn, win, chain.hasActiveAnimation)) {
-                return false;
-              }
-            }
+      // In hidden background tabs, Chromium freezes CSS animations/transitions and IntersectionObservers
+      // at frame 0. Only enforce opacity, pointer-events, and bounding-box checks in foreground tabs.
+      if (!isHiddenTab) {
+        if (win && typeof win.getComputedStyle === 'function') {
+          const style = win.getComputedStyle(btn);
+          if (
+            style &&
+            (Number.parseFloat(style.opacity ?? '1') === 0 || style.pointerEvents === 'none')
+          ) {
+            return false;
           }
         }
-      }
-
-      if (!isHiddenTab && typeof btn.getBoundingClientRect === 'function') {
-        const rect = btn.getBoundingClientRect();
-        if (rect && (rect.width < 6 || rect.height < 6)) {
-          return false;
+        if (typeof btn.getBoundingClientRect === 'function') {
+          const rect = btn.getBoundingClientRect();
+          if (rect && (rect.width < 6 || rect.height < 6)) {
+            return false;
+          }
         }
       }
 
@@ -1046,36 +892,15 @@
 
     function isCandidateTemporarilySettling(
       btn,
-      { nowMs = Date.now(), recentMutationAgeMs = Infinity, settlingFirstSeenMap = null } = {},
+      { recentMutationAgeMs = Infinity } = {},
     ) {
-      if (!btn || btn.isConnected === false) return false;
-
+      if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
       const doc = btn.ownerDocument || globalThis.document;
+      if (doc?.hidden === true) return false;
+      if (!(recentMutationAgeMs < MAX_SETTLE_WINDOW_MS)) return false;
+
       const win = doc?.defaultView || globalThis.window;
-
-      if (findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true))) {
-        return false;
-      }
-
-      const chain = inspectEnterAnimationChain(btn, win);
-      if (!chain.hasActiveAnimation && !(recentMutationAgeMs < MAX_PLAIN_SETTLE_WINDOW_MS)) {
-        return false;
-      }
-
-      const maxSettleWindowMs = chain.hasActiveAnimation
-        ? MAX_ANIMATED_SETTLE_WINDOW_MS
-        : MAX_PLAIN_SETTLE_WINDOW_MS;
-
-      if (settlingFirstSeenMap && typeof settlingFirstSeenMap.get === 'function') {
-        let firstSeenAt = settlingFirstSeenMap.get(btn);
-        if (firstSeenAt === undefined) {
-          firstSeenAt = nowMs;
-          settlingFirstSeenMap.set(btn, firstSeenAt);
-        }
-        return Math.max(0, nowMs - firstSeenAt) < maxSettleWindowMs;
-      }
-
-      return recentMutationAgeMs < maxSettleWindowMs;
+      return !findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true));
     }
 
     function hasEditableTextInputsDeep(container) {
@@ -1739,10 +1564,9 @@
       }
 
       const recentMutationAgeMs =
-        tabState?.hasLiveSessionActivity && typeof tabState.lastDomMutationAt === 'number'
+        typeof tabState?.lastDomMutationAt === 'number'
           ? Math.max(0, nowMs - tabState.lastDomMutationAt)
           : Infinity;
-      const settlingFirstSeenMap = tabState?.settlingFirstSeenMap ?? null;
 
       const bestByGroup = new Map();
       let hasSettlingCandidate = false;
@@ -1760,11 +1584,7 @@
         if (isDisabledElement(btn) || !isElementVisibleAndEnabled(btn)) {
           if (
             !hasSettlingCandidate &&
-            isCandidateTemporarilySettling(btn, {
-              nowMs,
-              recentMutationAgeMs,
-              settlingFirstSeenMap,
-            }) &&
+            isCandidateTemporarilySettling(btn, { recentMutationAgeMs }) &&
             isSafeActionContext(btn, matchInfo, pathname)
           ) {
             hasSettlingCandidate = true;
@@ -2533,7 +2353,7 @@
 
   // --- src/content/dom-observer.mjs ---
   const __gwap_m8_dom_observer = (() => {
-    const { findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
+    const { findAncestorAcrossShadow, getUpperTag, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
     const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
 
     const OBSERVER_OPTIONS = {
@@ -2543,20 +2363,6 @@
       attributes: true,
       attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'class', 'style'],
     };
-
-    const PURE_PROSE_LEAF_TAGS = new Set([
-      'P',
-      'SPAN',
-      'STRONG',
-      'EM',
-      'B',
-      'I',
-      'CODE',
-      'PRE',
-      'BR',
-      'HR',
-      'LI',
-    ]);
 
     function isExcludedOrHudTarget(node) {
       if (!node) return true;
@@ -2576,28 +2382,6 @@
         }
       }
       return false;
-    }
-
-    function isInsideInteractiveControl(node) {
-      if (!node) return false;
-      const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-      if (!el) return false;
-      return Boolean(findAncestorAcrossShadow(el, (anc) => isButtonCandidateElement(anc)));
-    }
-
-    function isPureProseElementAddition(el) {
-      const tag = getUpperTag(el);
-      if (!PURE_PROSE_LEAF_TAGS.has(tag) || el.shadowRoot) return false;
-      if (isInsideInteractiveControl(el)) return false;
-      if (typeof el.getAttribute === 'function' && el.getAttribute('role') !== null) {
-        return false;
-      }
-      const children = el.childNodes;
-      if (!children || children.length === 0) return true;
-      for (let i = 0; i < children.length; i++) {
-        if (children[i] && children[i].nodeType !== 3) return false;
-      }
-      return true;
     }
 
     function containsStopElement(node) {
@@ -2682,7 +2466,6 @@
       function handleMutations(mutations) {
         if (!active) return;
         let hasContentMutation = false;
-        let hasStructuralOrControlMutation = false;
         let userSubmittedPrompt = false;
         let stopRemoved = false;
 
@@ -2691,8 +2474,7 @@
             const m = mutations[i];
             if (!m) continue;
 
-            const isAttrMutation = m.type === 'attributes';
-            if (isAttrMutation && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
+            if (m.type === 'attributes' && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
               stopRemoved = true;
             }
             if (m.removedNodes && m.removedNodes.length > 0) {
@@ -2702,53 +2484,30 @@
                   if (containsStopElement(rem)) {
                     stopRemoved = true;
                   } else if (!isExcludedOrHudTarget(m.target)) {
-                    hasStructuralOrControlMutation = true;
+                    hasContentMutation = true;
                   }
                 }
               }
             }
 
             if (m.addedNodes && m.addedNodes.length > 0) {
-              let sawOnlyTextOrPureProse = true;
               for (let j = 0; j < m.addedNodes.length; j++) {
                 const added = m.addedNodes[j];
                 if (!added) continue;
                 if (added.nodeType === 1) {
                   if (containsUserQueryElement(added)) {
                     userSubmittedPrompt = true;
-                    sawOnlyTextOrPureProse = false;
                   }
                   if (!isExcludedOrHudTarget(added)) {
                     hasContentMutation = true;
-                    if (!isPureProseElementAddition(added)) {
-                      sawOnlyTextOrPureProse = false;
-                      hasStructuralOrControlMutation = true;
-                      attachShadowObservers(added);
-                    }
+                    attachShadowObservers(added);
                   }
                 } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
                   hasContentMutation = true;
-                  if (isInsideInteractiveControl(m.target)) {
-                    sawOnlyTextOrPureProse = false;
-                    hasStructuralOrControlMutation = true;
-                  }
-                }
-              }
-              if (!sawOnlyTextOrPureProse && !isExcludedOrHudTarget(m.target)) {
-                hasStructuralOrControlMutation = true;
-              }
-            } else if (m.type === 'characterData') {
-              if (m.target && !isExcludedOrHudTarget(m.target)) {
-                hasContentMutation = true;
-                if (isInsideInteractiveControl(m.target)) {
-                  hasStructuralOrControlMutation = true;
                 }
               }
             } else if (m.target && !isExcludedOrHudTarget(m.target)) {
               hasContentMutation = true;
-              if (isAttrMutation || !m.addedNodes || m.addedNodes.length === 0) {
-                hasStructuralOrControlMutation = true;
-              }
               if (m.target.nodeType === 1 && m.target.shadowRoot) {
                 attachShadowObservers(m.target);
               }
@@ -2756,16 +2515,13 @@
           }
         } else {
           hasContentMutation = true;
-          hasStructuralOrControlMutation = true;
         }
 
         if (userSubmittedPrompt) {
           onUserPromptSubmitted?.();
         }
         if (hasContentMutation || userSubmittedPrompt) {
-          onContentMutation?.({
-            isStructural: hasStructuralOrControlMutation || userSubmittedPrompt,
-          });
+          onContentMutation?.();
         } else if (stopRemoved) {
           onStopIndicatorRemoved?.();
         }
@@ -3188,21 +2944,16 @@
       let debounceTimer = null;
       let deferTimer = null;
       let hasPendingDeferredScan = false;
-      let pendingCooldownExpiresAtMs = 0;
+      let hasUnscannedMutation = false;
       let needsHistoricalCapture = false;
-      let domGeneration = 1;
-      let lastScannedGeneration = 0;
       let lastHiddenScheduleSentAt = -Infinity;
       let hasArmedHiddenMutationTick = false;
       let lastEmittedSignature = '';
       let postWakeMicrotaskInFlight = false;
-      let postWakeBaselineGen = 0;
       const pendingClickTimers = new Set();
 
       function schedulePostWakeMicrotaskScan() {
-        if (doc?.hidden !== true) return;
-        postWakeBaselineGen = domGeneration;
-        if (postWakeMicrotaskInFlight) return;
+        if (postWakeMicrotaskInFlight || doc?.hidden !== true) return;
         const enqueue =
           typeof win?.queueMicrotask === 'function'
             ? win.queueMicrotask.bind(win)
@@ -3218,22 +2969,16 @@
             postWakeMicrotaskInFlight = false;
             return;
           }
-          if (domGeneration !== postWakeBaselineGen) {
-            postWakeBaselineGen = domGeneration;
+          if (hasUnscannedMutation) {
             scanNow();
-            postWakeBaselineGen = domGeneration;
           }
-          if (hop < 8 && started && !contextInvalidated && doc?.hidden === true) {
+          if (hop < 6 && started && !contextInvalidated && doc?.hidden === true) {
             enqueue(stepCheck);
           } else {
             postWakeMicrotaskInFlight = false;
           }
         };
         enqueue(stepCheck);
-      }
-
-      function markDirty() {
-        domGeneration += 1;
       }
 
       function isEffectiveEnabled() {
@@ -3250,26 +2995,14 @@
         );
       }
 
-      function shouldScanOnWakePulse() {
-        const cooldownExpired =
-          pendingCooldownExpiresAtMs > 0 && getNow() >= pendingCooldownExpiresAtMs;
-        return (
-          hasPendingDeferredScan ||
-          cooldownExpired ||
-          tabState.isStreamingActive ||
-          domGeneration !== lastScannedGeneration ||
-          (location?.pathname || tabState.routePath) !== tabState.routePath
-        );
-      }
-
       function cancelPendingActionTimers() {
         clearTimer(debounceTimer);
         debounceTimer = null;
         clearTimer(deferTimer);
         deferTimer = null;
         hasPendingDeferredScan = false;
+        hasUnscannedMutation = false;
         hasArmedHiddenMutationTick = false;
-        pendingCooldownExpiresAtMs = 0;
         for (const handle of pendingClickTimers) {
           clearTimer(handle);
         }
@@ -3336,16 +3069,10 @@
               hasArmedHiddenMutationTick = false;
             }
             pulseHiddenRaf();
-            if (shouldScanOnWakePulse()) {
-              scanNow();
-              postWakeBaselineGen = domGeneration;
-            }
+            scanNow();
           } else if (msg.type === MSG_TYPES.PING) {
             pulseHiddenRaf();
-            if (doc?.hidden === true || shouldScanOnWakePulse()) {
-              scanNow();
-              postWakeBaselineGen = domGeneration;
-            }
+            scanNow();
           } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
             resetBreaker();
           } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
@@ -3386,20 +3113,15 @@
         observedShadowRoots: tabState.observedShadowRoots,
         onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
         onStopIndicatorRemoved: () => {
-          markDirty();
+          hasUnscannedMutation = true;
           scheduleDebouncedScan();
         },
-        onContentMutation: ({ isStructural = true } = {}) => {
+        onContentMutation: () => {
           tabState.lastDomMutationAt = getNow();
-          tabState.hasLiveSessionActivity = true;
-          markDirty();
+          hasUnscannedMutation = true;
 
           if (location?.pathname && location.pathname !== tabState.routePath) {
             handleRouteTransition(location.pathname);
-          }
-
-          if (!isStructural && !hasPendingDeferredScan) {
-            return;
           }
           scheduleDebouncedScan();
         },
@@ -3452,14 +3174,12 @@
         if (cleanNext === tabState.routePath) return;
 
         cancelPendingActionTimers();
-        markDirty();
         tabState.routePath = cleanNext;
         tabState.consecutiveContinues = 0;
         tabState.lastResponseFingerprint = '';
         tabState.recentResponseFingerprints = [];
         tabState.lastResponseLength = 0;
         tabState.isStreamingActive = false;
-        tabState.hasLiveSessionActivity = false;
         if (tabState.breakerState !== BREAKER_STATES.CLOSED) {
           tabState.breakerState = BREAKER_STATES.CLOSED;
           tabState.breakerReason = '';
@@ -3543,7 +3263,6 @@
           return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
         }
 
-        const scanStartGen = domGeneration;
         const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
         if (needsHistoricalCapture) {
@@ -3556,19 +3275,16 @@
 
         tabState.isStreamingActive = pageSnapshot.isStreaming;
         if (pageSnapshot.isStreaming) {
-          tabState.hasLiveSessionActivity = true;
         }
 
         const nowMs = getNow();
         const actions = selectBestActions(root, policy, tabState, nowMs, pageSnapshot);
-        pendingCooldownExpiresAtMs = Number(actions.cooldownExpiresAtMs) || 0;
 
         const cooldownRetryMs = Number(actions.cooldownRetryMs) || 0;
         const settleRetryMs = Number(actions.settleRetryMs) || 0;
         if (actions.length === 0 && (cooldownRetryMs > 0 || settleRetryMs > 0)) {
           if (cooldownRetryMs > 0) {
             scheduleDeferTick(cooldownRetryMs, 'cooldown_wait');
-            lastScannedGeneration = scanStartGen;
           } else {
             scheduleDeferTick(settleRetryMs, 'animation_settle');
           }
@@ -3613,12 +3329,9 @@
 
           if (evalResult.decision === 'EXECUTE_NOW') {
             tabState.isStreamingActive = false;
-            tabState.hasLiveSessionActivity = true;
-            const clickedAt = getNow();
+              const clickedAt = getNow();
             tabState.clickedCooldownMap.set(candidate.button, clickedAt);
-            pendingCooldownExpiresAtMs = clickedAt + policy.elementCooldownMs;
-            markDirty();
-            executed += 1;
+                executed += 1;
 
             const isHiddenTab = doc?.hidden === true;
             const candidateInsideModal = Boolean(
@@ -3679,18 +3392,14 @@
           scheduleDeferTick(settleRetryMs, 'animation_settle');
         }
 
-        if (executed === 0 && deferred === 0) {
-          lastScannedGeneration = scanStartGen;
-        }
-
         return { executed, deferred, tripped, blocked: false, actionsCount: actions.length };
       }
 
       function start() {
         if (started || contextInvalidated) return;
         started = true;
+        tabState.lastDomMutationAt = getNow();
         tabState.routePath = location?.pathname || tabState.routePath;
-        markDirty();
 
         if (!isEffectiveEnabled() && doc?.body) {
           markHistoricalContinueChips(collectCandidateButtonsFast(doc.body));
@@ -3716,7 +3425,6 @@
 
       function updatePolicy(nextPolicy) {
         policy = normalizePolicyConfig(nextPolicy);
-        markDirty();
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
@@ -3727,7 +3435,6 @@
 
       function setTabOverride(enabledOrNull) {
         tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
-        markDirty();
         if (!isEffectiveEnabled()) {
           cancelPendingActionTimers();
         }
@@ -3740,7 +3447,6 @@
         const idx = APPROVAL_TIER_ORDER.indexOf(policy.approvalTier);
         const nextTier = APPROVAL_TIER_ORDER[(idx + 1) % APPROVAL_TIER_ORDER.length];
         policy = normalizePolicyConfig({ ...policy, approvalTier: nextTier });
-        markDirty();
         emitState({ force: true });
         return nextTier;
       }
@@ -3749,19 +3455,16 @@
         resetTabBreaker(tabState);
         tabState.subframeBreakerState = BREAKER_STATES.CLOSED;
         tabState.subframeBreakerReason = '';
-        markDirty();
         syncKeepaliveState();
         emitState({ force: true });
         if (started && isEffectiveEnabled()) scanNow();
       }
 
       function notifyUserPromptSubmitted() {
-        markDirty();
         tabState.consecutiveContinues = 0;
         tabState.lastResponseFingerprint = '';
         tabState.recentResponseFingerprints = [];
         tabState.lastResponseLength = 0;
-        tabState.hasLiveSessionActivity = true;
         if (
           tabState.breakerState === BREAKER_STATES.TRIPPED_CAP ||
           tabState.breakerState === BREAKER_STATES.TRIPPED_STAGNANT
@@ -3777,8 +3480,6 @@
         if (!started || contextInvalidated) return;
         const newlyObserved = domMonitor.attachShadowObservers(doc?.body);
         if (newlyObserved === 0) return;
-        tabState.hasLiveSessionActivity = true;
-        markDirty();
         scheduleDebouncedScan();
       }
 
@@ -3791,8 +3492,7 @@
           emitState({ force: true });
         }
         if (doc?.hidden !== true && isEffectiveEnabled()) {
-          markDirty();
-          scanNow();
+            scanNow();
         }
       }
 
@@ -3802,9 +3502,7 @@
           transport.ensureConnected();
           if (started) {
             pulseHiddenRaf();
-            if (doc?.hidden === true || shouldScanOnWakePulse()) {
-              scanNow();
-            }
+            scanNow();
           }
           emitState({ force: true });
           sendResponse?.({ ok: true, telemetry: getStateSnapshot() });

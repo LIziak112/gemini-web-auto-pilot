@@ -32,7 +32,6 @@ import { bootContentScript } from '../src/content/index.mjs';
 import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
 import {
   SW_ACTIVE_POLL_INTERVAL_MS,
-  SW_WARM_IDLE_POLL_INTERVAL_MS,
   initBackgroundServiceWorker,
 } from '../src/background/service-worker.mjs';
 import { initPopup } from '../src/popup/popup.mjs';
@@ -514,15 +513,10 @@ test('v0.1.3 [P1-1 & P2-2]: SW cold-boot awaits hydration, prunes closed ghost t
   assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
   assert.equal(activeIntervalDelay, 1500);
 
-  // Advance 120s idle (90s..300s) -> downgrades to 10s WARM_IDLE
-  nowMs += 120_000;
+  // First-principles background liveness: active hidden/unknown tab maintains steady 1500ms pulse past 5+ minutes
+  nowMs += 320_000;
   activeIntervalFn?.();
-  assert.equal(sw.getPollIntervalMs(), SW_WARM_IDLE_POLL_INTERVAL_MS);
-
-  // Advance past 300s idle -> stops setInterval completely (0ms COLD_IDLE) so MV3 SW can sleep
-  nowMs += 200_000;
-  activeIntervalFn?.();
-  assert.equal(sw.getPollIntervalMs(), 0);
+  assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
 
   // Global disable restores autoDiscardable: true on tab 701
   listeners.onStorageChanged({ [STORAGE_KEY_POLICY]: { newValue: { globalEnabled: false } } }, 'local');

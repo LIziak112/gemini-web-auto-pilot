@@ -18,15 +18,7 @@ const EXCLUDED_TAG_NAMES = new Set([
   'SVG',
 ]);
 
-const ANIMATION_CHAIN_STOP_TAGS = new Set([
-  'MAIN',
-  'CHAT-WINDOW',
-  'BODY',
-  'HTML',
-]);
-
-const MAX_ANIMATED_SETTLE_WINDOW_MS = 1500;
-const MAX_PLAIN_SETTLE_WINDOW_MS = 500;
+const MAX_SETTLE_WINDOW_MS = 1500;
 
 const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
 
@@ -402,55 +394,6 @@ export function findAncestorAcrossShadow(startEl, predicate) {
   return null;
 }
 
-function inspectEnterAnimationChain(btn, win) {
-  let sawAnimationApi = false;
-  let hasActiveAnimation = false;
-  let hasCoupledAnimatedFadeNode = false;
-  let cur = btn;
-  let depth = 0;
-
-  while (cur && depth < 16) {
-    if (cur.nodeType === 1) {
-      const tag = getUpperTag(cur);
-      if (cur !== btn && ANIMATION_CHAIN_STOP_TAGS.has(tag)) {
-        break;
-      }
-
-      let nodeHasActiveAnim = false;
-      if (typeof cur.getAnimations === 'function') {
-        sawAnimationApi = true;
-        try {
-          const anims = cur.getAnimations();
-          if (
-            Array.isArray(anims) &&
-            anims.some((a) => a && a.playState !== 'finished' && a.playState !== 'idle')
-          ) {
-            nodeHasActiveAnim = true;
-            hasActiveAnimation = true;
-          }
-        } catch {
-          // ignore restricted animation inspection
-        }
-      }
-
-      if (nodeHasActiveAnim && !hasCoupledAnimatedFadeNode && win && typeof win.getComputedStyle === 'function') {
-        try {
-          const st = win.getComputedStyle(cur);
-          if (st && Number.parseFloat(st.opacity ?? '1') < 1) {
-            hasCoupledAnimatedFadeNode = true;
-          }
-        } catch {
-          // ignore detached style inspection
-        }
-      }
-    }
-    cur = getParentAcrossShadow(cur);
-    depth += 1;
-  }
-
-  return { sawAnimationApi, hasActiveAnimation, hasCoupledAnimatedFadeNode };
-}
-
 function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) {
   if (el.inert === true) return true;
   if (typeof el.getAttribute === 'function') {
@@ -483,94 +426,6 @@ function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) 
   return false;
 }
 
-function parseCssTimeTokenMs(rawToken) {
-  if (typeof rawToken !== 'string') return 0;
-  const token = rawToken.trim().toLowerCase();
-  if (!token) return 0;
-  const val = Number.parseFloat(token);
-  if (!Number.isFinite(val) || val <= 0) return 0;
-  return token.endsWith('ms') ? val : token.endsWith('s') ? val * 1000 : 0;
-}
-
-function hasOpacityTransitionConfig(st) {
-  if (!st || typeof st.transitionDuration !== 'string' || st.transitionDuration.length === 0) {
-    return false;
-  }
-  const durations = st.transitionDuration.split(',');
-  const rawProp = typeof st.transitionProperty === 'string' ? st.transitionProperty.trim() : '';
-  if (!rawProp) {
-    for (let i = 0; i < durations.length; i++) {
-      if (parseCssTimeTokenMs(durations[i]) > 0) return true;
-    }
-    return false;
-  }
-  const props = rawProp.split(',');
-  for (let i = 0; i < props.length; i++) {
-    const prop = props[i].trim().toLowerCase();
-    if (prop !== 'all' && prop !== 'opacity') continue;
-    const durToken = durations[i % durations.length];
-    if (parseCssTimeTokenMs(durToken) > 0) return true;
-  }
-  return false;
-}
-
-function isApprovalCardAncestorElement(el) {
-  if (!el || el.nodeType !== 1 || typeof el.getAttribute !== 'function') return false;
-  const testId = String(el.getAttribute('data-test-id') || '').toLowerCase();
-  if (
-    testId === 'confirmation-action-card' ||
-    testId === 'confirmation-card' ||
-    testId.includes('confirmation-action-card') ||
-    testId.includes('tool-confirmation') ||
-    testId.includes('approval-card')
-  ) {
-    return true;
-  }
-  const cardStyle = String(el.getAttribute('data-card-style') || '').toLowerCase();
-  return cardStyle.includes('approval') || cardStyle.includes('confirmation');
-}
-
-function isInheritedApprovalCardTransition(btn, win, hasActiveAnimation) {
-  if (!win || typeof win.getComputedStyle !== 'function') return false;
-  if (typeof btn?.getAttribute === 'function' && btn.getAttribute('data-gwap-clicked-at')) {
-    return false;
-  }
-  const approvalCard = findAncestorAcrossShadow(
-    btn,
-    (el) => el !== btn && isApprovalCardAncestorElement(el),
-  );
-  if (!approvalCard) return false;
-
-  // Every ancestor from btn's parent up to approvalCard MUST carry pointer-events:none so that
-  // a button or nested wrapper disabled independently inside a pointer-events:auto card is rejected.
-  let cur = getParentAcrossShadow(btn);
-  if (!cur) return false;
-  let reachedCard = false;
-  let depth = 0;
-  while (cur && depth < 16) {
-    if (cur.nodeType === 1) {
-      const st = win.getComputedStyle(cur);
-      if (!st || st.pointerEvents !== 'none') return false;
-    }
-    if (cur === approvalCard) {
-      reachedCard = true;
-      break;
-    }
-    cur = getParentAcrossShadow(cur);
-    depth += 1;
-  }
-  if (!reachedCard) return false;
-
-  if (hasActiveAnimation) return true;
-
-  const cardStyle = win.getComputedStyle(approvalCard);
-  return Boolean(
-    cardStyle &&
-      Number.parseFloat(cardStyle.opacity ?? '1') === 0 &&
-      hasOpacityTransitionConfig(cardStyle),
-  );
-}
-
 export function isElementVisibleAndEnabled(btn) {
   if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
 
@@ -593,30 +448,23 @@ export function isElementVisibleAndEnabled(btn) {
   );
   if (blockedAncestor) return false;
 
-  if (win && typeof win.getComputedStyle === 'function') {
-    const style = win.getComputedStyle(btn);
-    if (style) {
-      const isZeroOpacity = Number.parseFloat(style.opacity ?? '1') === 0;
-      const isPointerNone = style.pointerEvents === 'none';
-      if (isZeroOpacity || isPointerNone) {
-        if (!isHiddenTab) return false;
-        const chain = inspectEnterAnimationChain(btn, win);
-        if (isZeroOpacity) {
-          const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
-          if (!animAllowed) return false;
-        } else if (!chain.hasCoupledAnimatedFadeNode) {
-          if (!isInheritedApprovalCardTransition(btn, win, chain.hasActiveAnimation)) {
-            return false;
-          }
-        }
+  // In hidden background tabs, Chromium freezes CSS animations/transitions and IntersectionObservers
+  // at frame 0. Only enforce opacity, pointer-events, and bounding-box checks in foreground tabs.
+  if (!isHiddenTab) {
+    if (win && typeof win.getComputedStyle === 'function') {
+      const style = win.getComputedStyle(btn);
+      if (
+        style &&
+        (Number.parseFloat(style.opacity ?? '1') === 0 || style.pointerEvents === 'none')
+      ) {
+        return false;
       }
     }
-  }
-
-  if (!isHiddenTab && typeof btn.getBoundingClientRect === 'function') {
-    const rect = btn.getBoundingClientRect();
-    if (rect && (rect.width < 6 || rect.height < 6)) {
-      return false;
+    if (typeof btn.getBoundingClientRect === 'function') {
+      const rect = btn.getBoundingClientRect();
+      if (rect && (rect.width < 6 || rect.height < 6)) {
+        return false;
+      }
     }
   }
 
@@ -630,36 +478,15 @@ export function isElementVisibleAndEnabled(btn) {
 
 export function isCandidateTemporarilySettling(
   btn,
-  { nowMs = Date.now(), recentMutationAgeMs = Infinity, settlingFirstSeenMap = null } = {},
+  { recentMutationAgeMs = Infinity } = {},
 ) {
-  if (!btn || btn.isConnected === false) return false;
-
+  if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
   const doc = btn.ownerDocument || globalThis.document;
+  if (doc?.hidden === true) return false;
+  if (!(recentMutationAgeMs < MAX_SETTLE_WINDOW_MS)) return false;
+
   const win = doc?.defaultView || globalThis.window;
-
-  if (findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true))) {
-    return false;
-  }
-
-  const chain = inspectEnterAnimationChain(btn, win);
-  if (!chain.hasActiveAnimation && !(recentMutationAgeMs < MAX_PLAIN_SETTLE_WINDOW_MS)) {
-    return false;
-  }
-
-  const maxSettleWindowMs = chain.hasActiveAnimation
-    ? MAX_ANIMATED_SETTLE_WINDOW_MS
-    : MAX_PLAIN_SETTLE_WINDOW_MS;
-
-  if (settlingFirstSeenMap && typeof settlingFirstSeenMap.get === 'function') {
-    let firstSeenAt = settlingFirstSeenMap.get(btn);
-    if (firstSeenAt === undefined) {
-      firstSeenAt = nowMs;
-      settlingFirstSeenMap.set(btn, firstSeenAt);
-    }
-    return Math.max(0, nowMs - firstSeenAt) < maxSettleWindowMs;
-  }
-
-  return recentMutationAgeMs < maxSettleWindowMs;
+  return !findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true));
 }
 
 export function hasEditableTextInputsDeep(container) {

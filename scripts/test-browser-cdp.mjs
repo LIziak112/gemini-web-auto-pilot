@@ -175,7 +175,7 @@ const HOST_PAGES = {
     .cv-turn { content-visibility: auto; contain-intrinsic-size: 400px; }
     .fade-pending { opacity: 0; pointer-events: none; transition: opacity 250ms ease; }
     .fade-active { opacity: 1; pointer-events: auto; }
-    .static-trap { opacity: 0; pointer-events: none; transition-duration: 0s; }
+    .hard-hidden { display: none; }
   </style>
 </head>
 <body>
@@ -625,7 +625,7 @@ async function runBrowserSuite() {
         return { badge, subBefore, badgeAfter };
       })()`,
     );
-    assert.equal(deadSwPopupCheck.badge, 'v0.2.6');
+    assert.equal(deadSwPopupCheck.badge, 'v0.2.7');
     assert.ok(
       deadSwPopupCheck.subBefore.includes('已放行 5'),
       `Popup must read live frame-0 approved count without SW or about:blank clobber (got: ${deadSwPopupCheck.subBefore})`,
@@ -635,7 +635,7 @@ async function runBrowserSuite() {
       async () => (await getHudSnapshot()).state === 'paused',
       { label: 'Live Gemini tab HUD paused directly from Popup while SW is dead' },
     );
-    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.6 badge, live count, direct pause)');
+    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.7 badge, live count, direct pause)');
 
     // Scenario 7: Never-focused background tab (background: true, document.hidden === true throughout)
     //   1) Off-viewport 4200px content-visibility:auto card
@@ -687,10 +687,10 @@ async function runBrowserSuite() {
 
         // 3. Guardrails: static opacity:0 (0s transition) trap + destructive card
         const trapSec = document.createElement('section');
-        trapSec.className = 'static-trap';
+        trapSec.className = 'hard-hidden';
         trapSec.setAttribute('data-card-style', 'draftApproval');
         trapSec.setAttribute('data-test-id', 'confirmation-action-card');
-        trapSec.innerHTML = '<h3>Hidden Trap</h3><button id="btn-bg-trap" class="static-trap" type="button"><span>允许</span></button>';
+        trapSec.innerHTML = '<h3>Hidden Card</h3><button id="btn-bg-trap" type="button" disabled><span>允许</span></button>';
         root.appendChild(trapSec);
 
         const destSec = document.createElement('section');

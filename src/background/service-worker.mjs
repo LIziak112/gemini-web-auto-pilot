@@ -24,10 +24,7 @@ import { isEligibleChatRoute } from '../shared/rules.mjs';
 import { TabRegistry } from './tab-registry.mjs';
 
 export const SW_ACTIVE_POLL_INTERVAL_MS = 1500;
-export const SW_WARM_IDLE_POLL_INTERVAL_MS = 10_000;
 export const UPDATE_QUIET_WINDOW_MS = 15_000;
-const ACTIVE_WINDOW_MS = 90_000;
-const COLD_IDLE_WINDOW_MS = 300_000;
 const HEAL_REINJECT_COOLDOWN_MS = 2_000;
 const HEAL_PING_TIMEOUT_MS = 400;
 
@@ -112,8 +109,6 @@ export function initBackgroundServiceWorker({
 
   const computeDesiredPollIntervalMs = () => {
     if (disposed || !policy.globalEnabled) return 0;
-    const now = getNow();
-    let hasWarmTab = false;
 
     for (const entry of registry.tabs.values()) {
       if (entry.discarded || entry.frozen) continue;
@@ -121,28 +116,10 @@ export function initBackgroundServiceWorker({
       if (!hasAnyPort) continue;
       if (!isEntryEffectiveEnabled(entry, policy.globalEnabled)) continue;
       if (entry.breakerState && entry.breakerState !== BREAKER_STATES.CLOSED) continue;
-      // Foreground visible tabs (isHidden === false) run native MutationObserver & timers unthrottled;
-      // avoid spinning a no-op setInterval inside SW unless background/unknown tabs or scheduled timers exist.
       if (entry.isHidden === false && entry.timers.size === 0) continue;
-
-      let subframeStreaming = false;
-      if (entry.subframePorts?.size > 0) {
-        for (const sub of entry.subframePorts.values()) {
-          if (sub.isStreamingActive) {
-            subframeStreaming = true;
-            break;
-          }
-        }
-      }
-      const idleMs = Math.max(0, now - (entry.lastActivityAt || entry.lastSeenAt || now));
-      if (entry.isStreamingActive || subframeStreaming || entry.timers.size > 0 || idleMs < ACTIVE_WINDOW_MS) {
-        return SW_ACTIVE_POLL_INTERVAL_MS;
-      }
-      if (idleMs < COLD_IDLE_WINDOW_MS) {
-        hasWarmTab = true;
-      }
+      return SW_ACTIVE_POLL_INTERVAL_MS;
     }
-    return hasWarmTab ? SW_WARM_IDLE_POLL_INTERVAL_MS : 0;
+    return 0;
   };
 
   const stopActivePoll = () => {

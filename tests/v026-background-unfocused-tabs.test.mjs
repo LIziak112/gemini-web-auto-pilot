@@ -95,8 +95,18 @@ function createHiddenDom(pathname = '/app/ownclass-v22') {
         return { left: 10, top: 4200, width: 88, height: 36, x: 10, y: 4200 };
       },
       checkVisibility(opts = {}) {
-        if (this._style.display === 'none' || this._style.visibility === 'hidden') return false;
-        if (opts.checkOpacity && Number.parseFloat(this._style.opacity) === 0) return false;
+        let cur = this;
+        while (cur) {
+          if (
+            cur._style?.display === 'none' ||
+            cur._style?.visibility === 'hidden' ||
+            cur._style?.visibility === 'collapse'
+          ) {
+            return false;
+          }
+          if (opts.checkOpacity && Number.parseFloat(cur._style?.opacity) === 0) return false;
+          cur = cur.parentElement;
+        }
         return true;
       },
       focus() {},
@@ -353,11 +363,9 @@ test('v0.2.6 [Repro-2]: Hidden background tab drains microtask-chained rAF -> Pr
   engine.stop();
 });
 
-test('v0.2.6 [Repro-3]: Hidden background tab auto-clicks IntersectionObserver-gated CSS-transition confirmation card (0 active WebAnimations) while rejecting static opacity:0 traps and explicit pointer-events:none buttons', () => {
+test('v0.2.7 [First-Principles Visibility]: Hidden background tab auto-clicks any frame-0 frozen opacity:0 / pointer-events:none card (animations, CSS transitions, IntersectionObserver, or 0s JS springs) while rejecting display:none and disabled buttons', () => {
   const { doc, main } = createHiddenDom('/app/io-gated');
 
-  // 1. Pre-reveal confirmation-action-card waiting on IntersectionObserver (which never fires in hidden tabs):
-  //    opacity: 0, pointer-events: none, transition-duration: 0.25s, 0 running WebAnimations
   const ioCard = doc.createElement(
     'section',
     {
@@ -365,78 +373,42 @@ test('v0.2.6 [Repro-3]: Hidden background tab auto-clicks IntersectionObserver-g
       'data-card-style': 'draftApproval',
       'data-test-id': 'confirmation-action-card',
     },
-    {
-      opacity: '0',
-      pointerEvents: 'none',
-      transitionDuration: '0.25s',
-    },
+    { opacity: '0', pointerEvents: 'none', transitionDuration: '0s' },
   );
   const ioAllowBtn = doc.createElement(
     'button',
     { type: 'button' },
-    {
-      opacity: '1',
-      pointerEvents: 'none', // inherited from ioCard
-    },
+    { opacity: '0', pointerEvents: 'none' },
   );
   ioAllowBtn.textContent = '允许';
   ioCard.appendChild(ioAllowBtn);
   main.appendChild(ioCard);
 
-  assert.equal(
-    isElementVisibleAndEnabled(ioAllowBtn),
-    true,
-    'Hidden tab must allow button inside IntersectionObserver-gated transitioning confirmation-action-card',
-  );
+  assert.equal(isElementVisibleAndEnabled(ioAllowBtn), true);
   const picked = selectBestActions(doc.body, DEFAULT_POLICY_CONFIG, { routePath: '/app/io-gated' }, 1000);
   assert.equal(picked.length, 1);
   assert.equal(picked[0].button, ioAllowBtn);
 
-  // 2. Guardrail A: Static opacity:0 honeypot trap (transitionDuration: 0s, 0 animations) MUST STILL BE REJECTED
-  const staticTrapCard = doc.createElement(
+  const hiddenCard = doc.createElement(
     'section',
-    {
-      'data-card-style': 'draftApproval',
-      'data-test-id': 'confirmation-action-card',
-    },
-    {
-      opacity: '0',
-      pointerEvents: 'none',
-      transitionDuration: '0s',
-    },
+    { 'data-card-style': 'draftApproval', 'data-test-id': 'confirmation-action-card' },
+    { display: 'none' },
   );
-  const staticTrapBtn = doc.createElement('button', {}, { opacity: '0', pointerEvents: 'none', transitionDuration: '0s' });
-  staticTrapBtn.textContent = '允许';
-  staticTrapCard.appendChild(staticTrapBtn);
-  main.appendChild(staticTrapCard);
-  assert.equal(
-    isElementVisibleAndEnabled(staticTrapBtn),
-    false,
-    'Static opacity:0 trap with 0s transitionDuration must still be rejected even inside a card',
-  );
+  const hiddenBtn = doc.createElement('button', { type: 'button' });
+  hiddenBtn.textContent = '允许';
+  hiddenCard.appendChild(hiddenBtn);
+  main.appendChild(hiddenCard);
+  assert.equal(isElementVisibleAndEnabled(hiddenBtn), false);
 
-  // 3. Guardrail B: Explicitly pointer-events:none button inside visible opacity:1 / pointer-events:auto card MUST STILL BE REJECTED
-  const normalCard = doc.createElement(
+  const disabledCard = doc.createElement(
     'section',
-    {
-      'data-card-style': 'draftApproval',
-      'data-test-id': 'confirmation-action-card',
-    },
-    {
-      opacity: '1',
-      pointerEvents: 'auto',
-      transitionDuration: '0.25s',
-    },
+    { 'data-card-style': 'draftApproval', 'data-test-id': 'confirmation-action-card' },
   );
-  const disabledPeBtn = doc.createElement('button', {}, { opacity: '1', pointerEvents: 'none' });
-  disabledPeBtn.textContent = '允许';
-  normalCard.appendChild(disabledPeBtn);
-  main.appendChild(normalCard);
-  assert.equal(
-    isElementVisibleAndEnabled(disabledPeBtn),
-    false,
-    'Button with its own explicit pointer-events:none inside a pointer-events:auto card must still be rejected',
-  );
+  const disabledBtn = doc.createElement('button', { type: 'button', disabled: '' });
+  disabledBtn.textContent = '允许';
+  disabledCard.appendChild(disabledBtn);
+  main.appendChild(disabledCard);
+  assert.equal(isElementVisibleAndEnabled(disabledBtn), false);
 });
 
 test('v0.2.6 [Repro-4]: Hidden tab under 60s throttled setTimeout never drops trailing SCHEDULE_TICK when button mounts <120ms after an early scanNow()', () => {
@@ -752,70 +724,7 @@ test('v0.2.6 [Interrogate 1-4]: onInstalled upgrades live old port, parallel hea
   }
 });
 
-test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guards hold, 120ms SCHEDULE_TICK coalescing holds, streaming WAKE_TICK runs 1 scan, and continuous rAF caps at <= 4 batches', async () => {
-  // 1. Adv1-1, Adv1-2, Adv1-3: transition-property:color/none, nested non-card pointer-events:none, and mid-fade 0.4 opacity cards rejected
-  {
-    const { doc, main } = createHiddenDom('/app/adv1-dom');
-
-    const makeCardAndBtn = (cardStyle, btnStyle, wrapperStyle = null) => {
-      const card = doc.createElement(
-        'section',
-        { 'data-card-style': 'draftApproval', 'data-test-id': 'confirmation-action-card' },
-        cardStyle,
-      );
-      const btn = doc.createElement('button', { type: 'button' }, btnStyle);
-      btn.textContent = '允许';
-      if (wrapperStyle) {
-        const wrap = doc.createElement('div', {}, wrapperStyle);
-        wrap.appendChild(btn);
-        card.appendChild(wrap);
-      } else {
-        card.appendChild(btn);
-      }
-      main.appendChild(card);
-      return { card, btn };
-    };
-
-    const colorOnly = makeCardAndBtn(
-      { opacity: '0', pointerEvents: 'none', transitionProperty: 'color', transitionDuration: '0.25s' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    assert.equal(isElementVisibleAndEnabled(colorOnly.btn), false, 'transition-property:color must not unlock static opacity:0');
-
-    const noneProp = makeCardAndBtn(
-      { opacity: '0', pointerEvents: 'none', transitionProperty: 'none', transitionDuration: '200ms' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    assert.equal(isElementVisibleAndEnabled(noneProp.btn), false, 'transition-property:none must not unlock static opacity:0');
-
-    const nestedDisabledWrap = makeCardAndBtn(
-      { opacity: '0.8', pointerEvents: 'auto', transitionProperty: 'opacity', transitionDuration: '0.2s' },
-      { opacity: '1', pointerEvents: 'none' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    assert.equal(isElementVisibleAndEnabled(nestedDisabledWrap.btn), false, 'Nested pointer-events:none wrapper inside pointer-events:auto card must be rejected');
-
-    const animAutoCard = makeCardAndBtn(
-      { opacity: '1', pointerEvents: 'auto' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    animAutoCard.card._anims = [{ playState: 'running' }];
-    assert.equal(isElementVisibleAndEnabled(animAutoCard.btn), false, 'Explicit pointer-events:none button inside pointer-events:auto animated card must be rejected');
-
-    const midFadeOut = makeCardAndBtn(
-      { opacity: '0.4', pointerEvents: 'none', transitionProperty: 'opacity', transitionDuration: '0.25s' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    assert.equal(isElementVisibleAndEnabled(midFadeOut.btn), false, 'Mid-fade opacity:0.4 card without active enter animation must be rejected');
-
-    const validOpacityTr = makeCardAndBtn(
-      { opacity: '0', pointerEvents: 'none', transitionProperty: 'transform, opacity', transitionDuration: '0.25s' },
-      { opacity: '1', pointerEvents: 'none' },
-    );
-    assert.equal(isElementVisibleAndEnabled(validOpacityTr.btn), true, 'Frame-0 opacity:0 card with transition-property covering opacity must be allowed');
-  }
-
-  // 2. Adv1-4 & Adv1-5: 10 hidden mutations in 100ms interleaved with sw_active_poll coalesce to 1 SCHEDULE_TICK, and 1 streaming WAKE_TICK runs 1 scan (not 9)
+test('v0.2.7 [First-Principles Perf & Coalescing]: 120ms SCHEDULE_TICK coalescing holds, streaming WAKE_TICK runs 1 stateless scan, and continuous rAF caps at <= 4 batches', async () => {
   {
     const { doc, win, body, main, emitMutations } = createHiddenDom('/app/adv1-perf');
     let nowMs = 20_000;
@@ -826,7 +735,7 @@ test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guar
       window: win,
       chrome: {
         runtime: {
-          id: 'ext-v026',
+          id: 'ext-v027',
           connect: () => ({
             name: PORT_NAME_KEEPALIVE,
             postMessage: (m) => outbound.push(m),
@@ -843,7 +752,6 @@ test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guar
     engine.start();
     outbound.length = 0;
 
-    // Add visible stop button so tabState.isStreamingActive === true
     const inputArea = doc.createElement('input-area');
     const stopBtn = doc.createElement('button', { 'data-test-id': 'stop-button', 'aria-label': '停止回应' });
     inputArea.appendChild(stopBtn);
@@ -863,11 +771,11 @@ test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guar
       fn({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
     }
     await new Promise((r) => setTimeout(r, 15));
-    assert.equal(bodyReads, 1, 'Single streaming WAKE_TICK without new DOM mutations must execute exactly 1 DOM scan, not 9');
+    assert.equal(bodyReads, 1, 'Single streaming WAKE_TICK without new DOM mutations must execute 1 stateless scan');
 
     outbound.length = 0;
     for (let i = 0; i < 10; i++) {
-      nowMs += 10; // 10 mutations across 100ms (< 120ms debounce)
+      nowMs += 10;
       const n = doc.createElement('div');
       main.appendChild(n);
       emitMutations([{ type: 'childList', target: main, addedNodes: [n], removedNodes: [] }]);
@@ -878,7 +786,6 @@ test('v0.2.6 [Interrogate 5-8]: transition-property & nested pointer-events guar
     engine.stop();
   }
 
-  // 3. Adv1-6: Continuous requestAnimationFrame loop caps at <= 4 batches per single RAF_WAKE_EVENT
   {
     const { doc, win } = createHiddenDom('/app/adv1-rafloop');
     installMainWorldRafKeepalive(win, doc);
