@@ -1,5 +1,5 @@
 // --- src/shared/contracts.mjs ---
-const __gwap_m0_contracts = (() => {
+const __mod_1 = (() => {
   const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
   const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
   const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
@@ -182,12 +182,12 @@ const __gwap_m0_contracts = (() => {
     };
   }
 
-  return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, RAF_WAKE_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
+  return { STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, RAF_WAKE_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState };
 })();
 
 // --- src/shared/chrome-bridge.mjs ---
-const __gwap_m1_chrome_bridge = (() => {
-  const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
+const __mod_2 = (() => {
+  const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __mod_1;
 
   function createTimerDriver(timerApi = globalThis) {
     const useNativeGlobal = !timerApi || timerApi === globalThis;
@@ -404,12 +404,12 @@ const __gwap_m1_chrome_bridge = (() => {
     }
   }
 
-  return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, checkGeminiHostPermission, sendTabRpc, sendRuntimeRpc });
+  return { createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, checkGeminiHostPermission, sendTabRpc, sendRuntimeRpc };
 })();
 
 // --- src/shared/rules.mjs ---
-const __gwap_m2_rules = (() => {
-  const { ACTION_TIERS, normalizePolicyConfig } = __gwap_m0_contracts;
+const __mod_3 = (() => {
+  const { ACTION_TIERS, normalizePolicyConfig } = __mod_1;
 
   function normalizeTypographicText(raw = '') {
     return String(raw ?? '')
@@ -626,14 +626,14 @@ const __gwap_m2_rules = (() => {
     return null;
   }
 
-  return Object.freeze({ normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel });
+  return { normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel };
 })();
 
 // --- src/popup/popup.mjs ---
-const __gwap_m3_popup = (() => {
-  const { BREAKER_STATES, MSG_TYPES, SESSION_KEY_TABS, STORAGE_KEY_POLICY, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
-  const { checkGeminiHostPermission, createTimerDriver, invokeChromeMethod, queryGeminiTabs, readPolicyStorage, readStorageKey, safeAsync, sendRuntimeRpc, sendTabRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
-  const { isEligibleChatRoute } = __gwap_m2_rules;
+const __mod_0 = (() => {
+  const { BREAKER_STATES, MSG_TYPES, SESSION_KEY_TABS, STORAGE_KEY_POLICY, computeEffectiveEnabled, normalizePolicyConfig } = __mod_1;
+  const { checkGeminiHostPermission, createTimerDriver, invokeChromeMethod, queryGeminiTabs, readPolicyStorage, readStorageKey, safeAsync, sendRuntimeRpc, sendTabRpc, writePolicyStorage } = __mod_2;
+  const { isEligibleChatRoute } = __mod_3;
 
   const CUSTOM_LABELS_DEBOUNCE_MS = 250;
   const SW_QUERY_TIMEOUT_MS = 450;
@@ -1200,8 +1200,8 @@ const __gwap_m3_popup = (() => {
     initPopup(globalThis);
   }
 
-  return Object.freeze({ initPopup });
+  return { initPopup };
 })();
 
-const { initPopup } = __gwap_m3_popup;
+const { initPopup } = __mod_0;
 export { initPopup };

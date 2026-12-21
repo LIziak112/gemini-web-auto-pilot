@@ -2,7 +2,7 @@
 'use strict';
 
   // --- src/shared/contracts.mjs ---
-  const __gwap_m0_contracts = (() => {
+  const __mod_1 = (() => {
     const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
     const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
     const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
@@ -185,12 +185,12 @@
       };
     }
 
-    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, RAF_WAKE_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
+    return { STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, RAF_WAKE_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState };
   })();
 
   // --- src/shared/chrome-bridge.mjs ---
-  const __gwap_m1_chrome_bridge = (() => {
-    const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __gwap_m0_contracts;
+  const __mod_2 = (() => {
+    const { STORAGE_KEY_POLICY, normalizePolicyConfig } = __mod_1;
 
     function createTimerDriver(timerApi = globalThis) {
       const useNativeGlobal = !timerApi || timerApi === globalThis;
@@ -407,22 +407,17 @@
       }
     }
 
-    return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, checkGeminiHostPermission, sendTabRpc, sendRuntimeRpc });
+    return { createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, checkGeminiHostPermission, sendTabRpc, sendRuntimeRpc };
   })();
 
   // --- src/shared/dom-walker.mjs ---
-  const __gwap_m2_dom_walker = (() => {
-    const EXCLUDED_TAG_NAMES = new Set([
+  const __mod_4 = (() => {
+    const STREAMING_SKIP_TAGS = new Set([
       'MAT-SIDENAV',
       'BARD-SIDENAV',
       'CONVERSATIONS-LIST',
       'SIDE-NAVIGATION',
       'NAV',
-      'HEADER',
-      'RICH-TEXTAREA',
-      'INPUT-AREA',
-      'SUGGESTION-CHIP',
-      'FOLLOW-UP-SUGGESTIONS',
       'CODE-BLOCK',
       'PRE',
       'CODE',
@@ -432,29 +427,21 @@
       'SVG',
     ]);
 
+    const EXCLUDED_TAG_NAMES = new Set([
+      ...STREAMING_SKIP_TAGS,
+      'HEADER',
+      'RICH-TEXTAREA',
+      'INPUT-AREA',
+      'SUGGESTION-CHIP',
+      'FOLLOW-UP-SUGGESTIONS',
+    ]);
+
     const MAX_SETTLE_WINDOW_MS = 1500;
-
     const CODE_CONTAINER_TAG_NAMES = new Set(['CODE-BLOCK', 'PRE', 'CODE']);
-
     const PROSE_MARKDOWN_CLASS_TOKENS = ['markdown-main-panel', 'response-content-markdown'];
-
     const EXCLUDED_IDS = new Set(['gwap-hud-host', 'gemini-auto-allow-widget']);
-
-    const EXCLUDED_TEST_IDS = new Set([
-      'conversations-list',
-      'conversation-list',
-      'all-conversations',
-    ]);
-
-    const ICON_TAG_NAMES = new Set([
-      'MAT-ICON',
-      'SVG',
-      'SCRIPT',
-      'STYLE',
-      'MD-ICON',
-      'IRON-ICON',
-    ]);
-
+    const EXCLUDED_TEST_IDS = new Set(['conversations-list', 'conversation-list', 'all-conversations']);
+    const ICON_TAG_NAMES = new Set(['MAT-ICON', 'SVG', 'SCRIPT', 'STYLE', 'MD-ICON', 'IRON-ICON']);
     const ICON_CLASS_TOKENS = [
       'mat-icon',
       'google-symbols',
@@ -463,7 +450,6 @@
       'material-symbols-rounded',
       'material-symbols-sharp',
     ];
-
     const EXIT_ANIMATION_CLASS_TOKENS = [
       'ng-leave',
       'mat-mdc-dialog-container-exit',
@@ -482,15 +468,9 @@
     ]);
 
     const CANDIDATE_ROLES = new Set(['button', 'menuitem', 'option']);
-
-    const NON_TEXT_INPUT_TYPES = new Set([
-      'hidden',
-      'checkbox',
-      'radio',
-      'button',
-      'submit',
-      'reset',
-    ]);
+    const NON_TEXT_INPUT_TYPES = new Set(['hidden', 'checkbox', 'radio', 'button', 'submit', 'reset']);
+    const STOP_ARIA_LABEL_REGEX =
+      /^(stop|stop generating|stop response|停止|停止生成|停止回答|停止回应|停止回應|停止运行|停止執行)$/i;
 
     const WALK_ACTIONS = Object.freeze({
       CONTINUE: 0,
@@ -499,14 +479,7 @@
     });
 
     function getUpperTag(el) {
-      const raw = el?.tagName;
-      if (!raw) return '';
-      // Fast path: HTML element tagNames are already uppercase ASCII
-      for (let i = 0; i < raw.length; i++) {
-        const code = raw.charCodeAt(i);
-        if (code >= 97 && code <= 122) return raw.toUpperCase();
-      }
-      return raw;
+      return typeof el?.tagName === 'string' ? el.tagName.toUpperCase() : '';
     }
 
     function getClassStr(el) {
@@ -515,6 +488,56 @@
       if (typeof cn === 'string') return cn;
       if (cn && typeof cn.baseVal === 'string') return cn.baseVal;
       return typeof el.getAttribute === 'function' ? el.getAttribute('class') || '' : '';
+    }
+
+    function isBlockingModalElement(el, precomputedTag, precomputedRole) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
+      if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
+      if (
+        (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
+        typeof el.getAttribute === 'function' &&
+        el.getAttribute('open') !== null
+      ) {
+        return true;
+      }
+      const role =
+        precomputedRole !== undefined
+          ? precomputedRole
+          : typeof el.getAttribute === 'function'
+            ? el.getAttribute('role')
+            : null;
+      if (role === 'alertdialog') return true;
+      return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
+    }
+
+    function isAnyDialogElement(el, precomputedTag, precomputedRole) {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
+      const role =
+        precomputedRole !== undefined
+          ? precomputedRole
+          : typeof el.getAttribute === 'function'
+            ? el.getAttribute('role')
+            : null;
+      if (isBlockingModalElement(el, tag, role)) return true;
+      if (tag === 'MD-DIALOG' || tag === 'DIALOG') return true;
+      return role === 'dialog' || role === 'alertdialog';
+    }
+
+    function isStopOrStreamingElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (typeof el.getAttribute === 'function') {
+        const testId = el.getAttribute('data-test-id');
+        if (testId && testId.trim() === 'stop-button') return true;
+        const aria = el.getAttribute('aria-label');
+        if (aria && STOP_ARIA_LABEL_REGEX.test(aria.trim())) return true;
+        const cls = getClassStr(el);
+        if (cls && cls.includes('streaming-cursor') && el.getAttribute('hidden') === null) {
+          return true;
+        }
+      }
+      return false;
     }
 
     function walkShadowTree(root, visitor, { includeTextNodes = false, maxDepth = Infinity } = {}) {
@@ -536,7 +559,6 @@
           stack.push(useDepth ? { node: node.shadowRoot, depth: depth + 1 } : node.shadowRoot);
         }
 
-        // Prefer childNodes over children to avoid HTMLCollection/getter array allocations in hot loops
         const children = node.childNodes || node.children;
         if (children && children.length > 0) {
           for (let i = children.length - 1; i >= 0; i--) {
@@ -587,8 +609,7 @@
 
     function isIconOrHiddenElement(el) {
       if (!el || el.nodeType !== 1) return false;
-      const tag = getUpperTag(el);
-      if (ICON_TAG_NAMES.has(tag)) return true;
+      if (ICON_TAG_NAMES.has(getUpperTag(el))) return true;
       if (typeof el.getAttribute === 'function') {
         if (el.getAttribute('aria-hidden') === 'true') return true;
         if (el.getAttribute('hidden') !== null) return true;
@@ -629,19 +650,16 @@
         if (node.nodeValue) parts.push(node.nodeValue);
         return;
       }
-
       if (node.nodeType !== 1 && node.nodeType !== 11) return;
       if (node.nodeType === 1 && isIconOrHiddenElement(node)) return;
 
-      if (node.nodeType === 1 && getUpperTag(node) === 'SLOT') {
-        if (typeof node.assignedNodes === 'function') {
-          const assigned = node.assignedNodes({ flatten: true });
-          if (assigned && assigned.length > 0) {
-            for (let i = 0; i < assigned.length; i++) {
-              collectCleanTextSegments(assigned[i], parts, visited);
-            }
-            return;
+      if (node.nodeType === 1 && getUpperTag(node) === 'SLOT' && typeof node.assignedNodes === 'function') {
+        const assigned = node.assignedNodes({ flatten: true });
+        if (assigned && assigned.length > 0) {
+          for (let i = 0; i < assigned.length; i++) {
+            collectCleanTextSegments(assigned[i], parts, visited);
           }
+          return;
         }
       }
 
@@ -653,40 +671,30 @@
         }
       }
 
-      let nodeYieldedVisibleText = false;
+      let yieldedText = false;
       for (let i = startLen; i < parts.length; i++) {
         if (parts[i].trim().length > 0) {
-          nodeYieldedVisibleText = true;
+          yieldedText = true;
           break;
         }
       }
-      if (node.nodeType === 1 && node.shadowRoot && !nodeYieldedVisibleText) {
+      if (node.nodeType === 1 && node.shadowRoot && !yieldedText) {
         collectCleanTextSegments(node.shadowRoot, parts, visited);
       }
     }
 
     function extractCleanButtonLabel(btn) {
       if (!btn) return '';
-
-      // Fast Path 1: Empty icon/toolbar button without children or shadowRoot (e.g. 600+ historical Copy/Share buttons)
       const childNodes = btn.childNodes;
       if ((!childNodes || childNodes.length === 0) && !btn.shadowRoot) {
-        if (typeof btn.getAttribute === 'function') {
-          const aria = btn.getAttribute('aria-label');
-          return aria ? aria.replace(/\s+/g, ' ').trim() : '';
-        }
-        return '';
+        const aria = typeof btn.getAttribute === 'function' ? btn.getAttribute('aria-label') : '';
+        return aria ? aria.replace(/\s+/g, ' ').trim() : '';
       }
-
-      // Fast Path 2: Single plain text child without shadowRoot
       if (childNodes && childNodes.length === 1 && childNodes[0]?.nodeType === 3 && !btn.shadowRoot) {
         const text = (childNodes[0].nodeValue || '').replace(/\s+/g, ' ').trim();
         if (text) return text;
-        if (typeof btn.getAttribute === 'function') {
-          const aria = btn.getAttribute('aria-label');
-          return aria ? aria.replace(/\s+/g, ' ').trim() : '';
-        }
-        return '';
+        const aria = typeof btn.getAttribute === 'function' ? btn.getAttribute('aria-label') : '';
+        return aria ? aria.replace(/\s+/g, ' ').trim() : '';
       }
 
       let labelRoot = btn;
@@ -697,7 +705,6 @@
 
       const parts = [];
       collectCleanTextSegments(labelRoot, parts, new Set());
-
       const cleaned = parts.join(' ').replace(/\s+/g, ' ').trim();
       if (cleaned) return cleaned;
 
@@ -710,30 +717,25 @@
 
     function resolveClickableTarget(btn) {
       if (!btn) return null;
-      if (getUpperTag(btn) === 'BUTTON') return btn;
-      if (!btn.shadowRoot) return btn;
+      if (getUpperTag(btn) === 'BUTTON' || !btn.shadowRoot) return btn;
 
       let nativeButton = null;
       let deepestRoleButton = null;
-
       walkShadowTree(
         btn.shadowRoot,
         (node) => {
           if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-          const tag = getUpperTag(node);
-          if (tag === 'BUTTON') {
+          if (getUpperTag(node) === 'BUTTON') {
             nativeButton = node;
             return WALK_ACTIONS.STOP;
           }
-          const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-          if (role === 'button') {
+          if (typeof node.getAttribute === 'function' && node.getAttribute('role') === 'button') {
             deepestRoleButton = node;
           }
           return WALK_ACTIONS.CONTINUE;
         },
         { maxDepth: 8 },
       );
-
       return nativeButton || deepestRoleButton || btn;
     }
 
@@ -749,7 +751,7 @@
         try {
           if (el.matches(':disabled')) return true;
         } catch {
-          // Ignore custom mock elements without pseudo-class engines
+          // Ignore synthetic elements without selector support
         }
       }
       return false;
@@ -772,9 +774,7 @@
     function isUnslottedLightDomChild(el) {
       const parent = el?.parentNode;
       if (!parent || parent.nodeType !== 1 || !parent.shadowRoot) return false;
-      if ('assignedSlot' in el) {
-        return el.assignedSlot === null;
-      }
+      if ('assignedSlot' in el) return el.assignedSlot === null;
       if (typeof parent.shadowRoot.querySelector === 'function') {
         return parent.shadowRoot.querySelector('slot') === null;
       }
@@ -799,9 +799,7 @@
       let cur = startEl;
       let depth = 0;
       while (cur && depth < 64) {
-        if (cur.nodeType === 1 && predicate(cur)) {
-          return cur;
-        }
+        if (cur.nodeType === 1 && predicate(cur)) return cur;
         cur = getParentAcrossShadow(cur);
         depth += 1;
       }
@@ -811,28 +809,20 @@
     function isHardHiddenOrExitingAncestor(el, win, checkComputedVisibility = true) {
       if (el.inert === true) return true;
       if (typeof el.getAttribute === 'function') {
-        if (el.getAttribute('hidden') !== null) return true;
-        if (el.getAttribute('inert') !== null) return true;
+        if (el.getAttribute('hidden') !== null || el.getAttribute('inert') !== null) return true;
         if (el.getAttribute('aria-hidden') === 'true') return true;
-        if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) {
-          return true;
-        }
-      } else if (typeof el.hasAttribute === 'function') {
-        if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
-      }
-      if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) {
+        if (getUpperTag(el) === 'FIELDSET' && el.getAttribute('disabled') !== null) return true;
+      } else if (typeof el.hasAttribute === 'function' && (el.hasAttribute('hidden') || el.hasAttribute('inert'))) {
         return true;
       }
+      if (el.tagName && getUpperTag(el) === 'FIELDSET' && el.disabled === true) return true;
       if (isExitingElement(el)) return true;
 
       if (checkComputedVisibility) {
         if (isUnslottedLightDomChild(el)) return true;
         if (win && typeof win.getComputedStyle === 'function') {
           const st = win.getComputedStyle(el);
-          if (
-            st &&
-            (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')
-          ) {
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse')) {
             return true;
           }
         }
@@ -857,48 +847,32 @@
         if (!isFlatTreeVisible) return false;
       }
 
-      const blockedAncestor = findAncestorAcrossShadow(btn, (el) =>
-        isHardHiddenOrExitingAncestor(el, win, !hasNativeCheckVisibility),
-      );
-      if (blockedAncestor) return false;
+      if (findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, !hasNativeCheckVisibility))) {
+        return false;
+      }
 
-      // In hidden background tabs, Chromium freezes CSS animations/transitions and IntersectionObservers
-      // at frame 0. Only enforce opacity, pointer-events, and bounding-box checks in foreground tabs.
       if (!isHiddenTab) {
         if (win && typeof win.getComputedStyle === 'function') {
           const style = win.getComputedStyle(btn);
-          if (
-            style &&
-            (Number.parseFloat(style.opacity ?? '1') === 0 || style.pointerEvents === 'none')
-          ) {
+          if (style && (Number.parseFloat(style.opacity ?? '1') === 0 || style.pointerEvents === 'none')) {
             return false;
           }
         }
         if (typeof btn.getBoundingClientRect === 'function') {
           const rect = btn.getBoundingClientRect();
-          if (rect && (rect.width < 6 || rect.height < 6)) {
-            return false;
-          }
+          if (rect && (rect.width < 6 || rect.height < 6)) return false;
         }
       }
 
       const innerTarget = resolveClickableTarget(btn);
-      if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) {
-        return false;
-      }
-
+      if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) return false;
       return true;
     }
 
-    function isCandidateTemporarilySettling(
-      btn,
-      { recentMutationAgeMs = Infinity } = {},
-    ) {
+    function isCandidateTemporarilySettling(btn, { recentMutationAgeMs = Infinity } = {}) {
       if (!btn || btn.isConnected === false || isDisabledElement(btn)) return false;
       const doc = btn.ownerDocument || globalThis.document;
-      if (doc?.hidden === true) return false;
-      if (!(recentMutationAgeMs < MAX_SETTLE_WINDOW_MS)) return false;
-
+      if (doc?.hidden === true || !(recentMutationAgeMs < MAX_SETTLE_WINDOW_MS)) return false;
       const win = doc?.defaultView || globalThis.window;
       return !findAncestorAcrossShadow(btn, (el) => isHardHiddenOrExitingAncestor(el, win, true));
     }
@@ -915,21 +889,15 @@
         if (tag === 'TEXTAREA') {
           isTextControl = true;
         } else if (tag === 'INPUT') {
-          const type = (
-            typeof node.getAttribute === 'function' ? node.getAttribute('type') || 'text' : 'text'
-          ).toLowerCase();
-          if (!NON_TEXT_INPUT_TYPES.has(type)) {
-            isTextControl = true;
-          }
+          const type = (typeof node.getAttribute === 'function' ? node.getAttribute('type') || 'text' : 'text').toLowerCase();
+          if (!NON_TEXT_INPUT_TYPES.has(type)) isTextControl = true;
         } else if (node.isContentEditable === true) {
           isTextControl = true;
         } else if (typeof node.getAttribute === 'function') {
           const ce = node.getAttribute('contenteditable');
           if (ce !== null) {
             const ceNorm = ce.trim().toLowerCase();
-            if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') {
-              isTextControl = true;
-            }
+            if (ceNorm === '' || ceNorm === 'true' || ceNorm === 'plaintext-only') isTextControl = true;
           }
         }
 
@@ -965,83 +933,51 @@
     ) {
       if (!container) return '';
       const parts = [];
-      const stack = [container];
-
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-
-        if (node.nodeType === 3) {
-          if (node.nodeValue) parts.push(node.nodeValue);
-          continue;
-        }
-        if (node.nodeType === 1) {
-          if (skipNode && node === skipNode) continue;
-          const tag = getUpperTag(node);
-          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
-          if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) continue;
-          if (excludeBlockquotes && tag === 'BLOCKQUOTE') continue;
-          if (excludeMarkdownProse && isMarkdownProsePanel(node, tag)) continue;
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
+      walkShadowTree(
+        container,
+        (node) => {
+          if (node.nodeType === 3) {
+            if (node.nodeValue) parts.push(node.nodeValue);
+            return WALK_ACTIONS.CONTINUE;
           }
-        }
-
-        const children = node.childNodes;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            stack.push(children[i]);
+          if (node.nodeType === 1) {
+            if (skipNode && node === skipNode) return WALK_ACTIONS.SKIP_SUBTREE;
+            const tag = getUpperTag(node);
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return WALK_ACTIONS.SKIP_SUBTREE;
+            if (excludeCode && CODE_CONTAINER_TAG_NAMES.has(tag)) return WALK_ACTIONS.SKIP_SUBTREE;
+            if (excludeBlockquotes && tag === 'BLOCKQUOTE') return WALK_ACTIONS.SKIP_SUBTREE;
+            if (excludeMarkdownProse && isMarkdownProsePanel(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
           }
-        }
-      }
-
+          return WALK_ACTIONS.CONTINUE;
+        },
+        { includeTextNodes: true },
+      );
       return parts.join(' ').replace(/\s+/g, ' ').trim();
     }
 
     function collectCandidateButtonsFast(root, out = []) {
       if (!root) return out;
-      const stack = [root];
-
-      while (stack.length > 0) {
-        const node = stack.pop();
-        if (!node) continue;
-
-        if (node.nodeType === 1) {
-          const tag = getUpperTag(node);
-          if (isExcludedSubtreeNode(node, tag)) {
-            continue;
-          }
-          if (isButtonCandidateElement(node, tag)) {
-            out.push(node);
-            if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-              continue;
-            }
-          }
-          if (node.shadowRoot) {
-            stack.push(node.shadowRoot);
+      walkShadowTree(root, (node) => {
+        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+        const tag = getUpperTag(node);
+        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
+        if (isButtonCandidateElement(node, tag)) {
+          out.push(node);
+          if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
+            return WALK_ACTIONS.SKIP_SUBTREE;
           }
         }
-
-        const children = node.childNodes || node.children;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stack.push(child);
-            }
-          }
-        }
-      }
-
+        return WALK_ACTIONS.CONTINUE;
+      });
       return out;
     }
 
-    return Object.freeze({ CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getUpperTag, getClassStr, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, isCandidateTemporarilySettling, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast });
+    return { STREAMING_SKIP_TAGS, CANDIDATE_BUTTON_TAG_NAMES, WALK_ACTIONS, getUpperTag, getClassStr, isBlockingModalElement, isAnyDialogElement, isStopOrStreamingElement, walkShadowTree, isExcludedSubtreeNode, isIconOrHiddenElement, isButtonCandidateElement, extractCleanButtonLabel, resolveClickableTarget, isDisabledElement, getParentAcrossShadow, findAncestorAcrossShadow, isElementVisibleAndEnabled, isCandidateTemporarilySettling, hasEditableTextInputsDeep, extractFullTextDeep, collectCandidateButtonsFast };
   })();
 
   // --- src/shared/rules.mjs ---
-  const __gwap_m3_rules = (() => {
-    const { ACTION_TIERS, normalizePolicyConfig } = __gwap_m0_contracts;
+  const __mod_6 = (() => {
+    const { ACTION_TIERS, normalizePolicyConfig } = __mod_1;
 
     function normalizeTypographicText(raw = '') {
       return String(raw ?? '')
@@ -1258,14 +1194,163 @@
       return null;
     }
 
-    return Object.freeze({ normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel });
+    return { normalizeTypographicText, PERMISSION_MENU_CONTEXT_REGEX, isEligibleChatRoute, hasDestructiveActionText, detectQuotaOrFatalError, scoreActionLabel };
+  })();
+
+  // --- src/shared/scan-context.mjs ---
+  const __mod_7 = (() => {
+    const { CANDIDATE_BUTTON_TAG_NAMES, STREAMING_SKIP_TAGS, findAncestorAcrossShadow, getClassStr, getUpperTag, isAnyDialogElement, isBlockingModalElement, isButtonCandidateElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, isStopOrStreamingElement } = __mod_4;
+
+    const FLAG_EXCLUDED_FOR_ACTIONS = 1;
+    const FLAG_INSIDE_USER_QUERY = 2;
+    const FLAG_INSIDE_ALERT = 4;
+    const FLAG_INSIDE_MODEL_RESPONSE = 8;
+
+    function collectPageScanSnapshot(root) {
+      const snapshot = {
+        isStreaming: false,
+        blockingModal: null,
+        candidates: [],
+        alertNodes: [],
+        latestResponseEl: null,
+      };
+      if (!root) return snapshot;
+
+      let topmostModal = null;
+      let hasOverlayBackdrop = false;
+      let lastOverlayDialog = null;
+      let lastModelResponse = null;
+      let lastFallbackMsg = null;
+      const allCandidates = [];
+
+      const stackNodes = [root];
+      const stackFlags = [0];
+
+      while (stackNodes.length > 0) {
+        const node = stackNodes.pop();
+        const flags = stackFlags.pop();
+        if (!node) continue;
+
+        let nextFlags = flags;
+
+        if (node.nodeType === 1) {
+          const tag = getUpperTag(node);
+          if (STREAMING_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') continue;
+
+          if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
+            snapshot.isStreaming = true;
+          }
+
+          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0 && isExcludedSubtreeNode(node, tag)) {
+            if (!snapshot.isStreaming && (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))) {
+              nextFlags |= FLAG_EXCLUDED_FOR_ACTIONS;
+            } else {
+              continue;
+            }
+          }
+
+          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
+            const cls = getClassStr(node);
+            const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
+
+            if (tag === 'USER-QUERY') nextFlags |= FLAG_INSIDE_USER_QUERY;
+
+            if (
+              cls &&
+              cls.includes('cdk-overlay-backdrop') &&
+              (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
+            ) {
+              hasOverlayBackdrop = true;
+            }
+            if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
+              topmostModal = node;
+            } else if (
+              cls &&
+              cls.includes('cdk-overlay-pane') &&
+              isAnyDialogElement(node, tag, role) &&
+              isElementVisibleAndEnabled(node)
+            ) {
+              lastOverlayDialog = node;
+            }
+
+            if (
+              (nextFlags & FLAG_INSIDE_ALERT) === 0 &&
+              (role === 'alert' ||
+                tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
+                (cls &&
+                  (cls.includes('error-banner') || cls.includes('quota-banner') || cls.includes('rate-limit'))))
+            ) {
+              if (isElementVisibleAndEnabled(node)) {
+                snapshot.alertNodes.push(node);
+                nextFlags |= FLAG_INSIDE_ALERT;
+              }
+            }
+
+            if ((nextFlags & FLAG_INSIDE_USER_QUERY) === 0) {
+              if (tag === 'MODEL-RESPONSE') {
+                if ((nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0) {
+                  lastModelResponse = node;
+                  nextFlags |= FLAG_INSIDE_MODEL_RESPONSE;
+                }
+              } else if (
+                (nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0 &&
+                typeof node.getAttribute === 'function' &&
+                node.getAttribute('data-message-id')
+              ) {
+                lastFallbackMsg = node;
+              }
+            }
+
+            if (isButtonCandidateElement(node, tag, role, cls)) {
+              allCandidates.push(node);
+              if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') continue;
+            }
+          }
+
+          if (node.shadowRoot) {
+            stackNodes.push(node.shadowRoot);
+            stackFlags.push(nextFlags);
+          }
+        }
+
+        const children = node.childNodes || node.children;
+        if (children && children.length > 0) {
+          for (let i = children.length - 1; i >= 0; i--) {
+            const child = children[i];
+            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
+              stackNodes.push(child);
+              stackFlags.push(nextFlags);
+            }
+          }
+        }
+      }
+
+      const blockingModal = topmostModal || (hasOverlayBackdrop ? lastOverlayDialog : null);
+      snapshot.blockingModal = blockingModal;
+      snapshot.latestResponseEl = lastModelResponse || lastFallbackMsg;
+
+      if (blockingModal) {
+        for (let i = 0; i < allCandidates.length; i++) {
+          if (findAncestorAcrossShadow(allCandidates[i], (el) => el === blockingModal)) {
+            snapshot.candidates.push(allCandidates[i]);
+          }
+        }
+      } else {
+        snapshot.candidates = allCandidates;
+      }
+
+      return snapshot;
+    }
+
+    return { collectPageScanSnapshot };
   })();
 
   // --- src/shared/matcher.mjs ---
-  const __gwap_m4_matcher = (() => {
-    const { ACTION_TIERS, CLICKED_AT_ATTR, computeEffectiveEnabled, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __gwap_m3_rules;
-    const { WALK_ACTIONS, collectCandidateButtonsFast, extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isCandidateTemporarilySettling, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget, walkShadowTree } = __gwap_m2_dom_walker;
+  const __mod_5 = (() => {
+    const { ACTION_TIERS, CLICKED_AT_ATTR, computeEffectiveEnabled, normalizePolicyConfig } = __mod_1;
+    const { PERMISSION_MENU_CONTEXT_REGEX, detectQuotaOrFatalError, hasDestructiveActionText, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel } = __mod_6;
+    const { extractCleanButtonLabel, extractFullTextDeep, findAncestorAcrossShadow, getClassStr, getUpperTag, hasEditableTextInputsDeep, isAnyDialogElement, isBlockingModalElement, isCandidateTemporarilySettling, isDisabledElement, isElementVisibleAndEnabled, isExcludedSubtreeNode, resolveClickableTarget } = __mod_4;
+    const { collectPageScanSnapshot } = __mod_7;
 
     const SETTLE_RETRY_DELAY_MS = 150;
 
@@ -1277,41 +1362,6 @@
       'mat-mdc-select-panel',
       'mat-autocomplete-panel',
     ];
-
-    function isBlockingModalElement(el, precomputedTag, precomputedRole) {
-      if (!el || el.nodeType !== 1) return false;
-      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
-      if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
-      if (
-        (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
-        typeof el.getAttribute === 'function' &&
-        el.getAttribute('open') !== null
-      ) {
-        return true;
-      }
-      const role =
-        precomputedRole !== undefined
-          ? precomputedRole
-          : typeof el.getAttribute === 'function'
-            ? el.getAttribute('role')
-            : null;
-      if (role === 'alertdialog') return true;
-      return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
-    }
-
-    function isAnyDialogElement(el, precomputedTag, precomputedRole) {
-      if (!el || el.nodeType !== 1) return false;
-      const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
-      const role =
-        precomputedRole !== undefined
-          ? precomputedRole
-          : typeof el.getAttribute === 'function'
-            ? el.getAttribute('role')
-            : null;
-      if (isBlockingModalElement(el, tag, role)) return true;
-      if (tag === 'MD-DIALOG' || tag === 'DIALOG') return true;
-      return role === 'dialog' || role === 'alertdialog';
-    }
 
     function isNonActionOverlayElement(el) {
       if (!el || el.nodeType !== 1) return false;
@@ -1350,9 +1400,7 @@
         const rawCardStyle = el.getAttribute('data-card-style');
         if (rawCardStyle) {
           const cardStyle = rawCardStyle.toLowerCase();
-          if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) {
-            return true;
-          }
+          if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) return true;
         }
       }
       return false;
@@ -1361,8 +1409,7 @@
     function isDedicatedConfirmationCard(el) {
       if (!el || el.nodeType !== 1) return false;
       if (isSemanticConfirmationCard(el)) return true;
-      const tag = getUpperTag(el);
-      if (tag === 'MAT-CARD') return true;
+      if (getUpperTag(el) === 'MAT-CARD') return true;
       return getClassStr(el).includes('mat-mdc-card');
     }
 
@@ -1398,62 +1445,24 @@
     }
 
     function findTopmostBlockingModal(root) {
-      if (!root) return null;
-      let topmost = null;
-      let hasOverlayBackdrop = false;
-      let lastOverlayDialog = null;
-
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = getUpperTag(node);
-        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-        const cls = getClassStr(node);
-        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-
-        if (
-          cls &&
-          cls.includes('cdk-overlay-backdrop') &&
-          (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
-        ) {
-          hasOverlayBackdrop = true;
-        }
-        if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
-          topmost = node;
-        } else if (
-          cls &&
-          cls.includes('cdk-overlay-pane') &&
-          isAnyDialogElement(node, tag, role) &&
-          isElementVisibleAndEnabled(node)
-        ) {
-          lastOverlayDialog = node;
-        }
-        return WALK_ACTIONS.CONTINUE;
-      });
-
-      if (topmost) return topmost;
-      if (hasOverlayBackdrop && lastOverlayDialog) return lastOverlayDialog;
-      return null;
+      return collectPageScanSnapshot(root).blockingModal;
     }
 
     function isSafeControlSurface(container, { excludeMarkdownProse = false } = {}) {
       const text = extractFullTextDeep(container, { excludeCode: true, excludeMarkdownProse });
       if (text && hasDestructiveActionText(text)) return false;
-      if (hasEditableTextInputsDeep(container)) return false;
-      return true;
+      return !hasEditableTextInputsDeep(container);
     }
 
     function isSafeActionContext(btn, matchInfo, pathname = '/app') {
       if (!btn || !matchInfo || !isEligibleChatRoute(pathname)) return false;
-
       if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
       if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
       const semanticCard = findAncestorAcrossShadow(btn, isSemanticConfirmationCard);
       if (semanticCard && matchInfo.tier !== ACTION_TIERS.CONTINUE_STREAM) {
-        const enclosingBlockingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
-        if (enclosingBlockingModal && !isSafeControlSurface(enclosingBlockingModal)) {
-          return false;
-        }
+        const enclosingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
+        if (enclosingModal && !isSafeControlSurface(enclosingModal)) return false;
         return isSafeControlSurface(semanticCard);
       }
 
@@ -1468,10 +1477,7 @@
         (el) => typeof el.getAttribute === 'function' && el.getAttribute('role') === 'menu',
       );
       if (menu) {
-        if (
-          matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW &&
-          matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW
-        ) {
+        if (matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW && matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW) {
           return false;
         }
         if (!isSafeControlSurface(menu)) return false;
@@ -1479,9 +1485,7 @@
         return PERMISSION_MENU_CONTEXT_REGEX.test(menuText);
       }
 
-      const overlayPane = findAncestorAcrossShadow(btn, (el) =>
-        getClassStr(el).includes('cdk-overlay-pane'),
-      );
+      const overlayPane = findAncestorAcrossShadow(btn, (el) => getClassStr(el).includes('cdk-overlay-pane'));
       if (overlayPane) {
         const overlayCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
         if (!overlayCard || matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
@@ -1491,9 +1495,7 @@
       if (!findAncestorAcrossShadow(btn, isMainChatWorkspace)) return false;
 
       const dedicatedCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
-      if (dedicatedCard) {
-        return isSafeControlSurface(dedicatedCard);
-      }
+      if (dedicatedCard) return isSafeControlSurface(dedicatedCard);
 
       const responseTurn = findAncestorAcrossShadow(btn, isResponseTurnContainer);
       if (responseTurn) {
@@ -1544,24 +1546,17 @@
         policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
           ? policyConfig
           : normalizePolicyConfig(policyConfig);
-      const effectiveEnabled = computeEffectiveEnabled(
-        cfg.globalEnabled,
-        tabState?.tabEnabledOverride ?? null,
-      );
-
-      if (!effectiveEnabled || !root) return [];
+      if (!computeEffectiveEnabled(cfg.globalEnabled, tabState?.tabEnabledOverride ?? null) || !root) {
+        return [];
+      }
 
       const pathname = tabState?.routePath ?? '/app';
       if (!isEligibleChatRoute(pathname)) return [];
 
-      let candidates;
-      if (pageSnapshot && Array.isArray(pageSnapshot.candidates)) {
-        candidates = pageSnapshot.candidates;
-      } else {
-        const blockingModal = findTopmostBlockingModal(root);
-        const scanRoot = blockingModal || root;
-        candidates = collectCandidateButtonsFast(scanRoot);
-      }
+      const snap = pageSnapshot && Array.isArray(pageSnapshot.candidates)
+        ? pageSnapshot
+        : collectPageScanSnapshot(root);
+      const candidates = snap.candidates;
 
       const recentMutationAgeMs =
         typeof tabState?.lastDomMutationAt === 'number'
@@ -1619,76 +1614,50 @@
           if (typeof rawAttr === 'string' && rawAttr.length > 0) {
             const parsed = Number(rawAttr);
             if (Number.isFinite(parsed)) {
-              if (parsed <= nowMs) {
-                lastClickedAt = parsed;
-              } else if (parsed - nowMs <= cfg.elementCooldownMs) {
-                lastClickedAt = nowMs;
-              }
+              if (parsed <= nowMs) lastClickedAt = parsed;
+              else if (parsed - nowMs <= cfg.elementCooldownMs) lastClickedAt = nowMs;
             }
           }
         }
         if (lastClickedAt !== undefined) {
-            const elapsed = nowMs - lastClickedAt;
-            if (elapsed < cfg.elementCooldownMs) {
-              const expiresAt = lastClickedAt + cfg.elementCooldownMs;
-              if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
-                earliestCooldownExpiryMs = expiresAt;
-              }
-              if (
-                winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
-                typeof tabState.lastDomMutationAt === 'number' &&
-                tabState.lastDomMutationAt > lastClickedAt
-              ) {
-                const remaining = cfg.elementCooldownMs - elapsed + 25;
-                if (nextCooldownRemainingMs === 0 || remaining < nextCooldownRemainingMs) {
-                  nextCooldownRemainingMs = remaining;
-                }
-              }
-              continue;
+          const elapsed = nowMs - lastClickedAt;
+          if (elapsed < cfg.elementCooldownMs) {
+            const expiresAt = lastClickedAt + cfg.elementCooldownMs;
+            if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
+              earliestCooldownExpiryMs = expiresAt;
             }
+            if (
+              winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
+              typeof tabState.lastDomMutationAt === 'number' &&
+              tabState.lastDomMutationAt > lastClickedAt
+            ) {
+              const remaining = cfg.elementCooldownMs - elapsed + 25;
+              if (nextCooldownRemainingMs === 0 || remaining < nextCooldownRemainingMs) {
+                nextCooldownRemainingMs = remaining;
+              }
+            }
+            continue;
+          }
         }
         results.push(winner);
       }
 
       results.sort((a, b) => b.score - a.score);
-      if (earliestCooldownExpiryMs > 0) {
-        results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
-      }
-      if (results.length === 0 && nextCooldownRemainingMs > 0) {
-        results.cooldownRetryMs = nextCooldownRemainingMs;
-      }
-      if (hasSettlingCandidate) {
-        results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
-      }
+      if (earliestCooldownExpiryMs > 0) results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
+      if (results.length === 0 && nextCooldownRemainingMs > 0) results.cooldownRetryMs = nextCooldownRemainingMs;
+      if (hasSettlingCandidate) results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
       return results;
     }
 
-    return Object.freeze({ isBlockingModalElement, isAnyDialogElement, isSemanticConfirmationCard, findTopmostBlockingModal, isSafeActionContext, resolveActionGroupContainer, selectBestActions, detectQuotaOrFatalError, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel });
+    return { isSemanticConfirmationCard, findTopmostBlockingModal, isSafeActionContext, resolveActionGroupContainer, selectBestActions, detectQuotaOrFatalError, isAnyDialogElement, isBlockingModalElement, isEligibleChatRoute, normalizeTypographicText, scoreActionLabel };
   })();
 
   // --- src/content/circuit-breaker.mjs ---
-  const __gwap_m5_circuit_breaker = (() => {
-    const { ACTION_TIERS, BREAKER_STATES } = __gwap_m0_contracts;
-    const { WALK_ACTIONS, extractFullTextDeep, getClassStr, getUpperTag, isElementVisibleAndEnabled, isExcludedSubtreeNode, walkShadowTree } = __gwap_m2_dom_walker;
-    const { detectQuotaOrFatalError } = __gwap_m3_rules;
-
-    const STOP_ARIA_LABEL_REGEX =
-      /^(stop|stop generating|stop response|停止|停止生成|停止回答|停止回应|停止回應|停止运行|停止執行)$/i;
-
-    const STREAMING_SCAN_SKIP_TAGS = new Set([
-      'MAT-SIDENAV',
-      'BARD-SIDENAV',
-      'CONVERSATIONS-LIST',
-      'SIDE-NAVIGATION',
-      'NAV',
-      'CODE-BLOCK',
-      'PRE',
-      'CODE',
-      'SCRIPT',
-      'STYLE',
-      'NOSCRIPT',
-      'SVG',
-    ]);
+  const __mod_8 = (() => {
+    const { ACTION_TIERS, BREAKER_STATES } = __mod_1;
+    const { WALK_ACTIONS, extractFullTextDeep, getUpperTag, isStopOrStreamingElement, walkShadowTree } = __mod_4;
+    const { detectQuotaOrFatalError } = __mod_6;
+    const { collectPageScanSnapshot } = __mod_7;
 
     const MAX_RECENT_FINGERPRINTS = 6;
     const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
@@ -1716,64 +1685,12 @@
       return computeTextFingerprint(tail);
     }
 
-    function isStopOrStreamingElement(el) {
-      if (!el || el.nodeType !== 1) return false;
-      if (typeof el.getAttribute === 'function') {
-        const testId = el.getAttribute('data-test-id');
-        if (testId && testId.trim() === 'stop-button') return true;
-
-        const aria = el.getAttribute('aria-label');
-        if (aria && STOP_ARIA_LABEL_REGEX.test(aria.trim())) return true;
-
-        const cls = getClassStr(el);
-        if (cls && cls.includes('streaming-cursor') && el.getAttribute('hidden') === null) {
-          return true;
-        }
-      }
-      return false;
-    }
-
     function isStreamingIndicatorPresent(root) {
-      if (!root) return false;
-      let present = false;
-
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = getUpperTag(node);
-        if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
-          present = true;
-          return WALK_ACTIONS.STOP;
-        }
-        return WALK_ACTIONS.CONTINUE;
-      });
-
-      return present;
+      return collectPageScanSnapshot(root).isStreaming;
     }
 
     function findLatestResponseElement(root) {
-      if (!root) return null;
-      let lastModelResponse = null;
-      let lastFallbackMsg = null;
-
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = getUpperTag(node);
-        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-        if (tag === 'USER-QUERY') return WALK_ACTIONS.SKIP_SUBTREE;
-        if (tag === 'MODEL-RESPONSE') {
-          lastModelResponse = node;
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        if (typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'))) {
-          lastFallbackMsg = node;
-        }
-        return WALK_ACTIONS.CONTINUE;
-      });
-
-      return lastModelResponse || lastFallbackMsg;
+      return collectPageScanSnapshot(root).latestResponseEl;
     }
 
     function hasCodeOrBlockquoteDeep(container) {
@@ -1830,36 +1747,8 @@
       return segments.join(' ').trim();
     }
 
-    function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
-      if (!root) return '';
-      const alertNodes = [];
-
-      walkShadowTree(root, (node) => {
-        if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-        const tag = getUpperTag(node);
-        if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-        const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-        const cls = getClassStr(node);
-
-        if (
-          role === 'alert' ||
-          tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-          (cls &&
-            (cls.includes('error-banner') ||
-              cls.includes('quota-banner') ||
-              cls.includes('rate-limit')))
-        ) {
-          if (isElementVisibleAndEnabled(node)) {
-            alertNodes.push(node);
-          }
-          return WALK_ACTIONS.SKIP_SUBTREE;
-        }
-        return WALK_ACTIONS.CONTINUE;
-      });
-
-      const lastResp =
-        latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
-      return buildQuotaCandidateTextFromSnapshot({ alertNodes, latestResponseEl: lastResp });
+    function extractSystemQuotaCandidateText(root) {
+      return buildQuotaCandidateTextFromSnapshot(collectPageScanSnapshot(root));
     }
 
     function recordResponseFingerprint(tabState, fp, responseLength = 0) {
@@ -1891,17 +1780,11 @@
         return { decision: 'BLOCKED_BREAKER', reason: tabState.breakerReason };
       }
 
-      let quotaCandidateText;
-      if (pageSnapshot) {
-        if (pageSnapshot._quotaText === undefined) {
-          pageSnapshot._quotaText = buildQuotaCandidateTextFromSnapshot(pageSnapshot);
-        }
-        quotaCandidateText = pageSnapshot._quotaText;
-      } else {
-        quotaCandidateText = extractSystemQuotaCandidateText(root);
+      const snap = pageSnapshot || collectPageScanSnapshot(root);
+      if (snap._quotaText === undefined) {
+        snap._quotaText = buildQuotaCandidateTextFromSnapshot(snap);
       }
-
-      const matchedQuotaPhrase = detectQuotaOrFatalError(quotaCandidateText);
+      const matchedQuotaPhrase = detectQuotaOrFatalError(snap._quotaText);
       if (matchedQuotaPhrase) {
         tabState.breakerState = BREAKER_STATES.TRIPPED_QUOTA;
         tabState.breakerReason = matchedQuotaPhrase;
@@ -1921,11 +1804,7 @@
       }
 
       if (candidate?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-        const streamingActive = pageSnapshot
-          ? pageSnapshot.isStreaming
-          : isStreamingIndicatorPresent(root);
-
-        if (streamingActive) {
+        if (snap.isStreaming) {
           return {
             decision: 'DEFER',
             delayMs: policyConfig.settleWindowMs,
@@ -1952,17 +1831,15 @@
           };
         }
 
-        if (pageSnapshot && pageSnapshot._latestSnap === undefined) {
-          pageSnapshot._latestSnap = extractLatestResponseSnapshot(root, {
-            latestResponseEl: pageSnapshot.latestResponseEl,
+        if (snap._latestSnap === undefined) {
+          snap._latestSnap = extractLatestResponseSnapshot(root, {
+            latestResponseEl: snap.latestResponseEl,
           });
         }
-        const snap = pageSnapshot ? pageSnapshot._latestSnap : extractLatestResponseSnapshot(root);
-
-        const latestProse = snap.tail;
+        const latestProse = snap._latestSnap.tail;
         const exactFp = computeTextFingerprint(latestProse);
         const canonicalFp = computeCanonicalFingerprint(latestProse);
-        const currentLen = snap.fullLength;
+        const currentLen = snap._latestSnap.fullLength;
 
         if (tabState.consecutiveContinues > 0) {
           const recentList = Array.isArray(tabState.recentResponseFingerprints)
@@ -2012,214 +1889,13 @@
       return tabState;
     }
 
-    return Object.freeze({ computeTextFingerprint, computeCanonicalFingerprint, isStopOrStreamingElement, isStreamingIndicatorPresent, findLatestResponseElement, extractLatestResponseSnapshot, extractLatestResponseText, buildQuotaCandidateTextFromSnapshot, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker });
-  })();
-
-  // --- src/shared/scan-context.mjs ---
-  const __gwap_m6_scan_context = (() => {
-    const { CANDIDATE_BUTTON_TAG_NAMES, getClassStr, getUpperTag, isButtonCandidateElement, isElementVisibleAndEnabled, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
-    const { isAnyDialogElement, isBlockingModalElement } = __gwap_m4_matcher;
-    const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
-
-    const STREAMING_PRUNE_TAGS = new Set([
-      'MAT-SIDENAV',
-      'BARD-SIDENAV',
-      'CONVERSATIONS-LIST',
-      'SIDE-NAVIGATION',
-      'NAV',
-      'CODE-BLOCK',
-      'PRE',
-      'CODE',
-      'SCRIPT',
-      'STYLE',
-      'NOSCRIPT',
-      'SVG',
-    ]);
-
-    // Subtree state bitflags propagated down the single-pass DFS stack:
-    const FLAG_EXCLUDED_FOR_ACTIONS = 1; // Inside <input-area> (only scanned for Stop button)
-    const FLAG_INSIDE_USER_QUERY = 2; // Inside <user-query> (excluded from latestResponseEl fallback)
-    const FLAG_INSIDE_ALERT = 4; // Inside an already-captured alert banner (prevents nested alert duplication)
-    const FLAG_INSIDE_MODEL_RESPONSE = 8; // Inside <model-response> (prevents nested elements overwriting enclosing turn)
-
-    function isDescendantAcrossShadow(node, ancestor) {
-      let cur = node;
-      let depth = 0;
-      while (cur && depth < 64) {
-        if (cur === ancestor) return true;
-        cur =
-          cur.parentElement ||
-          (cur.parentNode
-            ? cur.parentNode.nodeType === 1
-              ? cur.parentNode
-              : cur.parentNode.host || null
-            : null) ||
-          (typeof cur.getRootNode === 'function' ? cur.getRootNode()?.host || null : null);
-        depth += 1;
-      }
-      return false;
-    }
-
-    function collectPageScanSnapshot(root, onShadowRoot = null) {
-      const snapshot = {
-        isStreaming: false,
-        blockingModal: null,
-        candidates: [],
-        alertNodes: [],
-        latestResponseEl: null,
-      };
-      if (!root) return snapshot;
-
-      let topmostModal = null;
-      let hasOverlayBackdrop = false;
-      let lastOverlayDialog = null;
-      let lastModelResponse = null;
-      let lastFallbackMsg = null;
-      const allCandidates = [];
-
-      const stackNodes = [root];
-      const stackFlags = [0];
-
-      while (stackNodes.length > 0) {
-        const node = stackNodes.pop();
-        const flags = stackFlags.pop();
-        if (!node) continue;
-
-        let nextFlags = flags;
-
-        if (node.nodeType === 1) {
-          const tag = getUpperTag(node);
-          if (STREAMING_PRUNE_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-            continue;
-          }
-
-          if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
-            snapshot.isStreaming = true;
-          }
-
-          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0 && isExcludedSubtreeNode(node, tag)) {
-            if (
-              !snapshot.isStreaming &&
-              (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))
-            ) {
-              nextFlags |= FLAG_EXCLUDED_FOR_ACTIONS;
-            } else {
-              continue;
-            }
-          }
-
-          if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
-            const cls = getClassStr(node);
-            const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-
-            if (tag === 'USER-QUERY') {
-              nextFlags |= FLAG_INSIDE_USER_QUERY;
-            }
-
-            if (
-              cls &&
-              cls.includes('cdk-overlay-backdrop') &&
-              (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
-            ) {
-              hasOverlayBackdrop = true;
-            }
-            if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
-              topmostModal = node;
-            } else if (
-              cls &&
-              cls.includes('cdk-overlay-pane') &&
-              isAnyDialogElement(node, tag, role) &&
-              isElementVisibleAndEnabled(node)
-            ) {
-              lastOverlayDialog = node;
-            }
-
-            if (
-              (nextFlags & FLAG_INSIDE_ALERT) === 0 &&
-              (role === 'alert' ||
-                tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-                (cls &&
-                  (cls.includes('error-banner') ||
-                    cls.includes('quota-banner') ||
-                    cls.includes('rate-limit'))))
-            ) {
-              if (isElementVisibleAndEnabled(node)) {
-                snapshot.alertNodes.push(node);
-                nextFlags |= FLAG_INSIDE_ALERT;
-              }
-            }
-
-            if ((nextFlags & FLAG_INSIDE_USER_QUERY) === 0) {
-              if (tag === 'MODEL-RESPONSE') {
-                if ((nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0) {
-                  lastModelResponse = node;
-                  nextFlags |= FLAG_INSIDE_MODEL_RESPONSE;
-                }
-              } else if (
-                (nextFlags & FLAG_INSIDE_MODEL_RESPONSE) === 0 &&
-                typeof node.getAttribute === 'function' &&
-                node.getAttribute('data-message-id')
-              ) {
-                lastFallbackMsg = node;
-              }
-            }
-
-            if (isButtonCandidateElement(node, tag, role, cls)) {
-              allCandidates.push(node);
-              if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-                if (node.shadowRoot && typeof onShadowRoot === 'function') {
-                  onShadowRoot(node.shadowRoot);
-                }
-                continue;
-              }
-            }
-          }
-
-          if (node.shadowRoot) {
-            if (typeof onShadowRoot === 'function') {
-              onShadowRoot(node.shadowRoot);
-            }
-            stackNodes.push(node.shadowRoot);
-            stackFlags.push(nextFlags);
-          }
-        }
-
-        const children = node.childNodes || node.children;
-        if (children && children.length > 0) {
-          for (let i = children.length - 1; i >= 0; i--) {
-            const child = children[i];
-            if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-              stackNodes.push(child);
-              stackFlags.push(nextFlags);
-            }
-          }
-        }
-      }
-
-      const blockingModal = topmostModal || (hasOverlayBackdrop ? lastOverlayDialog : null);
-      snapshot.blockingModal = blockingModal;
-      snapshot.latestResponseEl = lastModelResponse || lastFallbackMsg;
-
-      if (blockingModal) {
-        for (let i = 0; i < allCandidates.length; i++) {
-          if (isDescendantAcrossShadow(allCandidates[i], blockingModal)) {
-            snapshot.candidates.push(allCandidates[i]);
-          }
-        }
-      } else {
-        snapshot.candidates = allCandidates;
-      }
-
-      return snapshot;
-    }
-
-    return Object.freeze({ collectPageScanSnapshot });
+    return { computeTextFingerprint, computeCanonicalFingerprint, isStreamingIndicatorPresent, findLatestResponseElement, extractLatestResponseSnapshot, extractLatestResponseText, buildQuotaCandidateTextFromSnapshot, extractSystemQuotaCandidateText, recordResponseFingerprint, evaluateCandidateWithBreaker, resetTabBreaker, isStopOrStreamingElement };
   })();
 
   // --- src/content/click-dispatcher.mjs ---
-  const __gwap_m7_click_dispatcher = (() => {
-    const { createTimerDriver } = __gwap_m1_chrome_bridge;
-    const { isDisabledElement } = __gwap_m2_dom_walker;
+  const __mod_9 = (() => {
+    const { createTimerDriver } = __mod_2;
+    const { isDisabledElement } = __mod_4;
 
     const POINTER_MOUSE_SEQUENCE = Object.freeze([
       { type: 'pointerdown', isPointer: true },
@@ -2348,13 +2024,12 @@
       return createTimerDriver(timerApi).setTimer(executeClick, effectiveDelay);
     }
 
-    return Object.freeze({ dispatchHumanClickSequence });
+    return { dispatchHumanClickSequence };
   })();
 
   // --- src/content/dom-observer.mjs ---
-  const __gwap_m8_dom_observer = (() => {
-    const { findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode } = __gwap_m2_dom_walker;
-    const { isStopOrStreamingElement } = __gwap_m5_circuit_breaker;
+  const __mod_10 = (() => {
+    const { WALK_ACTIONS, findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode, isStopOrStreamingElement, walkShadowTree } = __mod_4;
 
     const OBSERVER_OPTIONS = {
       childList: true,
@@ -2367,15 +2042,13 @@
     function isExcludedOrHudTarget(node) {
       if (!node) return true;
       const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-      if (!el) return false;
-      return Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode));
+      return el ? Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode)) : false;
     }
 
     function isInsideButtonCandidate(node) {
       if (!node) return false;
       const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
-      if (!el) return false;
-      return Boolean(findAncestorAcrossShadow(el, (cur) => isButtonCandidateElement(cur)));
+      return el ? Boolean(findAncestorAcrossShadow(el, (cur) => isButtonCandidateElement(cur))) : false;
     }
 
     function containsUserQueryElement(node) {
@@ -2393,18 +2066,20 @@
 
     function containsStopElement(node) {
       if (!node || node.nodeType !== 1) return false;
-      if (isStopOrStreamingElement(node)) return true;
-      const children = node.childNodes;
-      if (!children) return false;
-      for (let i = 0; i < children.length; i++) {
-        if (containsStopElement(children[i])) return true;
-      }
-      return false;
+      let found = false;
+      walkShadowTree(node, (cur) => {
+        if (cur.nodeType === 1 && isStopOrStreamingElement(cur)) {
+          found = true;
+          return WALK_ACTIONS.STOP;
+        }
+        return WALK_ACTIONS.CONTINUE;
+      });
+      return found;
     }
 
     function createDomMutationMonitor({
       window: win,
-      observedShadowRoots,
+      observedShadowRoots = new WeakSet(),
       onContentMutation,
       onTextOnlyActivity,
       onUserPromptSubmitted,
@@ -2413,20 +2088,16 @@
       let sharedObserver = null;
       let active = false;
 
-      function ensureObserver() {
-        if (sharedObserver) return sharedObserver;
-        const ObserverCtor = win?.MutationObserver || globalThis.MutationObserver || null;
-        if (!ObserverCtor) return null;
-        sharedObserver = new ObserverCtor(handleMutations);
-        return sharedObserver;
-      }
-
       function observeTarget(target) {
-        const obs = ensureObserver();
-        if (!obs || !target) return null;
+        if (!target) return null;
+        if (!sharedObserver) {
+          const ObserverCtor = win?.MutationObserver || globalThis.MutationObserver || null;
+          if (!ObserverCtor) return null;
+          sharedObserver = new ObserverCtor(handleMutations);
+        }
         try {
-          obs.observe(target, OBSERVER_OPTIONS);
-          return obs;
+          sharedObserver.observe(target, OBSERVER_OPTIONS);
+          return sharedObserver;
         } catch {
           return null;
         }
@@ -2441,34 +2112,14 @@
 
       function attachShadowObservers(root) {
         if (!root) return 0;
-        let newlyObserved = 0;
-        const stack = [root];
-        while (stack.length > 0) {
-          const node = stack.pop();
-          if (!node) continue;
-
-          if (node.nodeType === 1) {
-            const tag = getUpperTag(node);
-            if (isExcludedSubtreeNode(node, tag)) continue;
-            if (node.shadowRoot) {
-              if (observeShadowRoot(node.shadowRoot)) {
-                newlyObserved += 1;
-              }
-              stack.push(node.shadowRoot);
-            }
-          }
-
-          const children = node.childNodes || node.children;
-          if (children && children.length > 0) {
-            for (let i = children.length - 1; i >= 0; i--) {
-              const child = children[i];
-              if (child && (child.nodeType === 1 || child.nodeType === 11)) {
-                stack.push(child);
-              }
-            }
-          }
-        }
-        return newlyObserved;
+        let count = 0;
+        walkShadowTree(root, (node) => {
+          if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
+          if (isExcludedSubtreeNode(node)) return WALK_ACTIONS.SKIP_SUBTREE;
+          if (node.shadowRoot && observeShadowRoot(node.shadowRoot)) count += 1;
+          return WALK_ACTIONS.CONTINUE;
+        });
+        return count;
       }
 
       function handleMutations(mutations) {
@@ -2485,11 +2136,8 @@
 
             if (m.type === 'characterData') {
               if (!isExcludedOrHudTarget(m.target)) {
-                if (isInsideButtonCandidate(m.target)) {
-                  hasStructuralMutation = true;
-                } else {
-                  hasTextActivity = true;
-                }
+                if (isInsideButtonCandidate(m.target)) hasStructuralMutation = true;
+                else hasTextActivity = true;
               }
               continue;
             }
@@ -2501,11 +2149,8 @@
               for (let r = 0; r < m.removedNodes.length; r++) {
                 const rem = m.removedNodes[r];
                 if (rem && rem.nodeType === 1) {
-                  if (containsStopElement(rem)) {
-                    stopRemoved = true;
-                  } else if (!isExcludedOrHudTarget(m.target)) {
-                    hasStructuralMutation = true;
-                  }
+                  if (containsStopElement(rem)) stopRemoved = true;
+                  else if (!isExcludedOrHudTarget(m.target)) hasStructuralMutation = true;
                 }
               }
             }
@@ -2515,42 +2160,29 @@
                 const added = m.addedNodes[j];
                 if (!added) continue;
                 if (added.nodeType === 1) {
-                  if (containsUserQueryElement(added)) {
-                    userSubmittedPrompt = true;
-                  }
+                  if (containsUserQueryElement(added)) userSubmittedPrompt = true;
                   if (!isExcludedOrHudTarget(added)) {
                     hasStructuralMutation = true;
                     attachShadowObservers(added);
                   }
                 } else if (added.nodeType === 3 && !isExcludedOrHudTarget(m.target)) {
-                  if (isInsideButtonCandidate(m.target)) {
-                    hasStructuralMutation = true;
-                  } else {
-                    hasTextActivity = true;
-                  }
+                  if (isInsideButtonCandidate(m.target)) hasStructuralMutation = true;
+                  else hasTextActivity = true;
                 }
               }
             } else if (!m.removedNodes?.length && m.target && !isExcludedOrHudTarget(m.target)) {
               hasStructuralMutation = true;
-              if (m.target.nodeType === 1 && m.target.shadowRoot) {
-                attachShadowObservers(m.target);
-              }
+              if (m.target.nodeType === 1 && m.target.shadowRoot) attachShadowObservers(m.target);
             }
           }
         } else {
           hasStructuralMutation = true;
         }
 
-        if (userSubmittedPrompt) {
-          onUserPromptSubmitted?.();
-        }
-        if (hasStructuralMutation || userSubmittedPrompt) {
-          onContentMutation?.();
-        } else if (stopRemoved) {
-          onStopIndicatorRemoved?.();
-        } else if (hasTextActivity) {
-          onTextOnlyActivity?.();
-        }
+        if (userSubmittedPrompt) onUserPromptSubmitted?.();
+        if (hasStructuralMutation || userSubmittedPrompt) onContentMutation?.();
+        else if (stopRemoved) onStopIndicatorRemoved?.();
+        else if (hasTextActivity) onTextOnlyActivity?.();
       }
 
       function start(rootBody) {
@@ -2573,20 +2205,15 @@
         }
       }
 
-      return {
-        start,
-        stop,
-        attachShadowObservers,
-        observeShadowRoot,
-      };
+      return { start, stop, attachShadowObservers, observeShadowRoot };
     }
 
-    return Object.freeze({ createDomMutationMonitor });
+    return { createDomMutationMonitor };
   })();
 
   // --- src/content/keepalive-port.mjs ---
-  const __gwap_m9_keepalive_port = (() => {
-    const { MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS } = __gwap_m0_contracts;
+  const __mod_11 = (() => {
+    const { MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS } = __mod_1;
 
     const PORT_RECONNECT_DELAY_MS = 60;
     const PORT_RETIRING_GRACE_MS = 1500;
@@ -2929,20 +2556,20 @@
       };
     }
 
-    return Object.freeze({ createKeepaliveTransport });
+    return { createKeepaliveTransport };
   })();
 
   // --- src/content/engine.mjs ---
-  const __gwap_m10_engine = (() => {
-    const { ACTION_TIERS, BREAKER_STATES, CLICKED_AT_ATTR, MSG_TYPES, RAF_WAKE_EVENT, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
-    const { createTimerDriver } = __gwap_m1_chrome_bridge;
-    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
-    const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
-    const { collectPageScanSnapshot } = __gwap_m6_scan_context;
-    const { evaluateCandidateWithBreaker, recordResponseFingerprint, resetTabBreaker } = __gwap_m5_circuit_breaker;
-    const { dispatchHumanClickSequence } = __gwap_m7_click_dispatcher;
-    const { createDomMutationMonitor } = __gwap_m8_dom_observer;
-    const { createKeepaliveTransport } = __gwap_m9_keepalive_port;
+  const __mod_3 = (() => {
+    const { ACTION_TIERS, BREAKER_STATES, CLICKED_AT_ATTR, MSG_TYPES, RAF_WAKE_EVENT, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __mod_1;
+    const { createTimerDriver } = __mod_2;
+    const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __mod_4;
+    const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __mod_5;
+    const { collectPageScanSnapshot } = __mod_7;
+    const { evaluateCandidateWithBreaker, recordResponseFingerprint, resetTabBreaker } = __mod_8;
+    const { dispatchHumanClickSequence } = __mod_9;
+    const { createDomMutationMonitor } = __mod_10;
+    const { createKeepaliveTransport } = __mod_11;
 
     const DEBOUNCE_MS = 120;
     const APPROVAL_TIER_ORDER = ['always', 'session', 'once'];
@@ -3566,13 +3193,13 @@
       };
     }
 
-    return Object.freeze({ createContentAutoPilot });
+    return { createContentAutoPilot };
   })();
 
   // --- src/content/hud.mjs ---
-  const __gwap_m11_hud = (() => {
-    const { BREAKER_STATES } = __gwap_m0_contracts;
-    const { isEligibleChatRoute } = __gwap_m3_rules;
+  const __mod_12 = (() => {
+    const { BREAKER_STATES } = __mod_1;
+    const { isEligibleChatRoute } = __mod_6;
 
     const HUD_HOST_ID = 'gwap-hud-host';
     const DRAG_DEADZONE_PX = 4;
@@ -4037,15 +3664,15 @@
       };
     }
 
-    return Object.freeze({ createInPageHud });
+    return { createInPageHud };
   })();
 
   // --- src/content/index.mjs ---
-  (() => {
-    const { MSG_TYPES, SHADOW_ATTACHED_EVENT, STORAGE_KEY_POLICY, generateRuntimeId, normalizePolicyConfig } = __gwap_m0_contracts;
-    const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __gwap_m1_chrome_bridge;
-    const { createContentAutoPilot } = __gwap_m10_engine;
-    const { createInPageHud } = __gwap_m11_hud;
+  const __mod_0 = (() => {
+    const { MSG_TYPES, STORAGE_KEY_POLICY, generateRuntimeId, normalizePolicyConfig } = __mod_1;
+    const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __mod_2;
+    const { createContentAutoPilot } = __mod_3;
+    const { createInPageHud } = __mod_12;
 
     function readHotReloadHandoverState(doc) {
       const ds = doc?.documentElement?.dataset;
@@ -4180,11 +3807,6 @@
         engine.notifyVisibilityOrResume();
       };
 
-      const handleShadowAttached = () => {
-        if (destroyed || !engine) return;
-        engine.notifyShadowRootAttached();
-      };
-
       const onStorageChanged = (changes, areaName) => {
         if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
         currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -4213,7 +3835,6 @@
         engine?.stop();
         hud?.destroy();
         doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
-        doc.removeEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
         win.removeEventListener?.('pageshow', handleVisibilityOrResume);
         win.removeEventListener?.('popstate', handleRouteCheck);
         win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
@@ -4293,7 +3914,6 @@
       chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
       chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
       doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
-      doc.addEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
       win.addEventListener?.('pageshow', handleVisibilityOrResume);
       win.addEventListener?.('popstate', handleRouteCheck);
       win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);
@@ -4310,5 +3930,7 @@
     if (globalThis.window && globalThis.document && globalThis.chrome?.runtime?.id) {
       bootContentScript(globalThis);
     }
+
+    return { bootContentScript };
   })();
 })();

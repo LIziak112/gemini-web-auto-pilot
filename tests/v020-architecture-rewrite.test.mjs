@@ -343,8 +343,14 @@ test('v0.2.0 [Arch-5]: MAIN-world rAF fast-paths straight to native rAF when ext
   );
 
   mockDoc.documentElement.dataset.gwapActive = '1';
-  const handleWhenActive = mockWin.requestAnimationFrame(() => {});
-  assert.ok(handleWhenActive >= 0x40000000);
+  assert.equal(
+    mockWin.requestAnimationFrame(() => {}),
+    42,
+    'Foreground tab passes straight to native rAF with zero virtual-ID interception',
+  );
+  mockDoc.hidden = true;
+  const handleWhenHiddenActive = mockWin.requestAnimationFrame(() => {});
+  assert.ok(handleWhenHiddenActive >= 0x40000000);
 });
 
 test('v0.2.0 [Perf-6]: Single-pass collectPageScanSnapshot, streaming pure-text bypass, and idle WAKE_TICK O(1) short-circuit eliminate redundant DOM walks', () => {

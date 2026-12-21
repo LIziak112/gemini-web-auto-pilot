@@ -2,31 +2,14 @@ import { ACTION_TIERS, BREAKER_STATES } from '../shared/contracts.mjs';
 import {
   WALK_ACTIONS,
   extractFullTextDeep,
-  getClassStr,
   getUpperTag,
-  isElementVisibleAndEnabled,
-  isExcludedSubtreeNode,
+  isStopOrStreamingElement,
   walkShadowTree,
 } from '../shared/dom-walker.mjs';
 import { detectQuotaOrFatalError } from '../shared/rules.mjs';
+import { collectPageScanSnapshot } from '../shared/scan-context.mjs';
 
-const STOP_ARIA_LABEL_REGEX =
-  /^(stop|stop generating|stop response|停止|停止生成|停止回答|停止回应|停止回應|停止运行|停止執行)$/i;
-
-const STREAMING_SCAN_SKIP_TAGS = new Set([
-  'MAT-SIDENAV',
-  'BARD-SIDENAV',
-  'CONVERSATIONS-LIST',
-  'SIDE-NAVIGATION',
-  'NAV',
-  'CODE-BLOCK',
-  'PRE',
-  'CODE',
-  'SCRIPT',
-  'STYLE',
-  'NOSCRIPT',
-  'SVG',
-]);
+export { isStopOrStreamingElement };
 
 const MAX_RECENT_FINGERPRINTS = 6;
 const SHORT_QUOTA_RESPONSE_MAX_CHARS = 320;
@@ -54,64 +37,12 @@ export function computeCanonicalFingerprint(text) {
   return computeTextFingerprint(tail);
 }
 
-export function isStopOrStreamingElement(el) {
-  if (!el || el.nodeType !== 1) return false;
-  if (typeof el.getAttribute === 'function') {
-    const testId = el.getAttribute('data-test-id');
-    if (testId && testId.trim() === 'stop-button') return true;
-
-    const aria = el.getAttribute('aria-label');
-    if (aria && STOP_ARIA_LABEL_REGEX.test(aria.trim())) return true;
-
-    const cls = getClassStr(el);
-    if (cls && cls.includes('streaming-cursor') && el.getAttribute('hidden') === null) {
-      return true;
-    }
-  }
-  return false;
-}
-
 export function isStreamingIndicatorPresent(root) {
-  if (!root) return false;
-  let present = false;
-
-  walkShadowTree(root, (node) => {
-    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    const tag = getUpperTag(node);
-    if (STREAMING_SCAN_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-      return WALK_ACTIONS.SKIP_SUBTREE;
-    }
-    if (isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
-      present = true;
-      return WALK_ACTIONS.STOP;
-    }
-    return WALK_ACTIONS.CONTINUE;
-  });
-
-  return present;
+  return collectPageScanSnapshot(root).isStreaming;
 }
 
 export function findLatestResponseElement(root) {
-  if (!root) return null;
-  let lastModelResponse = null;
-  let lastFallbackMsg = null;
-
-  walkShadowTree(root, (node) => {
-    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    const tag = getUpperTag(node);
-    if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-    if (tag === 'USER-QUERY') return WALK_ACTIONS.SKIP_SUBTREE;
-    if (tag === 'MODEL-RESPONSE') {
-      lastModelResponse = node;
-      return WALK_ACTIONS.SKIP_SUBTREE;
-    }
-    if (typeof node.getAttribute === 'function' && Boolean(node.getAttribute('data-message-id'))) {
-      lastFallbackMsg = node;
-    }
-    return WALK_ACTIONS.CONTINUE;
-  });
-
-  return lastModelResponse || lastFallbackMsg;
+  return collectPageScanSnapshot(root).latestResponseEl;
 }
 
 function hasCodeOrBlockquoteDeep(container) {
@@ -168,36 +99,8 @@ export function buildQuotaCandidateTextFromSnapshot(pageSnapshot) {
   return segments.join(' ').trim();
 }
 
-export function extractSystemQuotaCandidateText(root, { latestResponseEl = undefined } = {}) {
-  if (!root) return '';
-  const alertNodes = [];
-
-  walkShadowTree(root, (node) => {
-    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    const tag = getUpperTag(node);
-    if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-    const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-    const cls = getClassStr(node);
-
-    if (
-      role === 'alert' ||
-      tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
-      (cls &&
-        (cls.includes('error-banner') ||
-          cls.includes('quota-banner') ||
-          cls.includes('rate-limit')))
-    ) {
-      if (isElementVisibleAndEnabled(node)) {
-        alertNodes.push(node);
-      }
-      return WALK_ACTIONS.SKIP_SUBTREE;
-    }
-    return WALK_ACTIONS.CONTINUE;
-  });
-
-  const lastResp =
-    latestResponseEl !== undefined ? latestResponseEl : findLatestResponseElement(root);
-  return buildQuotaCandidateTextFromSnapshot({ alertNodes, latestResponseEl: lastResp });
+export function extractSystemQuotaCandidateText(root) {
+  return buildQuotaCandidateTextFromSnapshot(collectPageScanSnapshot(root));
 }
 
 export function recordResponseFingerprint(tabState, fp, responseLength = 0) {
@@ -229,17 +132,11 @@ export function evaluateCandidateWithBreaker({
     return { decision: 'BLOCKED_BREAKER', reason: tabState.breakerReason };
   }
 
-  let quotaCandidateText;
-  if (pageSnapshot) {
-    if (pageSnapshot._quotaText === undefined) {
-      pageSnapshot._quotaText = buildQuotaCandidateTextFromSnapshot(pageSnapshot);
-    }
-    quotaCandidateText = pageSnapshot._quotaText;
-  } else {
-    quotaCandidateText = extractSystemQuotaCandidateText(root);
+  const snap = pageSnapshot || collectPageScanSnapshot(root);
+  if (snap._quotaText === undefined) {
+    snap._quotaText = buildQuotaCandidateTextFromSnapshot(snap);
   }
-
-  const matchedQuotaPhrase = detectQuotaOrFatalError(quotaCandidateText);
+  const matchedQuotaPhrase = detectQuotaOrFatalError(snap._quotaText);
   if (matchedQuotaPhrase) {
     tabState.breakerState = BREAKER_STATES.TRIPPED_QUOTA;
     tabState.breakerReason = matchedQuotaPhrase;
@@ -259,11 +156,7 @@ export function evaluateCandidateWithBreaker({
   }
 
   if (candidate?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-    const streamingActive = pageSnapshot
-      ? pageSnapshot.isStreaming
-      : isStreamingIndicatorPresent(root);
-
-    if (streamingActive) {
+    if (snap.isStreaming) {
       return {
         decision: 'DEFER',
         delayMs: policyConfig.settleWindowMs,
@@ -290,17 +183,15 @@ export function evaluateCandidateWithBreaker({
       };
     }
 
-    if (pageSnapshot && pageSnapshot._latestSnap === undefined) {
-      pageSnapshot._latestSnap = extractLatestResponseSnapshot(root, {
-        latestResponseEl: pageSnapshot.latestResponseEl,
+    if (snap._latestSnap === undefined) {
+      snap._latestSnap = extractLatestResponseSnapshot(root, {
+        latestResponseEl: snap.latestResponseEl,
       });
     }
-    const snap = pageSnapshot ? pageSnapshot._latestSnap : extractLatestResponseSnapshot(root);
-
-    const latestProse = snap.tail;
+    const latestProse = snap._latestSnap.tail;
     const exactFp = computeTextFingerprint(latestProse);
     const canonicalFp = computeCanonicalFingerprint(latestProse);
-    const currentLen = snap.fullLength;
+    const currentLen = snap._latestSnap.fullLength;
 
     if (tabState.consecutiveContinues > 0) {
       const recentList = Array.isArray(tabState.recentResponseFingerprints)

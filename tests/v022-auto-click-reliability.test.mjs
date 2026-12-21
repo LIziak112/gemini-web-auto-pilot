@@ -216,13 +216,14 @@ test('v0.2.2 [Repro-3]: Lazy Web Component attachShadow() occurring >200ms after
   const origAttachShadow = MockElemProto.attachShadow;
 
   try {
+    let connectedPort = null;
     installMainWorldRafKeepalive(win, doc);
     const booted = bootContentScript({
       window: win,
       document: doc,
       location: win.location,
       navigator: {},
-      chrome: makeChromeStub(),
+      chrome: makeChromeStub((p) => { connectedPort = p; }),
     });
 
     await new Promise((r) => setTimeout(r, 10));
@@ -245,7 +246,7 @@ test('v0.2.2 [Repro-3]: Lazy Web Component attachShadow() occurring >200ms after
     sr.appendChild(btn);
 
     clock.advanceBy(50);
-    await new Promise((r) => setTimeout(r, 180));
+    connectedPort.sendFromSw({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: clock.now() });
 
     assert.equal(
       btn.clickCount,

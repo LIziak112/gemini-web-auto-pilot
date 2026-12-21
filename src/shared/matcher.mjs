@@ -13,24 +13,26 @@ import {
   scoreActionLabel,
 } from './rules.mjs';
 import {
-  WALK_ACTIONS,
-  collectCandidateButtonsFast,
   extractCleanButtonLabel,
   extractFullTextDeep,
   findAncestorAcrossShadow,
   getClassStr,
   getUpperTag,
   hasEditableTextInputsDeep,
+  isAnyDialogElement,
+  isBlockingModalElement,
   isCandidateTemporarilySettling,
   isDisabledElement,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
   resolveClickableTarget,
-  walkShadowTree,
 } from './dom-walker.mjs';
+import { collectPageScanSnapshot } from './scan-context.mjs';
 
 export {
   detectQuotaOrFatalError,
+  isAnyDialogElement,
+  isBlockingModalElement,
   isEligibleChatRoute,
   normalizeTypographicText,
   scoreActionLabel,
@@ -46,41 +48,6 @@ const NON_ACTION_OVERLAY_CLASS_TOKENS = [
   'mat-mdc-select-panel',
   'mat-autocomplete-panel',
 ];
-
-export function isBlockingModalElement(el, precomputedTag, precomputedRole) {
-  if (!el || el.nodeType !== 1) return false;
-  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
-  if (tag === 'MAT-MDC-DIALOG-CONTAINER') return true;
-  if (
-    (tag === 'DIALOG' || tag === 'MD-DIALOG') &&
-    typeof el.getAttribute === 'function' &&
-    el.getAttribute('open') !== null
-  ) {
-    return true;
-  }
-  const role =
-    precomputedRole !== undefined
-      ? precomputedRole
-      : typeof el.getAttribute === 'function'
-        ? el.getAttribute('role')
-        : null;
-  if (role === 'alertdialog') return true;
-  return typeof el.getAttribute === 'function' && el.getAttribute('aria-modal') === 'true';
-}
-
-export function isAnyDialogElement(el, precomputedTag, precomputedRole) {
-  if (!el || el.nodeType !== 1) return false;
-  const tag = precomputedTag !== undefined ? precomputedTag : getUpperTag(el);
-  const role =
-    precomputedRole !== undefined
-      ? precomputedRole
-      : typeof el.getAttribute === 'function'
-        ? el.getAttribute('role')
-        : null;
-  if (isBlockingModalElement(el, tag, role)) return true;
-  if (tag === 'MD-DIALOG' || tag === 'DIALOG') return true;
-  return role === 'dialog' || role === 'alertdialog';
-}
 
 function isNonActionOverlayElement(el) {
   if (!el || el.nodeType !== 1) return false;
@@ -119,9 +86,7 @@ export function isSemanticConfirmationCard(el) {
     const rawCardStyle = el.getAttribute('data-card-style');
     if (rawCardStyle) {
       const cardStyle = rawCardStyle.toLowerCase();
-      if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) {
-        return true;
-      }
+      if (cardStyle.includes('approval') || cardStyle.includes('confirmation')) return true;
     }
   }
   return false;
@@ -130,8 +95,7 @@ export function isSemanticConfirmationCard(el) {
 function isDedicatedConfirmationCard(el) {
   if (!el || el.nodeType !== 1) return false;
   if (isSemanticConfirmationCard(el)) return true;
-  const tag = getUpperTag(el);
-  if (tag === 'MAT-CARD') return true;
+  if (getUpperTag(el) === 'MAT-CARD') return true;
   return getClassStr(el).includes('mat-mdc-card');
 }
 
@@ -167,62 +131,24 @@ function isMainChatWorkspace(el) {
 }
 
 export function findTopmostBlockingModal(root) {
-  if (!root) return null;
-  let topmost = null;
-  let hasOverlayBackdrop = false;
-  let lastOverlayDialog = null;
-
-  walkShadowTree(root, (node) => {
-    if (node.nodeType !== 1) return WALK_ACTIONS.CONTINUE;
-    const tag = getUpperTag(node);
-    if (isExcludedSubtreeNode(node, tag)) return WALK_ACTIONS.SKIP_SUBTREE;
-    const cls = getClassStr(node);
-    const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
-
-    if (
-      cls &&
-      cls.includes('cdk-overlay-backdrop') &&
-      (cls.includes('cdk-overlay-backdrop-showing') || isElementVisibleAndEnabled(node))
-    ) {
-      hasOverlayBackdrop = true;
-    }
-    if (isBlockingModalElement(node, tag, role) && isElementVisibleAndEnabled(node)) {
-      topmost = node;
-    } else if (
-      cls &&
-      cls.includes('cdk-overlay-pane') &&
-      isAnyDialogElement(node, tag, role) &&
-      isElementVisibleAndEnabled(node)
-    ) {
-      lastOverlayDialog = node;
-    }
-    return WALK_ACTIONS.CONTINUE;
-  });
-
-  if (topmost) return topmost;
-  if (hasOverlayBackdrop && lastOverlayDialog) return lastOverlayDialog;
-  return null;
+  return collectPageScanSnapshot(root).blockingModal;
 }
 
 function isSafeControlSurface(container, { excludeMarkdownProse = false } = {}) {
   const text = extractFullTextDeep(container, { excludeCode: true, excludeMarkdownProse });
   if (text && hasDestructiveActionText(text)) return false;
-  if (hasEditableTextInputsDeep(container)) return false;
-  return true;
+  return !hasEditableTextInputsDeep(container);
 }
 
 export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   if (!btn || !matchInfo || !isEligibleChatRoute(pathname)) return false;
-
   if (findAncestorAcrossShadow(btn, isExcludedSubtreeNode)) return false;
   if (findAncestorAcrossShadow(btn, isNonActionOverlayElement)) return false;
 
   const semanticCard = findAncestorAcrossShadow(btn, isSemanticConfirmationCard);
   if (semanticCard && matchInfo.tier !== ACTION_TIERS.CONTINUE_STREAM) {
-    const enclosingBlockingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
-    if (enclosingBlockingModal && !isSafeControlSurface(enclosingBlockingModal)) {
-      return false;
-    }
+    const enclosingModal = findAncestorAcrossShadow(semanticCard, isBlockingModalElement);
+    if (enclosingModal && !isSafeControlSurface(enclosingModal)) return false;
     return isSafeControlSurface(semanticCard);
   }
 
@@ -237,10 +163,7 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
     (el) => typeof el.getAttribute === 'function' && el.getAttribute('role') === 'menu',
   );
   if (menu) {
-    if (
-      matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW &&
-      matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW
-    ) {
+    if (matchInfo.tier !== ACTION_TIERS.PERMISSION_ALLOW && matchInfo.tier !== ACTION_TIERS.CUSTOM_ALLOW) {
       return false;
     }
     if (!isSafeControlSurface(menu)) return false;
@@ -248,9 +171,7 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
     return PERMISSION_MENU_CONTEXT_REGEX.test(menuText);
   }
 
-  const overlayPane = findAncestorAcrossShadow(btn, (el) =>
-    getClassStr(el).includes('cdk-overlay-pane'),
-  );
+  const overlayPane = findAncestorAcrossShadow(btn, (el) => getClassStr(el).includes('cdk-overlay-pane'));
   if (overlayPane) {
     const overlayCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
     if (!overlayCard || matchInfo.tier === ACTION_TIERS.CONTINUE_STREAM) return false;
@@ -260,9 +181,7 @@ export function isSafeActionContext(btn, matchInfo, pathname = '/app') {
   if (!findAncestorAcrossShadow(btn, isMainChatWorkspace)) return false;
 
   const dedicatedCard = findAncestorAcrossShadow(btn, isDedicatedConfirmationCard);
-  if (dedicatedCard) {
-    return isSafeControlSurface(dedicatedCard);
-  }
+  if (dedicatedCard) return isSafeControlSurface(dedicatedCard);
 
   const responseTurn = findAncestorAcrossShadow(btn, isResponseTurnContainer);
   if (responseTurn) {
@@ -313,24 +232,17 @@ export function selectBestActions(
     policyConfig?.approvalTier && typeof policyConfig.allowQuickYesChips === 'boolean'
       ? policyConfig
       : normalizePolicyConfig(policyConfig);
-  const effectiveEnabled = computeEffectiveEnabled(
-    cfg.globalEnabled,
-    tabState?.tabEnabledOverride ?? null,
-  );
-
-  if (!effectiveEnabled || !root) return [];
+  if (!computeEffectiveEnabled(cfg.globalEnabled, tabState?.tabEnabledOverride ?? null) || !root) {
+    return [];
+  }
 
   const pathname = tabState?.routePath ?? '/app';
   if (!isEligibleChatRoute(pathname)) return [];
 
-  let candidates;
-  if (pageSnapshot && Array.isArray(pageSnapshot.candidates)) {
-    candidates = pageSnapshot.candidates;
-  } else {
-    const blockingModal = findTopmostBlockingModal(root);
-    const scanRoot = blockingModal || root;
-    candidates = collectCandidateButtonsFast(scanRoot);
-  }
+  const snap = pageSnapshot && Array.isArray(pageSnapshot.candidates)
+    ? pageSnapshot
+    : collectPageScanSnapshot(root);
+  const candidates = snap.candidates;
 
   const recentMutationAgeMs =
     typeof tabState?.lastDomMutationAt === 'number'
@@ -388,46 +300,37 @@ export function selectBestActions(
       if (typeof rawAttr === 'string' && rawAttr.length > 0) {
         const parsed = Number(rawAttr);
         if (Number.isFinite(parsed)) {
-          if (parsed <= nowMs) {
-            lastClickedAt = parsed;
-          } else if (parsed - nowMs <= cfg.elementCooldownMs) {
-            lastClickedAt = nowMs;
-          }
+          if (parsed <= nowMs) lastClickedAt = parsed;
+          else if (parsed - nowMs <= cfg.elementCooldownMs) lastClickedAt = nowMs;
         }
       }
     }
     if (lastClickedAt !== undefined) {
-        const elapsed = nowMs - lastClickedAt;
-        if (elapsed < cfg.elementCooldownMs) {
-          const expiresAt = lastClickedAt + cfg.elementCooldownMs;
-          if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
-            earliestCooldownExpiryMs = expiresAt;
-          }
-          if (
-            winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
-            typeof tabState.lastDomMutationAt === 'number' &&
-            tabState.lastDomMutationAt > lastClickedAt
-          ) {
-            const remaining = cfg.elementCooldownMs - elapsed + 25;
-            if (nextCooldownRemainingMs === 0 || remaining < nextCooldownRemainingMs) {
-              nextCooldownRemainingMs = remaining;
-            }
-          }
-          continue;
+      const elapsed = nowMs - lastClickedAt;
+      if (elapsed < cfg.elementCooldownMs) {
+        const expiresAt = lastClickedAt + cfg.elementCooldownMs;
+        if (earliestCooldownExpiryMs === 0 || expiresAt < earliestCooldownExpiryMs) {
+          earliestCooldownExpiryMs = expiresAt;
         }
+        if (
+          winner.tier === ACTION_TIERS.CONTINUE_STREAM &&
+          typeof tabState.lastDomMutationAt === 'number' &&
+          tabState.lastDomMutationAt > lastClickedAt
+        ) {
+          const remaining = cfg.elementCooldownMs - elapsed + 25;
+          if (nextCooldownRemainingMs === 0 || remaining < nextCooldownRemainingMs) {
+            nextCooldownRemainingMs = remaining;
+          }
+        }
+        continue;
+      }
     }
     results.push(winner);
   }
 
   results.sort((a, b) => b.score - a.score);
-  if (earliestCooldownExpiryMs > 0) {
-    results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
-  }
-  if (results.length === 0 && nextCooldownRemainingMs > 0) {
-    results.cooldownRetryMs = nextCooldownRemainingMs;
-  }
-  if (hasSettlingCandidate) {
-    results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
-  }
+  if (earliestCooldownExpiryMs > 0) results.cooldownExpiresAtMs = earliestCooldownExpiryMs;
+  if (results.length === 0 && nextCooldownRemainingMs > 0) results.cooldownRetryMs = nextCooldownRemainingMs;
+  if (hasSettlingCandidate) results.settleRetryMs = SETTLE_RETRY_DELAY_MS;
   return results;
 }

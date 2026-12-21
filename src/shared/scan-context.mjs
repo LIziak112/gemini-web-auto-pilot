@@ -1,54 +1,23 @@
 import {
   CANDIDATE_BUTTON_TAG_NAMES,
+  STREAMING_SKIP_TAGS,
+  findAncestorAcrossShadow,
   getClassStr,
   getUpperTag,
+  isAnyDialogElement,
+  isBlockingModalElement,
   isButtonCandidateElement,
   isElementVisibleAndEnabled,
   isExcludedSubtreeNode,
+  isStopOrStreamingElement,
 } from './dom-walker.mjs';
-import { isAnyDialogElement, isBlockingModalElement } from './matcher.mjs';
-import { isStopOrStreamingElement } from '../content/circuit-breaker.mjs';
 
-const STREAMING_PRUNE_TAGS = new Set([
-  'MAT-SIDENAV',
-  'BARD-SIDENAV',
-  'CONVERSATIONS-LIST',
-  'SIDE-NAVIGATION',
-  'NAV',
-  'CODE-BLOCK',
-  'PRE',
-  'CODE',
-  'SCRIPT',
-  'STYLE',
-  'NOSCRIPT',
-  'SVG',
-]);
+const FLAG_EXCLUDED_FOR_ACTIONS = 1;
+const FLAG_INSIDE_USER_QUERY = 2;
+const FLAG_INSIDE_ALERT = 4;
+const FLAG_INSIDE_MODEL_RESPONSE = 8;
 
-// Subtree state bitflags propagated down the single-pass DFS stack:
-const FLAG_EXCLUDED_FOR_ACTIONS = 1; // Inside <input-area> (only scanned for Stop button)
-const FLAG_INSIDE_USER_QUERY = 2; // Inside <user-query> (excluded from latestResponseEl fallback)
-const FLAG_INSIDE_ALERT = 4; // Inside an already-captured alert banner (prevents nested alert duplication)
-const FLAG_INSIDE_MODEL_RESPONSE = 8; // Inside <model-response> (prevents nested elements overwriting enclosing turn)
-
-function isDescendantAcrossShadow(node, ancestor) {
-  let cur = node;
-  let depth = 0;
-  while (cur && depth < 64) {
-    if (cur === ancestor) return true;
-    cur =
-      cur.parentElement ||
-      (cur.parentNode
-        ? cur.parentNode.nodeType === 1
-          ? cur.parentNode
-          : cur.parentNode.host || null
-        : null) ||
-      (typeof cur.getRootNode === 'function' ? cur.getRootNode()?.host || null : null);
-    depth += 1;
-  }
-  return false;
-}
-
-export function collectPageScanSnapshot(root, onShadowRoot = null) {
+export function collectPageScanSnapshot(root) {
   const snapshot = {
     isStreaming: false,
     blockingModal: null,
@@ -77,19 +46,14 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
 
     if (node.nodeType === 1) {
       const tag = getUpperTag(node);
-      if (STREAMING_PRUNE_TAGS.has(tag) || node.id === 'gwap-hud-host') {
-        continue;
-      }
+      if (STREAMING_SKIP_TAGS.has(tag) || node.id === 'gwap-hud-host') continue;
 
       if (!snapshot.isStreaming && isStopOrStreamingElement(node) && isElementVisibleAndEnabled(node)) {
         snapshot.isStreaming = true;
       }
 
       if ((nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0 && isExcludedSubtreeNode(node, tag)) {
-        if (
-          !snapshot.isStreaming &&
-          (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))
-        ) {
+        if (!snapshot.isStreaming && (tag === 'INPUT-AREA' || getClassStr(node).includes('input-area-container'))) {
           nextFlags |= FLAG_EXCLUDED_FOR_ACTIONS;
         } else {
           continue;
@@ -100,9 +64,7 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
         const cls = getClassStr(node);
         const role = typeof node.getAttribute === 'function' ? node.getAttribute('role') : null;
 
-        if (tag === 'USER-QUERY') {
-          nextFlags |= FLAG_INSIDE_USER_QUERY;
-        }
+        if (tag === 'USER-QUERY') nextFlags |= FLAG_INSIDE_USER_QUERY;
 
         if (
           cls &&
@@ -127,9 +89,7 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
           (role === 'alert' ||
             tag === 'MAT-MDC-SNACK-BAR-CONTAINER' ||
             (cls &&
-              (cls.includes('error-banner') ||
-                cls.includes('quota-banner') ||
-                cls.includes('rate-limit'))))
+              (cls.includes('error-banner') || cls.includes('quota-banner') || cls.includes('rate-limit'))))
         ) {
           if (isElementVisibleAndEnabled(node)) {
             snapshot.alertNodes.push(node);
@@ -154,19 +114,11 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
 
         if (isButtonCandidateElement(node, tag, role, cls)) {
           allCandidates.push(node);
-          if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') {
-            if (node.shadowRoot && typeof onShadowRoot === 'function') {
-              onShadowRoot(node.shadowRoot);
-            }
-            continue;
-          }
+          if (CANDIDATE_BUTTON_TAG_NAMES.has(tag) && tag !== 'BUTTON') continue;
         }
       }
 
       if (node.shadowRoot) {
-        if (typeof onShadowRoot === 'function') {
-          onShadowRoot(node.shadowRoot);
-        }
         stackNodes.push(node.shadowRoot);
         stackFlags.push(nextFlags);
       }
@@ -190,7 +142,7 @@ export function collectPageScanSnapshot(root, onShadowRoot = null) {
 
   if (blockingModal) {
     for (let i = 0; i < allCandidates.length; i++) {
-      if (isDescendantAcrossShadow(allCandidates[i], blockingModal)) {
+      if (findAncestorAcrossShadow(allCandidates[i], (el) => el === blockingModal)) {
         snapshot.candidates.push(allCandidates[i]);
       }
     }

@@ -1,6 +1,5 @@
 import {
   MSG_TYPES,
-  SHADOW_ATTACHED_EVENT,
   STORAGE_KEY_POLICY,
   generateRuntimeId,
   normalizePolicyConfig,
@@ -146,11 +145,6 @@ export function bootContentScript(globalEnv = globalThis) {
     engine.notifyVisibilityOrResume();
   };
 
-  const handleShadowAttached = () => {
-    if (destroyed || !engine) return;
-    engine.notifyShadowRootAttached();
-  };
-
   const onStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== 'local' || !changes?.[STORAGE_KEY_POLICY]) return;
     currentPolicy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY].newValue);
@@ -179,7 +173,6 @@ export function bootContentScript(globalEnv = globalThis) {
     engine?.stop();
     hud?.destroy();
     doc.removeEventListener?.('visibilitychange', handleVisibilityOrResume);
-    doc.removeEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
     win.removeEventListener?.('pageshow', handleVisibilityOrResume);
     win.removeEventListener?.('popstate', handleRouteCheck);
     win.navigation?.removeEventListener?.('navigatesuccess', handleRouteCheck);
@@ -259,7 +252,6 @@ export function bootContentScript(globalEnv = globalThis) {
   chrome?.storage?.onChanged?.addListener?.(onStorageChanged);
   chrome?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   doc.addEventListener?.('visibilitychange', handleVisibilityOrResume);
-  doc.addEventListener?.(SHADOW_ATTACHED_EVENT, handleShadowAttached);
   win.addEventListener?.('pageshow', handleVisibilityOrResume);
   win.addEventListener?.('popstate', handleRouteCheck);
   win.navigation?.addEventListener?.('navigatesuccess', handleRouteCheck);

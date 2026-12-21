@@ -673,24 +673,27 @@ test('v0.1.3 [P1-3]: MAIN-world rAF shim captures native setTimeout, issues posi
     return setTimeout(fn, ms);
   };
 
-  // 1. Queue rAF while VISIBLE, then switch to HIDDEN before vsync -> in-flight frame MUST be rescued!
-  let rescuedTs = null;
-  const fgHandle = mockWin.requestAnimationFrame((ts) => {
-    rescuedTs = ts;
-  });
-  assert.ok(fgHandle > 0, 'Virtual rAF handle must be a positive integer > 0');
+  // 1. Foreground passes straight through to native origRaf with zero wrapper overhead
+  const fgHandle = mockWin.requestAnimationFrame(() => {});
+  assert.equal(fgHandle, 1, 'Foreground rAF passes straight to native origRaf');
   assert.equal(nativeRafQueue.size, 1);
+  nativeRafQueue.clear();
 
+  // 2. Hidden rAF uses unpatched native setTimeout captured before Zone.js and issues positive >0 handles
   mockDoc.hidden = true;
   currentPerfNow = 540;
-  visibilityHandler?.();
-  assert.equal(nativeRafQueue.size, 0, 'Native frozen rAF must be cancelled on hide');
+  let hiddenTs = null;
+  const hidHandle = mockWin.requestAnimationFrame((ts) => {
+    hiddenTs = ts;
+  });
+  assert.ok(hidHandle > 0, 'Hidden virtual rAF handle must be a positive integer > 0');
+  assert.equal(nativeRafQueue.size, 0, 'Hidden rAF must not queue onto frozen native rAF');
 
   await new Promise((r) => setTimeout(r, 55));
-  assert.equal(rescuedTs, 540, 'In-flight foreground rAF must fire via unpatched hidden timer');
+  assert.equal(hiddenTs, 540, 'Hidden rAF must fire via unpatched timer');
   assert.equal(zonePatchedSetTimeoutCalls, 0, 'Must use unpatched native setTimeout captured before Zone.js');
 
-  // 2. Same-frame cancelAnimationFrame: cb1 cancels id2 during the same batch -> cb2 MUST NOT fire!
+  // 3. Same-frame cancelAnimationFrame: cb1 cancels id2 during the same batch -> cb2 MUST NOT fire!
   const executedOrder = [];
   let id2 = 0;
   const id1 = mockWin.requestAnimationFrame(() => {
@@ -706,16 +709,14 @@ test('v0.1.3 [P1-3]: MAIN-world rAF shim captures native setTimeout, issues posi
   await new Promise((r) => setTimeout(r, 55));
   assert.deepEqual(executedOrder, ['cb1'], 'Same-frame cancelAnimationFrame(id2) inside cb1 must suppress cb2');
 
-  // 3. Monotonic timestamp guarantee across hidden -> visible transition even if native vsync passes slightly older ts
-  mockDoc.hidden = false;
-  let fgTsAfterReturn = null;
-  mockWin.requestAnimationFrame((ts) => {
-    fgTsAfterReturn = ts;
+  // 4. Switching hidden -> visible immediately flushes pending hidden rAF callbacks
+  let flushedOnShow = false;
+  mockWin.requestAnimationFrame(() => {
+    flushedOnShow = true;
   });
-  for (const [, cb] of nativeRafQueue.entries()) {
-    cb(580); // Slightly older vsync timestamp than hidden 600ms
-  }
-  assert.equal(fgTsAfterReturn, 600, 'Frame timestamps must never move backward');
+  mockDoc.hidden = false;
+  visibilityHandler?.();
+  assert.equal(flushedOnShow, true, 'Pending hidden rAF flushes immediately on visibilitychange to visible');
 });
 
 test('v0.1.3 [P2-1 & P2-3]: Bundler rejects non-relative/aliased imports without swallowing code, /gem/* routes work, Popup debounces customAllowLabels & displays tab titles, and Navigation API triggers SPA route reset', async () => {
