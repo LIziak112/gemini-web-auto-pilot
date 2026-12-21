@@ -42,9 +42,9 @@ export function createContentAutoPilot(env = {}) {
     document: doc = globalThis.document,
     window: win = globalThis.window,
     chrome = globalThis.chrome,
-    navigator: nav = globalThis.navigator,
     location = win?.location || globalThis.location,
     timerApi = globalThis,
+    isTopFrame = true,
     initialPolicy,
     initialTabState,
     onStateChange,
@@ -52,20 +52,38 @@ export function createContentAutoPilot(env = {}) {
   } = env;
 
   const { now: getNow, setTimer, clearTimer } = createTimerDriver(timerApi);
-
   const tabState = createTabSessionState(location?.pathname || '/app', getNow(), initialTabState);
   let policy = normalizePolicyConfig(initialPolicy);
   let started = false;
   let contextInvalidated = false;
   let debounceTimer = null;
   let deferTimer = null;
-  let hasPendingDeferredScan = false;
   let hasUnscannedMutation = false;
   let needsHistoricalCapture = false;
   let lastEmittedSignature = '';
   let postWakeMicrotaskInFlight = false;
   const pendingClickTimers = new Set();
   const inFlightClickByButton = new Map();
+
+  function isBlockedBySameOriginTopFrame() {
+    if (isTopFrame) return false;
+    try {
+      if (win?.top && win.top !== win) {
+        const topDoc = win.top.document;
+        if (topDoc?.documentElement?.dataset?.gwapActive === '0') return true;
+        const topPath = win.top.location?.pathname;
+        if (typeof topPath === 'string' && !isEligibleChatRoute(topPath)) return true;
+      }
+    } catch {
+      // Cross-origin frame relies on SET_TAB_OVERRIDE messages
+    }
+    return false;
+  }
+
+  function isEffectiveEnabled() {
+    if (isBlockedBySameOriginTopFrame()) return false;
+    return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
+  }
 
   function schedulePostWakeMicrotaskScan() {
     if (postWakeMicrotaskInFlight || doc?.hidden !== true) return;
@@ -89,25 +107,9 @@ export function createContentAutoPilot(env = {}) {
         return;
       }
       postWakeMicrotaskInFlight = false;
-      if (hasUnscannedMutation) {
-        scanNow();
-      }
+      if (hasUnscannedMutation) scanNow();
     };
     enqueue(stepCheck);
-  }
-
-  function isEffectiveEnabled() {
-    return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
-  }
-
-  function shouldHoldKeepalive() {
-    return (
-      started &&
-      !contextInvalidated &&
-      isEffectiveEnabled() &&
-      tabState.breakerState === BREAKER_STATES.CLOSED &&
-      isEligibleChatRoute(tabState.routePath)
-    );
   }
 
   function cancelInFlightClickForButton(btn) {
@@ -126,11 +128,8 @@ export function createContentAutoPilot(env = {}) {
     debounceTimer = null;
     clearTimer(deferTimer);
     deferTimer = null;
-    hasPendingDeferredScan = false;
     hasUnscannedMutation = false;
-    for (const handle of pendingClickTimers) {
-      clearTimer(handle);
-    }
+    for (const handle of pendingClickTimers) clearTimer(handle);
     pendingClickTimers.clear();
     inFlightClickByButton.clear();
   }
@@ -142,31 +141,34 @@ export function createContentAutoPilot(env = {}) {
       tabEnabledOverride: tabState.tabEnabledOverride,
       effectiveEnabled: isEffectiveEnabled(),
       approvalTier: policy.approvalTier,
-      breakerState:
-        tabState.breakerState !== BREAKER_STATES.CLOSED
-          ? tabState.breakerState
-          : tabState.subframeBreakerState || BREAKER_STATES.CLOSED,
-      breakerReason:
-        tabState.breakerState !== BREAKER_STATES.CLOSED
-          ? tabState.breakerReason
-          : tabState.subframeBreakerReason || '',
-      localBreakerState: tabState.breakerState,
-      localBreakerReason: tabState.breakerReason,
+      breakerState: tabState.breakerState,
+      breakerReason: tabState.breakerReason,
       approvedCount: tabState.approvedCount,
-      displayApprovedCount: tabState.approvedCount + (tabState.subframeApprovedCount || 0),
       consecutiveContinues: tabState.consecutiveContinues,
       lastActionLabel: tabState.lastActionLabel,
       lastDomMutationAt: tabState.lastDomMutationAt,
       isStreamingActive: tabState.isStreamingActive,
       isHidden: doc?.hidden === true,
     };
-    if (typeof doc?.title === 'string' && doc.title.length > 0) {
-      snap.title = doc.title;
-    }
-    if (typeof location?.href === 'string' && location.href.length > 0) {
-      snap.url = location.href;
-    }
+    if (typeof doc?.title === 'string' && doc.title.length > 0) snap.title = doc.title;
+    if (typeof location?.href === 'string' && location.href.length > 0) snap.url = location.href;
     return snap;
+  }
+
+  function applySubframeEvent(msg) {
+    if (!isTopFrame || !msg) return;
+    let changed = false;
+    if (typeof msg.approvedDelta === 'number' && msg.approvedDelta > 0) {
+      tabState.approvedCount += Math.floor(msg.approvedDelta);
+      if (typeof msg.label === 'string' && msg.label) tabState.lastActionLabel = msg.label;
+      changed = true;
+    }
+    if (typeof msg.breakerState === 'string' && msg.breakerState !== BREAKER_STATES.CLOSED) {
+      tabState.breakerState = msg.breakerState;
+      tabState.breakerReason = typeof msg.breakerReason === 'string' ? msg.breakerReason : '';
+      changed = true;
+    }
+    if (changed) emitState({ force: true });
   }
 
   const pulseHiddenRaf = () => {
@@ -176,7 +178,7 @@ export function createContentAutoPilot(env = {}) {
       try {
         doc.dispatchEvent(evt);
       } catch {
-        // ignore synthetic doc mocks without EventTarget
+        // ignore synthetic mocks without EventTarget
       }
       schedulePostWakeMicrotaskScan();
     }
@@ -184,11 +186,10 @@ export function createContentAutoPilot(env = {}) {
 
   const transport = createKeepaliveTransport({
     chrome,
-    navigator: nav,
     ...(typeof timerApi?.now === 'function' ? { now: getNow } : {}),
     setTimer,
     clearTimer,
-    getReadyPayload: getStateSnapshot,
+    getReadyPayload: isTopFrame ? getStateSnapshot : undefined,
     onInboundMessage: (msg) => {
       if (msg.type === MSG_TYPES.WAKE_TICK || msg.type === MSG_TYPES.PING) {
         pulseHiddenRaf();
@@ -197,27 +198,8 @@ export function createContentAutoPilot(env = {}) {
         resetBreaker();
       } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
         setTabOverride(typeof msg.enabled === 'boolean' ? msg.enabled : null);
-      } else if (msg.type === MSG_TYPES.SYNC_APPROVED_COUNT) {
-        let changed = false;
-        const nextSubCount =
-          typeof msg.subframeApprovedCount === 'number' && Number.isFinite(msg.subframeApprovedCount)
-            ? Math.max(0, Math.floor(msg.subframeApprovedCount))
-            : Math.max(0, Math.floor((Number(msg.approvedCount) || 0) - tabState.approvedCount));
-        if (nextSubCount !== tabState.subframeApprovedCount) {
-          tabState.subframeApprovedCount = nextSubCount;
-          changed = true;
-        }
-        if (typeof msg.subframeBreakerState === 'string' && msg.subframeBreakerState.length > 0) {
-          if (msg.subframeBreakerState !== tabState.subframeBreakerState) {
-            tabState.subframeBreakerState = msg.subframeBreakerState;
-            tabState.subframeBreakerReason =
-              typeof msg.subframeBreakerReason === 'string' ? msg.subframeBreakerReason : '';
-            changed = true;
-          }
-        }
-        if (changed) {
-          onStateChange?.(getStateSnapshot());
-        }
+      } else if (msg.type === MSG_TYPES.SUBFRAME_EVENT) {
+        applySubframeEvent(msg);
       }
     },
     onContextInvalidated: () => {
@@ -230,7 +212,6 @@ export function createContentAutoPilot(env = {}) {
 
   const domMonitor = createDomMutationMonitor({
     window: win,
-    observedShadowRoots: tabState.observedShadowRoots,
     onUserPromptSubmitted: () => notifyUserPromptSubmitted(),
     onStopIndicatorRemoved: () => {
       hasUnscannedMutation = true;
@@ -242,7 +223,6 @@ export function createContentAutoPilot(env = {}) {
     onContentMutation: () => {
       tabState.lastDomMutationAt = getNow();
       hasUnscannedMutation = true;
-
       if (location?.pathname && location.pathname !== tabState.routePath) {
         handleRouteTransition(location.pathname);
       }
@@ -273,11 +253,9 @@ export function createContentAutoPilot(env = {}) {
     lastEmittedSignature = sig;
 
     onStateChange?.(snap);
-    transport.send({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
-  }
-
-  function syncKeepaliveState() {
-    transport.setKeepaliveDesired(shouldHoldKeepalive(), tabState.sessionId);
+    if (isTopFrame) {
+      transport.send({ type: MSG_TYPES.TAB_TELEMETRY, payload: snap });
+    }
   }
 
   function markHistoricalContinueChips(candidates) {
@@ -313,30 +291,21 @@ export function createContentAutoPilot(env = {}) {
     } else {
       needsHistoricalCapture = true;
     }
-    syncKeepaliveState();
     emitState({ force: true });
   }
 
   function scheduleDebouncedScan() {
-    if (!started || !isEffectiveEnabled()) return;
-    if (debounceTimer !== null) return;
+    if (!started || !isEffectiveEnabled() || debounceTimer !== null) return;
     debounceTimer = setTimer(() => {
       debounceTimer = null;
       if (started) scanNow();
     }, DEBOUNCE_MS);
   }
 
-  function scheduleDeferTick(delayMs, reason) {
-    hasPendingDeferredScan = true;
+  function scheduleLocalDefer(delayMs) {
+    if (doc?.hidden === true) return; // Hidden tabs rely on steady SW WAKE_TICK heartbeat
     const safeDelay =
       Number.isFinite(delayMs) && delayMs > 0 ? Math.round(delayMs) : policy.settleWindowMs;
-    transport.send({
-      type: MSG_TYPES.SCHEDULE_TICK,
-      delayMs: safeDelay,
-      sessionId: tabState.sessionId,
-      reason,
-    });
-
     clearTimer(deferTimer);
     deferTimer = setTimer(() => {
       deferTimer = null;
@@ -352,7 +321,6 @@ export function createContentAutoPilot(env = {}) {
     }
     clearTimer(deferTimer);
     deferTimer = null;
-    hasPendingDeferredScan = false;
 
     if (!transport.ensureConnected() && contextInvalidated) {
       return { executed: 0, deferred: 0, tripped: false, blocked: true, actionsCount: 0 };
@@ -367,11 +335,9 @@ export function createContentAutoPilot(env = {}) {
     }
 
     const root = doc?.body;
-    if (!root) {
-      return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
-    }
+    if (!root) return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
 
-    const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
+    const pageSnapshot = collectPageScanSnapshot(root);
 
     if (needsHistoricalCapture) {
       needsHistoricalCapture = false;
@@ -389,11 +355,7 @@ export function createContentAutoPilot(env = {}) {
     const cooldownRetryMs = Number(actions.cooldownRetryMs) || 0;
     const settleRetryMs = Number(actions.settleRetryMs) || 0;
     if (actions.length === 0 && (cooldownRetryMs > 0 || settleRetryMs > 0)) {
-      if (cooldownRetryMs > 0) {
-        scheduleDeferTick(cooldownRetryMs, 'cooldown_wait');
-      } else {
-        scheduleDeferTick(settleRetryMs, 'animation_settle');
-      }
+      scheduleLocalDefer(cooldownRetryMs > 0 ? cooldownRetryMs : settleRetryMs);
       return { executed: 0, deferred: 1, tripped: false, blocked: false, actionsCount: 0 };
     }
 
@@ -410,10 +372,7 @@ export function createContentAutoPilot(env = {}) {
 
       const candidate = actions[i];
       if (inFlightClickByButton.has(candidate.button)) {
-        if (!isHiddenTab) {
-          continue;
-        }
-        // Tab switched to hidden while a foreground delay timer was still pending (and now throttled)
+        if (!isHiddenTab) continue;
         cancelInFlightClickForButton(candidate.button);
       }
 
@@ -430,7 +389,13 @@ export function createContentAutoPilot(env = {}) {
 
       if (evalResult.decision === 'TRIPPED') {
         tripped = true;
-        syncKeepaliveState();
+        if (!isTopFrame) {
+          transport.send({
+            type: MSG_TYPES.SUBFRAME_EVENT,
+            breakerState: tabState.breakerState,
+            breakerReason: tabState.breakerReason,
+          });
+        }
         emitState({ force: true });
         break;
       }
@@ -438,7 +403,7 @@ export function createContentAutoPilot(env = {}) {
       if (evalResult.decision === 'DEFER') {
         deferred += 1;
         tabState.isStreamingActive = evalResult.reason === 'streaming_active';
-        scheduleDeferTick(evalResult.delayMs, evalResult.reason);
+        scheduleLocalDefer(evalResult.delayMs);
         continue;
       }
 
@@ -487,6 +452,13 @@ export function createContentAutoPilot(env = {}) {
                 evalResult.responseLength,
               );
             }
+            if (!isTopFrame) {
+              transport.send({
+                type: MSG_TYPES.SUBFRAME_EVENT,
+                approvedDelta: 1,
+                label: candidate.label,
+              });
+            }
             emitState({ force: true });
           },
         });
@@ -495,17 +467,15 @@ export function createContentAutoPilot(env = {}) {
           inFlightClickByButton.set(candidate.button, handle);
         }
 
-        if (candidate.tier !== ACTION_TIERS.CONTINUE_STREAM && actions.length > 1) {
-          if (actions[i + 1]?.tier === ACTION_TIERS.CONTINUE_STREAM) {
-            break;
-          }
+        if (candidate.tier !== ACTION_TIERS.CONTINUE_STREAM && actions[i + 1]?.tier === ACTION_TIERS.CONTINUE_STREAM) {
+          break;
         }
       }
     }
 
-    if (!tripped && !hasPendingDeferredScan && settleRetryMs > 0) {
+    if (!tripped && deferTimer === null && settleRetryMs > 0) {
       deferred += 1;
-      scheduleDeferTick(settleRetryMs, 'animation_settle');
+      scheduleLocalDefer(settleRetryMs);
     }
 
     return { executed, deferred, tripped, blocked: false, actionsCount: actions.length };
@@ -524,7 +494,7 @@ export function createContentAutoPilot(env = {}) {
       needsHistoricalCapture = true;
     }
 
-    transport.start(tabState.sessionId, shouldHoldKeepalive());
+    transport.start();
     domMonitor.start(doc?.body);
     emitState({ force: true });
     scanNow();
@@ -535,26 +505,19 @@ export function createContentAutoPilot(env = {}) {
     started = false;
     cancelPendingActionTimers();
     domMonitor.stop();
-    tabState.observedShadowRoots = new WeakSet();
     transport.stop();
   }
 
   function updatePolicy(nextPolicy) {
     policy = normalizePolicyConfig(nextPolicy);
-    if (!isEffectiveEnabled()) {
-      cancelPendingActionTimers();
-    }
-    syncKeepaliveState();
+    if (!isEffectiveEnabled()) cancelPendingActionTimers();
     emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
 
   function setTabOverride(enabledOrNull) {
     tabState.tabEnabledOverride = normalizeTabOverride(enabledOrNull, policy.globalEnabled);
-    if (!isEffectiveEnabled()) {
-      cancelPendingActionTimers();
-    }
-    syncKeepaliveState();
+    if (!isEffectiveEnabled()) cancelPendingActionTimers();
     emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
@@ -569,9 +532,6 @@ export function createContentAutoPilot(env = {}) {
 
   function resetBreaker() {
     resetTabBreaker(tabState);
-    tabState.subframeBreakerState = BREAKER_STATES.CLOSED;
-    tabState.subframeBreakerReason = '';
-    syncKeepaliveState();
     emitState({ force: true });
     if (started && isEffectiveEnabled()) scanNow();
   }
@@ -588,15 +548,7 @@ export function createContentAutoPilot(env = {}) {
       tabState.breakerState = BREAKER_STATES.CLOSED;
       tabState.breakerReason = '';
     }
-    syncKeepaliveState();
     emitState({ force: true });
-  }
-
-  function notifyShadowRootAttached() {
-    if (!started || contextInvalidated) return;
-    const newlyObserved = domMonitor.attachShadowObservers(doc?.body);
-    if (newlyObserved === 0) return;
-    scheduleDebouncedScan();
   }
 
   function notifyVisibilityOrResume() {
@@ -607,9 +559,7 @@ export function createContentAutoPilot(env = {}) {
     } else {
       emitState({ force: true });
     }
-    if (isEffectiveEnabled()) {
-      scanNow();
-    }
+    if (isEffectiveEnabled()) scanNow();
   }
 
   function handleRuntimeMessage(msg, _sender, sendResponse) {
@@ -636,6 +586,11 @@ export function createContentAutoPilot(env = {}) {
       sendResponse?.({ ok: true, telemetry: getStateSnapshot() });
       return false;
     }
+    if (msg.type === MSG_TYPES.SUBFRAME_EVENT) {
+      applySubframeEvent(msg);
+      sendResponse?.({ ok: true });
+      return false;
+    }
     return false;
   }
 
@@ -648,7 +603,6 @@ export function createContentAutoPilot(env = {}) {
     cycleApprovalTier,
     resetBreaker,
     notifyUserPromptSubmitted,
-    notifyShadowRootAttached,
     notifyVisibilityOrResume,
     notifyRouteChanged: handleRouteTransition,
     handleRuntimeMessage,

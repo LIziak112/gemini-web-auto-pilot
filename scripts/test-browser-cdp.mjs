@@ -748,7 +748,47 @@ async function runBrowserSuite() {
     assert.equal(bgVerify.hudCount, '3');
     console.log('✔ [Scenario 7] Never-focused background tab auto-clicked off-viewport CV, IO-transition, and async-rAF cards under frozen setTimeout (HUD=3, 0 traps)');
 
-    console.log('\nALL 7 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
+    // Scenario 8: Foreground scrolled-up long chat (document.hidden === false, scrollY === 0)
+    // with off-viewport content-visibility: auto confirmation card below 4500px fold
+    await browserCdp.send('Target.activateTarget', { targetId: geminiTargetId });
+    await waitFor(
+      () => browserCdp.evalInSession(pageSession, `document.hidden === false`),
+      { label: 'geminiTargetId focused in foreground for Scenario 8' },
+    );
+    await toggleHudPill(); // resume foreground tab from Scenario 6 paused state
+    await waitFor(
+      async () => (await getHudSnapshot()).state === 'running',
+      { label: 'foreground tab resumed for Scenario 8' },
+    );
+    await browserCdp.evalInSession(
+      pageSession,
+      `(() => {
+        window.scrollTo(0, 0);
+        const spacer = document.createElement('div');
+        spacer.style.height = '4500px';
+        const cvTurn = document.createElement('div');
+        cvTurn.style.contentVisibility = 'auto';
+        cvTurn.style.containIntrinsicSize = '300px';
+        cvTurn.innerHTML = '<section id="fg-cv-card" data-card-style="draftApproval" data-test-id="confirmation-action-card"><h3>前台视口外测试</h3><button id="btn-fg-cv" type="button"><span>允许</span></button></section>';
+        const root = document.getElementById('app-root');
+        root.appendChild(spacer);
+        root.appendChild(cvTurn);
+      })()`,
+    );
+    await waitFor(
+      async () => {
+        const d = await browserCdp.evalInSession(pageSession, `(() => {
+          const b = document.getElementById('btn-fg-cv');
+          const r = b?.getBoundingClientRect?.();
+          return { clicks: window.__clicks['btn-fg-cv'] || 0, hidden: document.hidden, w: r?.width ?? -1, h: r?.height ?? -1 };
+        })()`);
+        return d.clicks === 1 && d.hidden === false ? d : false;
+      },
+      { timeoutMs: 5000, label: 'foreground off-viewport content-visibility:auto card auto-click without scrolling' },
+    );
+    console.log('✔ [Scenario 8] Foreground scrolled-up off-viewport content-visibility:auto card auto-clicked without manual scrolling');
+
+    console.log('\nALL 8 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
   } finally {
     browserCdp?.close();
     try {

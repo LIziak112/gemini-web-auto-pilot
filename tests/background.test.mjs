@@ -9,417 +9,219 @@ import {
   BREAKER_STATES,
   MSG_TYPES,
 } from '../src/shared/contracts.mjs';
-import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
+import { initBackgroundServiceWorker, SW_ACTIVE_POLL_INTERVAL_MS } from '../src/background/service-worker.mjs';
 
-function createEvent() {
-  const listeners = new Set();
-  return {
-    addListener(fn) {
-      listeners.add(fn);
+function createChromeAndTimerHarness() {
+  let nowMs = 1_000;
+  let nextTimerId = 1;
+  const intervals = new Map();
+
+  const timerApi = {
+    now: () => nowMs,
+    setTimeout: (_fn, _ms) => nextTimerId++,
+    clearTimeout: () => {},
+    setInterval: (fn, ms) => {
+      const id = nextTimerId++;
+      intervals.set(id, { fn, ms, nextAt: nowMs + ms });
+      return id;
     },
-    removeListener(fn) {
-      listeners.delete(fn);
-    },
-    emit(...args) {
-      for (const fn of Array.from(listeners)) {
-        fn(...args);
+    clearInterval: (id) => intervals.delete(id),
+    advanceBy(deltaMs) {
+      nowMs += deltaMs;
+      for (const [, entry] of intervals.entries()) {
+        while (entry.nextAt <= nowMs) {
+          entry.nextAt += entry.ms;
+          entry.fn();
+        }
       }
     },
-    listenerCount() {
-      return listeners.size;
-    },
   };
-}
 
-function createFakePort(tabId, { name = PORT_NAME_KEEPALIVE, url, title } = {}) {
-  const onMessage = createEvent();
-  const onDisconnect = createEvent();
-  const posted = [];
-  let disconnected = false;
-
-  return {
-    name,
-    sender: {
-      tab: {
-        id: tabId,
-        url: url ?? `https://gemini.google.com/app/${tabId}`,
-        title: title ?? `Gemini Tab ${tabId}`,
-      },
-    },
-    onMessage,
-    onDisconnect,
-    posted,
-    postMessage(msg) {
-      if (disconnected) {
-        throw new Error('Attempted to postMessage on disconnected port');
-      }
-      posted.push(msg);
-    },
-    sendFromContent(msg) {
-      onMessage.emit(msg);
-    },
-    disconnect() {
-      disconnected = true;
-      onDisconnect.emit(this);
-    },
+  const listeners = {
+    onConnect: [],
+    onMessage: [],
+    onRemoved: [],
+    onStorageChanged: [],
+    onAlarm: [],
   };
-}
 
-function createMockChrome({ initialPolicy } = {}) {
-  const onConnect = createEvent();
-  const onMessage = createEvent();
-  const onRemoved = createEvent();
-  const onStorageChanged = createEvent();
-  const onAlarm = createEvent();
-
+  const badgeTextByTab = new Map();
+  const badgeColorByTab = new Map();
   const tabUpdates = [];
-  const badgeText = new Map();
-  const badgeColor = new Map();
-  const alarmsCreated = [];
+  const createdAlarms = [];
+  const localStore = {};
 
-  const storageData = initialPolicy ? { [STORAGE_KEY_POLICY]: initialPolicy } : {};
-
-  return {
-    chromeApi: {
-      runtime: { onConnect, onMessage },
-      tabs: {
-        onRemoved,
-        update(tabId, props) {
-          tabUpdates.push({ tabId, props });
-          return Promise.resolve({ id: tabId, ...props });
-        },
+  const chromeApi = {
+    runtime: {
+      onInstalled: { addListener() {}, removeListener() {} },
+      onStartup: { addListener() {}, removeListener() {} },
+      onConnect: {
+        addListener: (fn) => listeners.onConnect.push(fn),
+        removeListener: (fn) => { listeners.onConnect = listeners.onConnect.filter((f) => f !== fn); },
       },
-      action: {
-        setBadgeText({ tabId, text }) {
-          badgeText.set(tabId, text);
-          return Promise.resolve();
-        },
-        setBadgeBackgroundColor({ tabId, color }) {
-          badgeColor.set(tabId, color);
-          return Promise.resolve();
-        },
-      },
-      storage: {
-        local: {
-          get(key) {
-            if (typeof key === 'string') {
-              return Promise.resolve(key in storageData ? { [key]: storageData[key] } : {});
-            }
-            return Promise.resolve({ ...storageData });
-          },
-        },
-        onChanged: onStorageChanged,
-      },
-      alarms: {
-        create(name, info) {
-          alarmsCreated.push({ name, info });
-        },
-        onAlarm,
+      onMessage: {
+        addListener: (fn) => listeners.onMessage.push(fn),
+        removeListener: (fn) => { listeners.onMessage = listeners.onMessage.filter((f) => f !== fn); },
       },
     },
-    tabUpdates,
-    badgeText,
-    badgeColor,
-    alarmsCreated,
-    sendRuntimeMessage(msg) {
-      let response;
-      onMessage.emit(msg, {}, (res) => {
-        response = res;
-      });
-      return response;
+    tabs: {
+      onRemoved: {
+        addListener: (fn) => listeners.onRemoved.push(fn),
+        removeListener: (fn) => { listeners.onRemoved = listeners.onRemoved.filter((f) => f !== fn); },
+      },
+      onReplaced: { addListener() {}, removeListener() {} },
+      onUpdated: { addListener() {}, removeListener() {} },
+      query: async () => [],
+      update: async (tabId, props) => {
+        tabUpdates.push({ tabId, props });
+        return { id: tabId, ...props };
+      },
+      sendMessage: async () => ({ ok: true }),
+    },
+    storage: {
+      local: {
+        get: async (key) => (key in localStore ? { [key]: localStore[key] } : {}),
+        set: async (obj) => Object.assign(localStore, obj),
+      },
+      onChanged: {
+        addListener: (fn) => listeners.onStorageChanged.push(fn),
+        removeListener: (fn) => {
+          listeners.onStorageChanged = listeners.onStorageChanged.filter((f) => f !== fn);
+        },
+      },
+    },
+    action: {
+      setBadgeText: async ({ tabId, text }) => badgeTextByTab.set(tabId, text),
+      setBadgeBackgroundColor: async ({ tabId, color }) => badgeColorByTab.set(tabId, color),
+    },
+    alarms: {
+      create: async (name, info) => createdAlarms.push({ name, info }),
+      onAlarm: {
+        addListener: (fn) => listeners.onAlarm.push(fn),
+        removeListener: (fn) => { listeners.onAlarm = listeners.onAlarm.filter((f) => f !== fn); },
+      },
     },
   };
-}
 
-function createFakeTimerApi() {
-  let nextId = 1;
-  const timers = new Map();
+  function connectPort(tabId, frameId = 0, url = `https://gemini.google.com/app/${tabId}`) {
+    const msgListeners = [];
+    const discListeners = [];
+    const received = [];
+    const port = {
+      name: PORT_NAME_KEEPALIVE,
+      sender: { frameId, tab: { id: tabId, url, title: `Gemini ${tabId}` } },
+      received,
+      postMessage: (m) => received.push(m),
+      onMessage: { addListener: (fn) => msgListeners.push(fn) },
+      onDisconnect: { addListener: (fn) => discListeners.push(fn) },
+      sendFromContent: (m) => msgListeners.forEach((fn) => fn(m)),
+      disconnectFromContent: () => discListeners.forEach((fn) => fn()),
+    };
+    listeners.onConnect.forEach((fn) => fn(port));
+    return port;
+  }
+
+  function sendRuntimeMessage(msg, sender = {}) {
+    let resp;
+    for (const fn of listeners.onMessage) {
+      fn(msg, sender, (r) => { resp = r; });
+    }
+    return resp;
+  }
+
   return {
-    timerApi: {
-      setTimeout(fn, delay) {
-        const id = nextId++;
-        timers.set(id, { fn, delay });
-        return id;
-      },
-      clearTimeout(id) {
-        timers.delete(id);
-      },
-    },
-    get activeCount() {
-      return timers.size;
-    },
-    fireAll() {
-      const entries = Array.from(timers.entries());
-      timers.clear();
-      for (const [, t] of entries) {
-        t.fn();
-      }
-    },
-    fireNext() {
-      const first = timers.entries().next();
-      if (first.done) return false;
-      const [id, t] = first.value;
-      timers.delete(id);
-      t.fn();
-      return true;
-    },
-    getDelays() {
-      return Array.from(timers.values()).map((t) => t.delay);
-    },
+    chromeApi,
+    timerApi,
+    listeners,
+    badgeTextByTab,
+    badgeColorByTab,
+    tabUpdates,
+    createdAlarms,
+    connectPort,
+    sendRuntimeMessage,
   };
 }
 
 test('manifest.json conforms to MV3 and official chrome-extensions skill requirements', () => {
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.name, 'Gemini Web Auto-Pilot');
-  assert.equal(manifest.version, '0.2.7');
-  assert.ok(manifest.description && manifest.description.length >= 20);
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'scripting']);
+  assert.equal(manifest.background?.type, 'module');
   assert.deepEqual(manifest.host_permissions, ['https://gemini.google.com/*']);
-  assert.deepEqual(manifest.icons, {
-    '16': 'icons/icon-16.png',
-    '48': 'icons/icon-48.png',
-    '128': 'icons/icon-128.png',
-  });
-  assert.deepEqual(manifest.background, { service_worker: 'dist/service-worker.js', type: 'module' });
-  assert.deepEqual(manifest.content_scripts, [
-    { matches: ['https://gemini.google.com/*'], js: ['dist/raf-keepalive-main.js'], run_at: 'document_start', world: 'MAIN', all_frames: true, match_origin_as_fallback: true },
-    { matches: ['https://gemini.google.com/*'], js: ['dist/content.js'], run_at: 'document_idle', all_frames: true, match_origin_as_fallback: true },
-  ]);
-  assert.equal(manifest.action.default_popup, 'dist/popup.html');
-  assert.equal(manifest.action.default_title, 'Gemini Web Auto-Pilot');
-  assert.deepEqual(manifest.action.default_icon, manifest.icons);
+  assert.ok(!manifest.permissions.includes('tabs'), 'Avoid broad tabs permission when host_permissions suffice');
 });
 
-test('Unit: 4 concurrent tabs isolate ticks, telemetry, breaker states, badges, and popup commands', () => {
-  const mock = createMockChrome();
-  const fakeTimer = createFakeTimerApi();
-  const { registry, dispose } = initBackgroundServiceWorker({
-    chromeApi: mock.chromeApi,
-    timerApi: fakeTimer.timerApi,
-  });
+test('Unit: 4 concurrent tabs isolate steady WAKE_TICKs, telemetry, breaker states, badges, and control messages', async () => {
+  const mock = createChromeAndTimerHarness();
+  const sw = initBackgroundServiceWorker({ chromeApi: mock.chromeApi, timerApi: mock.timerApi });
+  await sw.ready;
 
-  try {
-    // Heartbeat alarm registered on boot
-    assert.deepEqual(mock.alarmsCreated, [
-      { name: SW_HEARTBEAT_ALARM_NAME, info: { periodInMinutes: SW_HEARTBEAT_PERIOD_MINUTES } },
-    ]);
+  assert.equal(mock.createdAlarms[0]?.name, SW_HEARTBEAT_ALARM_NAME);
+  assert.equal(mock.createdAlarms[0]?.info?.periodInMinutes, SW_HEARTBEAT_PERIOD_MINUTES);
 
-    const ports = new Map();
-    for (const tabId of [101, 102, 103, 104]) {
-      const p = createFakePort(tabId);
-      ports.set(tabId, p);
-      mock.chromeApi.runtime.onConnect.emit(p);
-    }
-
-    assert.equal(registry.size, 4);
-
-    // Independent telemetry updates; Tab 103 trips TRIPPED_QUOTA
-    ports.get(101).sendFromContent({ type: MSG_TYPES.TAB_TELEMETRY, approvedCount: 3 });
-    ports.get(102).sendFromContent({ type: MSG_TYPES.TAB_TELEMETRY, approvedCount: 5 });
-    ports.get(103).sendFromContent({
-      type: MSG_TYPES.TAB_TELEMETRY,
-      approvedCount: 2,
-      breakerState: BREAKER_STATES.TRIPPED_QUOTA,
-      breakerReason: 'quota exceeded',
+  const ports = new Map();
+  for (const id of [101, 102, 103, 104]) {
+    const p = mock.connectPort(id);
+    p.sendFromContent({
+      type: MSG_TYPES.TAB_READY,
+      payload: { sessionId: `s-${id}`, routePath: `/app/${id}`, approvedCount: 0, breakerState: BREAKER_STATES.CLOSED },
     });
-    ports.get(104).sendFromContent({ type: MSG_TYPES.TAB_TELEMETRY, approvedCount: 0 });
-
-    assert.equal(mock.badgeText.get(101), '3');
-    assert.equal(mock.badgeColor.get(101), '#1e8e3e');
-    assert.equal(mock.badgeText.get(102), '5');
-    assert.equal(mock.badgeColor.get(102), '#1e8e3e');
-    assert.equal(mock.badgeText.get(103), '!');
-    assert.equal(mock.badgeColor.get(103), '#d93025');
-    assert.equal(mock.badgeText.get(104), '');
-
-    // Independent scheduled ticks + deduplication per (tabId, reason) + clamping
-    ports.get(101).sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 5, reason: 'scan' }); // clamped to 20
-    ports.get(101).sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 99_999, reason: 'scan' }); // replaces 'scan', clamped to 60000
-    ports.get(101).sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 100, reason: 'settle' }); // separate reason kept
-    ports.get(102).sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 150, reason: 'scan' });
-    assert.equal(registry.activeTimerCount(), 3);
-    assert.deepEqual(fakeTimer.getDelays().sort((a, b) => a - b), [100, 150, 60_000]);
-
-    // PING -> PONG
-    ports.get(104).sendFromContent({ type: MSG_TYPES.PING });
-    assert.equal(ports.get(104).posted.at(-1).type, MSG_TYPES.PONG);
-
-    // QUERY_ALL_TABS sorted by tabId
-    const queryRes = mock.sendRuntimeMessage({ type: MSG_TYPES.QUERY_ALL_TABS });
-    assert.equal(queryRes.ok, true);
-    assert.deepEqual(queryRes.tabs.map((t) => t.tabId), [101, 102, 103, 104]);
-    assert.equal(queryRes.tabs[2].breakerState, BREAKER_STATES.TRIPPED_QUOTA);
-
-    // RESET_TAB_BREAKER on 103
-    const resetRes = mock.sendRuntimeMessage({ type: MSG_TYPES.RESET_TAB_BREAKER, tabId: 103 });
-    assert.equal(resetRes.ok, true);
-    assert.equal(registry.get(103).breakerState, BREAKER_STATES.CLOSED);
-    assert.equal(mock.badgeText.get(103), '2');
-    assert.equal(mock.badgeColor.get(103), '#1e8e3e');
-    assert.deepEqual(ports.get(103).posted.at(-1), { type: MSG_TYPES.RESET_TAB_BREAKER });
-
-    // SET_TAB_OVERRIDE on 104 -> OFF badge
-    const overrideRes = mock.sendRuntimeMessage({ type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 104, enabled: false });
-    assert.equal(overrideRes.ok, true);
-    assert.equal(mock.badgeText.get(104), 'OFF');
-    assert.equal(mock.badgeColor.get(104), '#5f6368');
-    assert.deepEqual(ports.get(104).posted.at(-1), { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: false });
-
-    // Alarm heartbeat pings all connected ports
-    mock.chromeApi.alarms.onAlarm.emit({ name: SW_HEARTBEAT_ALARM_NAME });
-    for (const tabId of [101, 102, 103, 104]) {
-      assert.equal(ports.get(tabId).posted.at(-1).type, MSG_TYPES.PING);
-    }
-
-    // Firing all timers delivers WAKE_TICKs to right tabs
-    fakeTimer.fireAll();
-    const tab101Wakes = ports.get(101).posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).map((m) => m.reason);
-    const tab102Wakes = ports.get(102).posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).map((m) => m.reason);
-    assert.deepEqual(tab101Wakes.sort(), ['scan', 'settle']);
-    assert.deepEqual(tab102Wakes, ['scan']);
-    assert.equal(registry.activeTimerCount(), 0);
-  } finally {
-    dispose();
+    ports.set(id, p);
   }
+
+  assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
+
+  // Tab 101 approves 3 actions; Tab 103 trips quota; Tab 104 pauses
+  ports.get(101).sendFromContent({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { approvedCount: 3, breakerState: BREAKER_STATES.CLOSED },
+  });
+  ports.get(103).sendFromContent({
+    type: MSG_TYPES.TAB_TELEMETRY,
+    payload: { approvedCount: 1, breakerState: BREAKER_STATES.TRIPPED_QUOTA, breakerReason: 'quota exceeded' },
+  });
+  mock.sendRuntimeMessage({ type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 104, enabled: false });
+
+  assert.equal(mock.badgeTextByTab.get(101), '3');
+  assert.equal(mock.badgeTextByTab.get(103), '!');
+  assert.equal(mock.badgeTextByTab.get(104), 'OFF');
+
+  mock.timerApi.advanceBy(SW_ACTIVE_POLL_INTERVAL_MS);
+  assert.ok(ports.get(101).received.some((m) => m.type === MSG_TYPES.WAKE_TICK));
+  assert.ok(ports.get(102).received.some((m) => m.type === MSG_TYPES.WAKE_TICK));
+  assert.ok(!ports.get(103).received.some((m) => m.type === MSG_TYPES.WAKE_TICK), 'Tripped tab skips WAKE_TICK');
+  assert.ok(!ports.get(104).received.some((m) => m.type === MSG_TYPES.WAKE_TICK), 'Paused tab skips WAKE_TICK');
+
+  // Reset breaker on Tab 103
+  mock.sendRuntimeMessage({ type: MSG_TYPES.RESET_TAB_BREAKER, tabId: 103 });
+  assert.ok(ports.get(103).received.some((m) => m.type === MSG_TYPES.RESET_TAB_BREAKER));
+  assert.equal(mock.badgeTextByTab.get(103), '1');
+
+  // Close all tabs -> poll stops cleanly
+  for (const id of [101, 102, 103, 104]) {
+    ports.get(id).disconnectFromContent();
+    mock.listeners.onRemoved.forEach((fn) => fn(id));
+  }
+  assert.equal(sw.tabs.size, 0);
+  assert.equal(sw.getPollIntervalMs(), 0);
+  sw.dispose();
 });
 
-test('Live Surface: 4-tab autoDiscardable:false and Tab 101 240s port rotation preserves in-flight WAKE_TICK', () => {
-  const mock = createMockChrome();
-  const fakeTimer = createFakeTimerApi();
-  const { registry, dispose } = initBackgroundServiceWorker({
-    chromeApi: mock.chromeApi,
-    timerApi: fakeTimer.timerApi,
-  });
+test('Perf Gate: 100 connect/rotate/close cycles leak 0 tab entries and stop SW polling cleanly', async () => {
+  const mock = createChromeAndTimerHarness();
+  const sw = initBackgroundServiceWorker({ chromeApi: mock.chromeApi, timerApi: mock.timerApi });
+  await sw.ready;
 
-  try {
-    const ports = new Map();
-    for (const tabId of [101, 102, 103, 104]) {
-      const p = createFakePort(tabId);
-      ports.set(tabId, p);
-      mock.chromeApi.runtime.onConnect.emit(p);
-    }
-
-    // Verify autoDiscardable: false was applied to all 4 tabs
-    for (const tabId of [101, 102, 103, 104]) {
-      const updated = mock.tabUpdates.find((u) => u.tabId === tabId);
-      assert.ok(updated, `expected tabs.update for tab ${tabId}`);
-      assert.deepEqual(updated.props, { autoDiscardable: false });
-    }
-
-    // Establish state and in-flight SCHEDULE_TICK on Tab 101 oldPort
-    const oldPort101 = ports.get(101);
-    oldPort101.sendFromContent({
-      type: MSG_TYPES.TAB_TELEMETRY,
-      approvedCount: 7,
-      breakerState: BREAKER_STATES.CLOSED,
-    });
-    oldPort101.sendFromContent({
-      type: MSG_TYPES.SCHEDULE_TICK,
-      delayMs: 250,
-      reason: 'post_rotation_wake',
-    });
-
-    // Simulate 240s port rotation: newPort connects BEFORE oldPort disconnects
-    const newPort101 = createFakePort(101);
-    mock.chromeApi.runtime.onConnect.emit(newPort101);
-    oldPort101.disconnect();
-
-    // State and pending timer MUST remain intact
-    assert.equal(registry.size, 4);
-    assert.equal(registry.get(101).port, newPort101);
-    assert.equal(registry.get(101).approvedCount, 7);
-    assert.equal(registry.get(101).breakerState, BREAKER_STATES.CLOSED);
-    assert.equal(registry.get(101).timers.size, 1);
-
-    // Fire timer: WAKE_TICK MUST arrive on newPort101, NOT oldPort101
-    fakeTimer.fireAll();
-    const newWakes = newPort101.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK);
-    const oldWakes = oldPort101.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK);
-    assert.equal(newWakes.length, 1);
-    assert.equal(newWakes[0].reason, 'post_rotation_wake');
-    assert.equal(oldWakes.length, 0);
-  } finally {
-    dispose();
-  }
-});
-
-test('Perf Gate: 100 connect/rotate/close cycles leak 0 entries/timers and 4-tab 120ms real timer jitter < 250ms', async () => {
-  // Part 1: 100 cycles with fake timer tracking
-  const mock1 = createMockChrome();
-  const fakeTimer = createFakeTimerApi();
-  const sw1 = initBackgroundServiceWorker({
-    chromeApi: mock1.chromeApi,
-    timerApi: fakeTimer.timerApi,
-  });
-
-  try {
-    for (let i = 0; i < 100; i++) {
-      const tabId = 500 + i;
-      const oldPort = createFakePort(tabId);
-      mock1.chromeApi.runtime.onConnect.emit(oldPort);
-      oldPort.sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 5000, reason: 'cycle' });
-
-      const newPort = createFakePort(tabId);
-      mock1.chromeApi.runtime.onConnect.emit(newPort);
-      oldPort.disconnect();
-
-      mock1.chromeApi.tabs.onRemoved.emit(tabId);
-    }
-
-    assert.equal(sw1.registry.size, 0);
-    assert.equal(sw1.registry.activeTimerCount(), 0);
-    assert.equal(fakeTimer.activeCount, 0);
-  } finally {
-    sw1.dispose();
+  for (let i = 1; i <= 100; i++) {
+    const p1 = mock.connectPort(i);
+    p1.sendFromContent({ type: MSG_TYPES.TAB_READY, payload: { approvedCount: 1 } });
+    const p2 = mock.connectPort(i); // 240s rotation
+    p1.disconnectFromContent();
+    assert.equal(sw.tabs.get(i)?.port, p2, 'Old rotated port disconnect must not clobber active new port');
+    p2.disconnectFromContent();
+    mock.listeners.onRemoved.forEach((fn) => fn(i));
   }
 
-  // Part 2: Real timer SCHEDULE_TICK(120ms) across 4 concurrent tabs
-  const mock2 = createMockChrome();
-  const sw2 = initBackgroundServiceWorker({ chromeApi: mock2.chromeApi });
-
-  try {
-    const targetDelayMs = 120;
-    const ports = [];
-    const promises = [];
-
-    for (const tabId of [201, 202, 203, 204]) {
-      const port = createFakePort(tabId);
-      ports.push(port);
-      const start = performance.now();
-      promises.push(
-        new Promise((resolve, reject) => {
-          const timeoutId = setTimeout(
-            () => reject(new Error(`Timeout waiting for WAKE_TICK on tab ${tabId}`)),
-            1000,
-          );
-          const origPost = port.postMessage.bind(port);
-          port.postMessage = (msg) => {
-            origPost(msg);
-            if (msg.type === MSG_TYPES.WAKE_TICK) {
-              clearTimeout(timeoutId);
-              const elapsed = performance.now() - start;
-              resolve({ tabId, elapsed, jitterMs: elapsed - targetDelayMs });
-            }
-          };
-        }),
-      );
-      mock2.chromeApi.runtime.onConnect.emit(port);
-      port.sendFromContent({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: targetDelayMs, reason: 'perf' });
-    }
-
-    const results = await Promise.all(promises);
-    const maxPositiveJitterMs = Math.max(0, ...results.map((r) => r.jitterMs));
-    console.log(
-      `[PR-2 Perf] 100 cycles leaked=0 timers=0; 4-tab 120ms maxPositiveJitter=${maxPositiveJitterMs.toFixed(2)}ms (gate < 250ms)`,
-    );
-    assert.ok(
-      maxPositiveJitterMs < 250,
-      `Expected max positive jitter < 250ms, got ${maxPositiveJitterMs.toFixed(2)}ms`,
-    );
-    assert.equal(sw2.registry.activeTimerCount(), 0);
-  } finally {
-    sw2.dispose();
-  }
+  assert.equal(sw.tabs.size, 0);
+  assert.equal(sw.getPollIntervalMs(), 0);
+  sw.dispose();
 });

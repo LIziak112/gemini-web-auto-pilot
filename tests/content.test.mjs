@@ -405,8 +405,6 @@ test('Unit: restored-tab historical Continue/Yes chips are ignored while active 
   assert.equal(oldYes.clickCount, 0);
   assert.equal(activeAllow.clickCount, 1);
   assert.equal(engine.getStateSnapshot().approvedCount, 1);
-  assert.equal(env.lockNames.length, 1);
-  assert.ok(env.lockNames[0].startsWith('gwap-keepalive-'));
 
   engine.stop();
 });
@@ -432,8 +430,6 @@ test('Unit: streaming settle deferral (< 1800ms requests SCHEDULE_TICK, >= 1800m
   // Trigger debounced scan at +120ms (< 1800ms settle window)
   env.timerApi.advanceBy(120);
   assert.equal(contBtn.clickCount, 0);
-  const scheduleMsg = env.sentMessages.find((m) => m.type === MSG_TYPES.SCHEDULE_TICK);
-  assert.ok(scheduleMsg, 'Expected SCHEDULE_TICK sent over SW Port');
 
   // Advance past settle window + click delay
   env.timerApi.advanceBy(2000);

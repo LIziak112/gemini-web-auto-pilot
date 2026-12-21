@@ -125,7 +125,7 @@ test('Interrogate Regression 9-13: SW restart auto-reconnect, frozen background 
   tabFg.engine.start();
 
   // #9 & #11: Simulate unexpected MV3 Service Worker restart disconnecting Tab 301's port
-  const swEntry = harness.sw.registry.get(301);
+  const swEntry = harness.sw.tabs.get(301);
   assert.ok(swEntry);
   swEntry.port.disconnect();
 
@@ -148,7 +148,7 @@ test('Interrogate Regression 9-13: SW restart auto-reconnect, frozen background 
   triggerMutation(tabBg, tabBg.main, [resp1, contCard.card]);
 
   // Advance past port reconnect (60ms) + settleWindowMs (1800ms)
-  harness.clock.advanceBy(2200);
+  harness.clock.advanceBy(3100);
   assert.equal(continueClicks, 1, 'Background tab must auto-reconnect to SW and fire settled Continue');
   assert.equal(tabBg.engine.getStateSnapshot().consecutiveContinues, 1);
 
@@ -182,7 +182,7 @@ test('Interrogate Regression 9-13: SW restart auto-reconnect, frozen background 
   tabBg.main.appendChild(resp3);
   tabBg.main.appendChild(contCard2.card);
   triggerMutation(tabBg, tabBg.main, [resp3, contCard2.card]);
-  harness.clock.advanceBy(2200);
+  harness.clock.advanceBy(3100);
   assert.equal(tabBg.engine.getStateSnapshot().breakerState, 'TRIPPED_CAP');
 
   tabBg.win.location.pathname = '/app/chat-2';

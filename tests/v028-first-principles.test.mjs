@@ -480,7 +480,7 @@ test('v0.2.8 [Repro-5]: 10s of hidden-tab streaming prose mutations emit 0 SCHED
     }
   }
 
-  const scheduleTicks = outboundMsgs.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
+  const scheduleTicks = outboundMsgs.filter((m) => m.type === 'SCHEDULE_TICK').length;
   assert.equal(scheduleTicks, 0, 'Hidden tab streaming must emit 0 SCHEDULE_TICK IPC messages');
   assert.ok(scans <= 10, `Expected <= 10 steady scans in 10s of hidden streaming, got ${scans}`);
   eng.stop();

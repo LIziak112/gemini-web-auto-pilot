@@ -64,10 +64,7 @@ test('E2E marathon: 3 concurrent hidden background tabs (EN agent, CN throttled 
         harness.tabUpdateHistory.some((u) => u.tabId === tabId && u.props.autoDiscardable === false),
         `tab ${tabId} should set autoDiscardable: false`,
       );
-      assert.ok(
-        harness.lockRequests.some((l) => l.tabId === tabId && l.name.startsWith('gwap-keepalive-')),
-        `tab ${tabId} should request keepalive Web Lock`,
-      );
+
     }
 
     // Empirical check: hidden tab content-side timers >= 400ms are throttled to 30,000ms
@@ -319,7 +316,7 @@ test('E2E marathon: 3 concurrent hidden background tabs (EN agent, CN throttled 
     assert.deepEqual(tab203.getBadge(), { text: '', color: '#d93025' });
   } finally {
     harness.dispose();
-    assert.equal(harness.sw.registry.activeTimerCount(), 0);
+    assert.equal(harness.sw.tabs.size, 0);
   }
 });
 
@@ -355,7 +352,7 @@ test('Perf gate: 3-tab concurrent run stays under 15MB heap delta and leaves 0 S
   }
 
   harness.dispose();
-  assert.equal(harness.sw.registry.activeTimerCount(), 0);
+  assert.equal(harness.sw.tabs.size, 0);
   assert.equal(harness.clock.pendingCount(), 0);
 
   if (typeof globalThis.gc === 'function') globalThis.gc();

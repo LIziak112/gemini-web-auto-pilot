@@ -17,7 +17,6 @@ import { createContentAutoPilot } from '../src/content/engine.mjs';
 import { bootContentScript } from '../src/content/index.mjs';
 import { installMainWorldRafKeepalive } from '../src/content/raf-keepalive-main.mjs';
 import {
-  UPDATE_QUIET_WINDOW_MS,
   initBackgroundServiceWorker,
 } from '../src/background/service-worker.mjs';
 import { initPopup } from '../src/popup/popup.mjs';
@@ -52,116 +51,6 @@ function makeEventBus() {
     },
   };
 }
-
-test('v0.2.4 [Lifecycle-1]: runtime.onUpdateAvailable defers runtime.reload() while Agent tabs are streaming or in quiet window, and reloads immediately once idle', async () => {
-  const clock = createVirtualClock(50_000);
-  const timerApi = clock.createUnthrottledTimerApi('sw');
-  const onConnect = makeEventBus();
-  const onUpdateAvailable = makeEventBus();
-  const onInstalled = makeEventBus();
-  const onStartup = makeEventBus();
-  const onMessage = makeEventBus();
-  const onTabRemoved = makeEventBus();
-  const onTabUpdated = makeEventBus();
-  const onStorageChanged = makeEventBus();
-  const onAlarm = makeEventBus();
-
-  let reloadCalls = 0;
-  const chromeApi = {
-    runtime: {
-      id: 'ext-v024',
-      onInstalled,
-      onStartup,
-      onConnect,
-      onMessage,
-      onUpdateAvailable,
-      reload: () => {
-        reloadCalls += 1;
-      },
-    },
-    tabs: {
-      query: async () => [
-        { id: 101, url: 'https://gemini.google.com/agent/run-1', title: 'Agent Task', status: 'complete' },
-      ],
-      update: async () => ({}),
-      onRemoved: onTabRemoved,
-      onUpdated: onTabUpdated,
-    },
-    action: {
-      setBadgeText: async () => {},
-      setBadgeBackgroundColor: async () => {},
-    },
-    storage: {
-      local: { get: async () => ({ [STORAGE_KEY_POLICY]: normalizePolicyConfig() }), set: async () => {} },
-      session: { get: async () => ({}), set: async () => {} },
-      onChanged: onStorageChanged,
-    },
-    alarms: {
-      create: async () => {},
-      onAlarm,
-    },
-  };
-
-  const sw = initBackgroundServiceWorker({ chromeApi, timerApi, nowFn: () => clock.now() });
-  await sw.ready;
-
-  const portMsgBus = makeEventBus();
-  const portDiscBus = makeEventBus();
-  const port = {
-    name: PORT_NAME_KEEPALIVE,
-    sender: { tab: { id: 101, url: 'https://gemini.google.com/agent/run-1', title: 'Agent Task' } },
-    postMessage() {},
-    onMessage: portMsgBus,
-    onDisconnect: portDiscBus,
-  };
-  onConnect.emit(port);
-
-  // Tab 101 enters active streaming
-  portMsgBus.emit({
-    type: MSG_TYPES.TAB_READY,
-    payload: {
-      sessionId: 'sess-101',
-      routePath: '/agent/run-1',
-      approvedCount: 1,
-      isStreamingActive: true,
-      isHidden: true,
-      breakerState: BREAKER_STATES.CLOSED,
-    },
-  });
-
-  // Chrome downloads v0.2.5 mid-task -> MUST NOT reload while streaming!
-  onUpdateAvailable.emit({ version: '0.2.5' });
-  assert.equal(reloadCalls, 0, 'Must defer runtime.reload() while Gemini tab is actively streaming');
-  assert.equal(sw.getPendingUpdateVersion(), '0.2.5');
-
-  // Streaming ends, entering 15s post-action quiet window -> still protected against between-step reload
-  clock.advanceBy(2000);
-  portMsgBus.emit({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: {
-      sessionId: 'sess-101',
-      routePath: '/agent/run-1',
-      approvedCount: 1,
-      isStreamingActive: false,
-      isHidden: true,
-      breakerState: BREAKER_STATES.CLOSED,
-    },
-  });
-  assert.equal(reloadCalls, 0, 'Must wait out quiet window between consecutive multi-step tool cards');
-
-  // Advance past UPDATE_QUIET_WINDOW_MS -> deferred timer triggers reload automatically
-  clock.advanceBy(UPDATE_QUIET_WINDOW_MS + 100);
-  assert.equal(reloadCalls, 1, 'Must automatically reload once quiet window finishes and all tabs are idle');
-  assert.equal(sw.getPendingUpdateVersion(), null);
-
-  // When already idle, a subsequent update reloads immediately
-  clock.advanceBy(UPDATE_QUIET_WINDOW_MS + 1000);
-  onUpdateAvailable.emit({ version: '0.2.6' });
-  assert.equal(reloadCalls, 2, 'Idle extension must apply update immediately');
-
-  sw.dispose();
-  assert.equal(onUpdateAvailable.size(), 0, 'dispose() must clean up onUpdateAvailable listener');
-});
 
 test('v0.2.4 [Lifecycle-2]: In-place extension hot-reload preserves user-paused tab override, approvedCount, and prevents double-clicking via data-gwap-clicked-at', async () => {
   const { doc, win, main } = createMockDocument('/agent/hot-reload', false);
@@ -340,7 +229,7 @@ test('v0.2.4 [Lifecycle-3]: Chrome 132+ tab.frozen skips IPC poll/ping/executeSc
   const sw = initBackgroundServiceWorker({ chromeApi, timerApi, nowFn: () => clock.now() });
   await sw.ready;
 
-  assert.equal(sw.registry.get(303)?.frozen, true);
+  assert.equal(sw.tabs.get(303)?.frozen, true);
   onAlarm.emit({ name: 'gwap_sw_heartbeat_v1' });
   await new Promise((r) => setTimeout(r, 15));
 
@@ -363,7 +252,7 @@ test('v0.2.4 [Lifecycle-3]: Chrome 132+ tab.frozen skips IPC poll/ping/executeSc
   );
   await new Promise((r) => setTimeout(r, 25));
 
-  assert.equal(sw.registry.get(303)?.frozen, false);
+  assert.equal(sw.tabs.get(303)?.frozen, false);
   assert.ok(executeScriptCalls >= 1, 'Unfreezing a disconnected tab must immediately trigger self-heal injection');
 
   sw.dispose();
@@ -423,23 +312,23 @@ test('v0.2.4 [Lifecycle-4]: Popup supports official Chrome E2E ?tab=<id> target 
   };
 
   const popupChrome = {
-    runtime: {
-      id: 'ext-popup',
-      sendMessage: async (msg) => {
-        if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-          return {
-            ok: true,
-            tabs: [
-              { tabId: 101, title: 'Background Task', approvedCount: 2, breakerState: BREAKER_STATES.CLOSED, frozen: true },
-              { tabId: 205, title: 'Target E2E Tab', approvedCount: 7, breakerState: BREAKER_STATES.CLOSED, frozen: false },
-            ],
-          };
-        }
-        return { ok: true };
-      },
-    },
+    runtime: { id: 'ext-popup' },
     tabs: {
-      query: async () => [{ id: 101, active: true, currentWindow: true }],
+      query: async (q) =>
+        q?.active
+          ? [{ id: 101, active: true, currentWindow: true }]
+          : [
+              { id: 101, url: 'https://gemini.google.com/app/101', title: 'Background Task', frozen: true },
+              { id: 205, url: 'https://gemini.google.com/app/205', title: 'Target E2E Tab', frozen: false },
+            ],
+      sendMessage: async (tabId) => ({
+        ok: true,
+        telemetry: {
+          approvedCount: tabId === 205 ? 7 : 2,
+          breakerState: BREAKER_STATES.CLOSED,
+          title: tabId === 205 ? 'Target E2E Tab' : 'Background Task',
+        },
+      }),
     },
     storage: {
       local: { get: async () => ({}), set: async () => {} },
@@ -717,100 +606,9 @@ test('v0.2.4 [Corpus & Bundler Equivalence]: Sanitized DOM fixtures yield 1-to-1
   }
 });
 
-test('v0.2.4 [Interrogate 1-4]: Cold-boot onUpdateAvailable awaits hydration, >=20s stream end preserves quiet window, pre-hydration storage.onChanged preserves paused handover, and 1ms backward clock skew holds cooldown', async () => {
+test('v0.2.4 [Interrogate 3-4]: Pre-hydration storage.onChanged preserves paused handover, and 1ms backward clock skew holds cooldown', async () => {
   const { selectBestActions } = await import('../src/shared/matcher.mjs');
-  const { SESSION_KEY_TABS, createTabSessionState } = await import('../src/shared/contracts.mjs');
-
-  // 1 & 2: Cold-boot onUpdateAvailable before storage.session resolves + >=20s stream end quiet window
-  const clock = createVirtualClock(100_000);
-  const timerApi = clock.createUnthrottledTimerApi('sw-interrogate');
-  const onUpdateAvailable = makeEventBus();
-  const onConnect = makeEventBus();
-  let reloadCalls = 0;
-  let resolveSessionGet;
-  const sessionPromise = new Promise((r) => {
-    resolveSessionGet = r;
-  });
-
-  const chromeApi = {
-    runtime: {
-      id: 'ext-int',
-      onInstalled: makeEventBus(),
-      onStartup: makeEventBus(),
-      onConnect,
-      onMessage: makeEventBus(),
-      onUpdateAvailable,
-      reload: () => {
-        reloadCalls += 1;
-      },
-    },
-    tabs: {
-      query: async () => [
-        { id: 77, url: 'https://gemini.google.com/agent/77', title: 'Cold Stream', status: 'complete' },
-      ],
-      update: async () => ({}),
-      onRemoved: makeEventBus(),
-      onUpdated: makeEventBus(),
-    },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-    storage: {
-      local: { get: async () => ({ [STORAGE_KEY_POLICY]: normalizePolicyConfig() }), set: async () => {} },
-      session: { get: () => sessionPromise, set: async () => {} },
-      onChanged: makeEventBus(),
-    },
-    alarms: { create: async () => {}, onAlarm: makeEventBus() },
-  };
-
-  const sw = initBackgroundServiceWorker({ chromeApi, timerApi, nowFn: () => clock.now() });
-
-  // Fire onUpdateAvailable BEFORE storage.session hydration finishes!
-  onUpdateAvailable.emit({ version: '0.2.5' });
-  assert.equal(reloadCalls, 0, 'Must NEVER reload before hydrateInitialState finishes');
-  assert.equal(sw.getPendingUpdateVersion(), '0.2.5');
-
-  // Resolve storage.session with an actively streaming tab (disconnected port right after cold wake)
-  resolveSessionGet({
-    [SESSION_KEY_TABS]: [
-      {
-        tabId: 77,
-        url: 'https://gemini.google.com/agent/77',
-        routePath: '/agent/77',
-        isStreamingActive: true,
-        lastBusyActivityAt: clock.now(),
-        approvedCount: 2,
-        breakerState: BREAKER_STATES.CLOSED,
-      },
-    ],
-  });
-  await sw.ready;
-  assert.equal(reloadCalls, 0, 'Hydrated streaming tab in storage.session must hold update even before port reconnects');
-
-  // Port reconnects and streams for 20s (> UPDATE_QUIET_WINDOW_MS), then transitions true -> false
-  const portMsgBus = makeEventBus();
-  onConnect.emit({
-    name: PORT_NAME_KEEPALIVE,
-    sender: { tab: { id: 77, url: 'https://gemini.google.com/agent/77', title: 'Cold Stream' } },
-    postMessage() {},
-    onMessage: portMsgBus,
-    onDisconnect: makeEventBus(),
-  });
-  portMsgBus.emit({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 's77', routePath: '/agent/77', isStreamingActive: true, approvedCount: 2 },
-  });
-  clock.advanceBy(20_000);
-  portMsgBus.emit({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 's77', routePath: '/agent/77', isStreamingActive: false, approvedCount: 2 },
-  });
-  assert.equal(
-    reloadCalls,
-    0,
-    'Transitioning isStreamingActive true->false after 20s stream must start a fresh 15s quiet window',
-  );
-  clock.advanceBy(UPDATE_QUIET_WINDOW_MS + 100);
-  assert.equal(reloadCalls, 1, 'Must reload once the post-stream quiet window expires');
-  sw.dispose();
+  const { createTabSessionState } = await import('../src/shared/contracts.mjs');
 
   // 3: Pre-hydration storage.onChanged must NOT clobber dataset.gwapTabOverride or flip gwapActive='1' when globalEnabled=false
   const { doc: preDoc, win: preWin } = createMockDocument('/agent/pre-hydrate', false);

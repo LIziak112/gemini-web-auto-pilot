@@ -5,7 +5,6 @@ import {
   BREAKER_STATES,
   MSG_TYPES,
   PORT_NAME_KEEPALIVE,
-  SESSION_KEY_TABS,
   STORAGE_KEY_POLICY,
 } from '../src/shared/contracts.mjs';
 import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
@@ -167,8 +166,8 @@ test('v0.2.5 [Repro-1]: Popup Active Tabs works directly even when MV3 Service W
               sessionId: 'sess-701',
               routePath: '/app/ownclass',
               title: 'OwnClass v2.2 全链路验收',
-              approvedCount: 5,
-              displayApprovedCount: 7,
+              
+              approvedCount: 7,
               breakerState: BREAKER_STATES.CLOSED,
               tabEnabledOverride: tabOverride,
             },
@@ -260,136 +259,27 @@ test('v0.2.5 [Repro-2]: Subframe (about:blank iframe) never hijacks tab-wide PIN
   booted.teardown();
 });
 
-test('v0.2.5 [Repro-3]: QUERY_ALL_TABS awaits fresh tabs.query reconciliation & disconnected PING even when registry already has 1 tab', async () => {
-  const onConnect = createEvent();
-  const onMessage = createEvent();
-  const sendMessageCalls = [];
-
-  const chromeApi = {
-    runtime: { onConnect, onMessage },
-    tabs: {
-      query: async () => [
-        { id: 101, url: 'https://gemini.google.com/app/tab1', title: 'Tab 1', status: 'complete' },
-        { id: 102, url: 'https://gemini.google.com/app/tab2', title: 'Tab 2', status: 'complete' },
-      ],
-      sendMessage: async (tabId, payload, options) => {
-        sendMessageCalls.push({ tabId, payload, options });
-        if (tabId === 102 && payload.type === MSG_TYPES.PING) {
-          return {
-            ok: true,
-            telemetry: {
-              sessionId: 'sess-102',
-              routePath: '/app/tab2',
-              title: 'Tab 2 Live',
-              approvedCount: 6,
-              breakerState: BREAKER_STATES.CLOSED,
-              tabEnabledOverride: false,
-            },
-          };
-        }
-        return { ok: true };
-      },
-      update: async () => {},
-    },
-    storage: {
-      local: { get: async () => ({}) },
-      session: { get: async () => ({}), set: async () => {} },
-    },
-    alarms: { onAlarm: createEvent(), create: async () => {} },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-  };
-
-  // Start with only tab 101 connected
-  const sw = initBackgroundServiceWorker({ chromeApi });
-  await sw.ready;
-  sw.registry.removeTab(102);
-  onConnect.emit({
-    name: PORT_NAME_KEEPALIVE,
-    sender: { tab: { id: 101, url: 'https://gemini.google.com/app/tab1', title: 'Tab 1' }, frameId: 0 },
-    postMessage() {},
-    onMessage: createEvent(),
-    onDisconnect: createEvent(),
-  });
-  assert.equal(sw.registry.size, 1);
-
-  // Popup queries while registry.size === 1 -> must STILL await tabs.query + disconnected PING for tab 102!
-  const res = await new Promise((resolve) => {
-    onMessage.emit({ type: MSG_TYPES.QUERY_ALL_TABS, heal: 'disconnected' }, {}, resolve);
-  });
-
-  assert.equal(res?.ok, true);
-  assert.deepEqual(
-    res.tabs.map((t) => t.tabId),
-    [101, 102],
-    'QUERY_ALL_TABS must reconcile newly opened tab 102 before responding even when registry.size > 0',
-  );
-  const tab102 = res.tabs.find((t) => t.tabId === 102);
-  assert.equal(tab102.approvedCount, 6, 'Disconnected tab 102 live approvedCount=6 must be hydrated via frame-0 PING before response');
-  assert.equal(tab102.tabEnabledOverride, false);
-  assert.deepEqual(sendMessageCalls[0]?.options, { frameId: 0 });
-  sw.dispose();
-});
-
-test('v0.2.5 [Repro-4]: Chrome Memory Saver tabs.onReplaced migrates approvedCount & override from old tabId to new tabId without ghost rows', async () => {
+test('v0.2.5 [Repro-4]: Chrome Memory Saver tabs.onReplaced removes old tabId without ghost rows', async () => {
   const onConnect = createEvent();
   const onReplaced = createEvent();
-  const onMessage = createEvent();
-
-  const chromeApi = {
-    runtime: { onConnect, onMessage },
-    tabs: {
-      onReplaced,
-      query: async () => [
-        {
-          id: 509,
-          url: 'https://gemini.google.com/app/discarded-chat',
-          title: 'Discarded Chat',
-          discarded: true,
-        },
-      ],
-      update: async () => {},
+  let currentTabs = [{ id: 501, url: 'https://gemini.google.com/app/chat', title: 'Chat', discarded: false }];
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: { onConnect, onMessage: createEvent() },
+      tabs: { onReplaced, query: async () => currentTabs, update: async () => {} },
+      storage: { local: { get: async () => ({}) } },
+      alarms: { onAlarm: createEvent(), create: async () => {} },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     },
-    storage: {
-      local: { get: async () => ({}) },
-      session: {
-        get: async () => ({
-          [SESSION_KEY_TABS]: [
-            {
-              tabId: 501,
-              sessionId: 'sess-501',
-              url: 'https://gemini.google.com/app/discarded-chat',
-              title: 'Discarded Chat',
-              approvedCount: 8,
-              tabEnabledOverride: false,
-              breakerState: BREAKER_STATES.CLOSED,
-            },
-          ],
-        }),
-        set: async () => {},
-      },
-    },
-    alarms: { onAlarm: createEvent(), create: async () => {} },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-  };
-
-  // Start with tab 501 in registry, then Chrome Memory Saver discards 501 -> replaces with 509!
-  chromeApi.tabs.query = async () => [
-    { id: 501, url: 'https://gemini.google.com/app/discarded-chat', title: 'Discarded Chat', discarded: false },
-  ];
-  const sw = initBackgroundServiceWorker({ chromeApi });
+  });
   await sw.ready;
-  assert.equal(sw.registry.get(501)?.approvedCount, 8);
+  assert.ok(sw.tabs.has(501));
 
-  chromeApi.tabs.query = async () => [
-    { id: 509, url: 'https://gemini.google.com/app/discarded-chat', title: 'Discarded Chat', discarded: true },
-  ];
+  currentTabs = [{ id: 509, url: 'https://gemini.google.com/app/chat', title: 'Chat', discarded: true }];
   onReplaced.emit(509, 501);
-
-  assert.equal(sw.registry.get(501), null, 'Old replaced tabId 501 must be removed immediately');
-  const migrated = sw.registry.get(509);
-  assert.ok(migrated, 'New replaced tabId 509 must exist immediately in TabRegistry');
-  assert.equal(migrated.approvedCount, 8, 'approvedCount=8 must migrate across tabs.onReplaced');
-  assert.equal(migrated.tabEnabledOverride, false, 'tabEnabledOverride=false must migrate across tabs.onReplaced');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sw.tabs.has(501), false, 'Old replaced tabId 501 must be removed immediately');
+  assert.equal(sw.tabs.has(509), true, 'New replaced tabId 509 is discovered cleanly');
   sw.dispose();
 });
 

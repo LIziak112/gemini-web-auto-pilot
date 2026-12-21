@@ -265,10 +265,8 @@ test('v0.2.6 [Repro-1]: SW cold boot / unpacked reload immediately heals disconn
       'Unreachable background tab #77 must immediately receive MAIN + ISOLATED scripts so Web Lock and MutationObserver resume',
     );
 
-    // Concurrent/follow-up QUERY_ALL_TABS within cooldown window must NOT double-inject tab #77
-    await new Promise((resolve) => {
-      onMessage.emit({ type: MSG_TYPES.QUERY_ALL_TABS, heal: 'disconnected' }, {}, resolve);
-    });
+    // Concurrent/follow-up reconcileOpenGeminiTabs within 2s cooldown window must NOT double-inject tab #77
+    await sw.reconcileOpenGeminiTabs({ heal: true });
     assert.equal(pinged.length, 1, 'Recent injection cooldown must prevent redundant PING storm');
     assert.equal(injected.length, 2, 'Recent injection cooldown must prevent duplicate executeScript');
   } finally {
@@ -454,7 +452,7 @@ test('v0.2.6 [Repro-4]: Hidden tab under 60s throttled setTimeout never drops tr
   main.appendChild(card);
   emitMutations([{ type: 'childList', target: main, addedNodes: [card], removedNodes: [] }]);
 
-  assert.equal(outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length, 0);
+  assert.equal(outbound.filter((m) => m.type === 'SCHEDULE_TICK').length, 0);
 
   // t = 10_050ms: Periodic WAKE_TICK fires early BEFORE button is inserted
   nowMs = 10_050;
@@ -470,7 +468,7 @@ test('v0.2.6 [Repro-4]: Hidden tab under 60s throttled setTimeout never drops tr
   btn.click = () => { btnClicks += 1; };
   card.appendChild(btn);
   emitMutations([{ type: 'childList', target: card, addedNodes: [btn], removedNodes: [] }]);
-  assert.equal(outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length, 0);
+  assert.equal(outbound.filter((m) => m.type === 'SCHEDULE_TICK').length, 0);
 
   nowMs = 11_550;
   for (const fn of inboundOnPort) {
@@ -649,79 +647,6 @@ test('v0.2.6 [Interrogate 1-4]: onInstalled upgrades live old port, parallel hea
     sw.dispose();
   }
 
-  // 3. Adv2-2 & Adv2-3: retiringPort ignores buffered PING, and backward NTP clock skew preserves rotation & microtask reconnect
-  {
-    let nowMs = 500_000;
-    const ports = [];
-    const inboundSeen = [];
-    const transport = createKeepaliveTransport({
-      chrome: {
-        runtime: {
-          id: 'ext-test',
-          connect: () => {
-            const msgListeners = new Set();
-            const discListeners = new Set();
-            const p = {
-              id: ports.length + 1,
-              name: PORT_NAME_KEEPALIVE,
-              posted: [],
-              disconnected: false,
-              postMessage(m) {
-                this.posted.push(m);
-              },
-              disconnect() {
-                this.disconnected = true;
-              },
-              onMessage: { addListener: (fn) => msgListeners.add(fn) },
-              onDisconnect: { addListener: (fn) => discListeners.add(fn) },
-              deliver(m) {
-                for (const fn of msgListeners) fn(m);
-              },
-              drop() {
-                for (const fn of discListeners) fn();
-              },
-            };
-            ports.push(p);
-            return p;
-          },
-        },
-      },
-      now: () => nowMs,
-      setTimer: () => 1,
-      clearTimer: () => {},
-      getReadyPayload: () => ({ approvedCount: 0 }),
-      onInboundMessage: (msg) => inboundSeen.push(msg),
-    });
-    transport.start('sess-adv2', true);
-
-    // Step wall clock backward -10s on intermediate heartbeat (NTP skew), then advance +245s elapsed
-    nowMs -= 10_000;
-    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs, rotateIntervalMs: 240_000 });
-    assert.equal(ports.length, 1, 'Intermediate PING at 0s monotonic age replies PONG without rotating');
-    nowMs += 245_000;
-    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs, rotateIntervalMs: 240_000 });
-    assert.equal(ports.length, 2, 'Monotonic clock must rotate port past 240s despite initial -10s NTP skew');
-    assert.equal(inboundSeen.length, 2);
-
-    // Deliver buffered duplicate PING on retiring ports[0] -> must be ignored!
-    ports[0].deliver({ type: MSG_TYPES.PING, ts: nowMs + 1, rotateIntervalMs: 240_000 });
-    assert.equal(ports[0].disconnected, false, 'Buffered PING on retiringPort must not prematurely kill grace period');
-    assert.equal(inboundSeen.length, 2, 'Buffered PING on retiringPort must not invoke onInboundMessage again');
-    assert.deepEqual(
-      ports[1].posted.map((m) => m.type),
-      ['TAB_READY', 'PING'],
-      'Buffered PING on retiringPort must not emit spurious PONG on new port',
-    );
-
-    // Advance +2s with normal WAKE_TICK activity, then step wall clock backward -50s (NTP skew) right before SW drops port!
-    nowMs += 2_000;
-    ports[1].deliver({ type: MSG_TYPES.WAKE_TICK, reason: 'sw_active_poll', sentAt: nowMs });
-    nowMs -= 50_000;
-    ports[1].drop();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.equal(ports.length, 3, 'Monotonic clock must preserve livedMs >= 1000 microtask reconnect across backward NTP skew');
-    transport.stop();
-  }
 });
 
 test('v0.2.7 [First-Principles Perf & Coalescing]: 120ms SCHEDULE_TICK coalescing holds, streaming WAKE_TICK runs 1 stateless scan, and continuous rAF caps at <= 4 batches', async () => {
@@ -781,7 +706,7 @@ test('v0.2.7 [First-Principles Perf & Coalescing]: 120ms SCHEDULE_TICK coalescin
       emitMutations([{ type: 'childList', target: main, addedNodes: [n], removedNodes: [] }]);
       engine.scanNow();
     }
-    const burstScheduleTicks = outbound.filter((m) => m.type === MSG_TYPES.SCHEDULE_TICK).length;
+    const burstScheduleTicks = outbound.filter((m) => m.type === 'SCHEDULE_TICK').length;
     assert.equal(burstScheduleTicks, 0, 'Hidden mutations emit 0 SCHEDULE_TICK IPC messages under steady SW heartbeat');
     engine.stop();
   }

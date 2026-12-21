@@ -1,9 +1,9 @@
 import {
   BREAKER_STATES,
   MSG_TYPES,
-  SESSION_KEY_TABS,
   STORAGE_KEY_POLICY,
   computeEffectiveEnabled,
+  extractGeminiPathname,
   normalizePolicyConfig,
 } from '../shared/contracts.mjs';
 import {
@@ -12,37 +12,17 @@ import {
   invokeChromeMethod,
   queryGeminiTabs,
   readPolicyStorage,
-  readStorageKey,
   safeAsync,
-  sendRuntimeRpc,
   sendTabRpc,
   writePolicyStorage,
 } from '../shared/chrome-bridge.mjs';
 import { isEligibleChatRoute } from '../shared/rules.mjs';
 
 const CUSTOM_LABELS_DEBOUNCE_MS = 250;
-const SW_QUERY_TIMEOUT_MS = 450;
 
 function clearChildren(el) {
   if (!el) return;
-  while (el.firstChild) {
-    el.removeChild(el.firstChild);
-  }
-}
-
-function isEffectiveEnabled(tab, globalEnabled) {
-  return computeEffectiveEnabled(globalEnabled, tab?.tabEnabledOverride ?? null);
-}
-
-function extractPathnameFromUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return '';
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.hostname !== 'gemini.google.com') return '';
-    return parsed.pathname || '/';
-  } catch {
-    return '';
-  }
+  while (el.firstChild) el.removeChild(el.firstChild);
 }
 
 function formatTabDisplayName(tab) {
@@ -83,11 +63,9 @@ async function resolveFocusedTabId(win, chromeApi) {
 function mergeTelemetryIntoSnapshot(base, telemetry) {
   if (!telemetry || typeof telemetry !== 'object') return base;
   const nextCount =
-    typeof telemetry.displayApprovedCount === 'number' && Number.isFinite(telemetry.displayApprovedCount)
-      ? Math.max(0, Math.floor(telemetry.displayApprovedCount))
-      : typeof telemetry.approvedCount === 'number' && Number.isFinite(telemetry.approvedCount)
-        ? Math.max(0, Math.floor(telemetry.approvedCount))
-        : base.approvedCount;
+    typeof telemetry.approvedCount === 'number' && Number.isFinite(telemetry.approvedCount)
+      ? Math.max(0, Math.floor(telemetry.approvedCount))
+      : base.approvedCount;
 
   return {
     ...base,
@@ -169,62 +147,34 @@ export function initPopup(env = globalThis) {
     const resumingFromGlobalOff = !policy.globalEnabled && !effectiveEnabled;
     const nextOverride = effectiveEnabled ? false : null;
 
-    const swRes = await sendRuntimeRpc(
-      chromeApi,
-      {
-        type: MSG_TYPES.SET_TAB_OVERRIDE,
-        tabId: tab.tabId,
-        enabled: nextOverride,
-        ...(resumingFromGlobalOff ? { isolateOthers: true } : {}),
-      },
-      { timeoutMs: SW_QUERY_TIMEOUT_MS, timerApi },
-    );
-
-    if (!swRes?.ok) {
-      if (resumingFromGlobalOff) {
-        const pauseTasks = [];
-        for (let i = 0; i < lastTabs.length; i++) {
-          const sibling = lastTabs[i];
-          if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
-            pauseTasks.push(
-              sendTabRpc(chromeApi, sibling.tabId, {
-                type: MSG_TYPES.SET_TAB_OVERRIDE,
-                enabled: false,
-              }),
-            );
-          }
-        }
-        if (pauseTasks.length > 0) {
-          await Promise.all(pauseTasks);
-        }
-        policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
-        await writePolicyStorage(chromeApi, policy);
-      }
-      await sendTabRpc(chromeApi, tab.tabId, {
-        type: MSG_TYPES.SET_TAB_OVERRIDE,
-        enabled: nextOverride,
-      });
-    }
-
     if (resumingFromGlobalOff) {
+      const pauseTasks = [];
+      for (let i = 0; i < lastTabs.length; i++) {
+        const sibling = lastTabs[i];
+        if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
+          pauseTasks.push(
+            sendTabRpc(chromeApi, sibling.tabId, {
+              type: MSG_TYPES.SET_TAB_OVERRIDE,
+              enabled: false,
+            }),
+          );
+        }
+      }
+      if (pauseTasks.length > 0) await Promise.all(pauseTasks);
       policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
+      await writePolicyStorage(chromeApi, policy);
       syncForm();
     }
+
+    await sendTabRpc(chromeApi, tab.tabId, {
+      type: MSG_TYPES.SET_TAB_OVERRIDE,
+      enabled: nextOverride,
+    });
     await refreshTabs();
   };
 
   const handleResetBreaker = async (tabId) => {
-    const swRes = await sendRuntimeRpc(
-      chromeApi,
-      {
-        type: MSG_TYPES.RESET_TAB_BREAKER,
-        tabId,
-      },
-      { timeoutMs: SW_QUERY_TIMEOUT_MS, timerApi },
-    );
-    if (!swRes?.ok) {
-      await sendTabRpc(chromeApi, tabId, { type: MSG_TYPES.RESET_TAB_BREAKER });
-    }
+    await sendTabRpc(chromeApi, tabId, { type: MSG_TYPES.RESET_TAB_BREAKER });
     await refreshTabs();
   };
 
@@ -257,18 +207,17 @@ export function initPopup(env = globalThis) {
 
       const isFocused = focusedTabId !== null && tab.tabId === focusedTabId;
       const tripped = Boolean(tab.breakerState && tab.breakerState !== BREAKER_STATES.CLOSED);
-      const effectiveEnabled = isEffectiveEnabled(tab, policy.globalEnabled);
-      const approvedCount = Number.isFinite(Number(tab.approvedCount))
-        ? Number(tab.approvedCount)
-        : 0;
+      const effectiveEnabled = computeEffectiveEnabled(
+        policy.globalEnabled,
+        tab?.tabEnabledOverride ?? null,
+      );
+      const approvedCount = Number.isFinite(Number(tab.approvedCount)) ? Number(tab.approvedCount) : 0;
 
       const row = doc.createElement('div');
       row.className = 'tab-row';
       row.setAttribute?.('role', 'listitem');
       row.setAttribute?.('data-tab-id', String(tab.tabId));
-      if (isFocused) {
-        row.setAttribute?.('data-focused-tab', 'true');
-      }
+      if (isFocused) row.setAttribute?.('data-focused-tab', 'true');
 
       const meta = doc.createElement('div');
       meta.className = 'tab-meta';
@@ -298,14 +247,9 @@ export function initPopup(env = globalThis) {
       title.appendChild(badge);
 
       const subParts = [`已放行 ${approvedCount}`];
-      if (isFocused) {
-        subParts.push('当前标签页');
-      }
-      if (tripped && tab.breakerReason) {
-        subParts.push(tab.breakerReason);
-      } else if (tab.discarded === true || tab.frozen === true) {
-        subParts.push('标签页休眠中');
-      }
+      if (isFocused) subParts.push('当前标签页');
+      if (tripped && tab.breakerReason) subParts.push(tab.breakerReason);
+      else if (tab.discarded === true || tab.frozen === true) subParts.push('标签页休眠中');
 
       const sub = doc.createElement('div');
       sub.className = 'tab-sub';
@@ -343,20 +287,17 @@ export function initPopup(env = globalThis) {
     }
   };
 
-  const probeLiveTabFromPopup = async (snapshot, { allowLazyInject = false } = {}) => {
-    if (!snapshot || snapshot.discarded || snapshot.frozen || snapshot.loading) {
-      return snapshot;
-    }
-    if (typeof chromeApi?.tabs?.sendMessage !== 'function') {
-      return snapshot;
-    }
+  const probeLiveTab = async (snapshot) => {
+    if (!snapshot || snapshot.discarded || snapshot.frozen || snapshot.loading) return snapshot;
+    if (typeof chromeApi?.tabs?.sendMessage !== 'function') return snapshot;
+
     let pingRes = await sendTabRpc(
       chromeApi,
       snapshot.tabId,
       { type: MSG_TYPES.PING, ts: now() },
       { frameId: 0 },
     );
-    if (!pingRes.ok && allowLazyInject && typeof chromeApi?.scripting?.executeScript === 'function') {
+    if (!pingRes.ok && policy.globalEnabled && typeof chromeApi?.scripting?.executeScript === 'function') {
       await safeAsync(() =>
         chromeApi.scripting.executeScript({
           target: { tabId: snapshot.tabId, allFrames: true },
@@ -383,43 +324,14 @@ export function initPopup(env = globalThis) {
     return snapshot;
   };
 
-  const discoverTabsResilient = async () => {
-    const swRes = await sendRuntimeRpc(
-      chromeApi,
-      {
-        type: MSG_TYPES.QUERY_ALL_TABS,
-        heal: 'disconnected',
-      },
-      { timeoutMs: SW_QUERY_TIMEOUT_MS, timerApi },
-    );
-
-    const swOk = Boolean(swRes?.ok && Array.isArray(swRes.tabs));
-    if (swOk && swRes.tabs.length > 0) {
-      hostPermissionGranted = true;
-      return swRes.tabs;
-    }
-
+  const discoverTabsDirect = async () => {
     if (typeof chromeApi?.tabs?.query !== 'function') {
       hostPermissionGranted = await checkGeminiHostPermission(chromeApi);
       return [];
     }
 
-    const [openBrowserTabs, storedSessionTabs] = await Promise.all([
-      queryGeminiTabs(chromeApi),
-      readStorageKey(chromeApi?.storage?.session, chromeApi, SESSION_KEY_TABS),
-    ]);
-
-    const byId = new Map();
-    if (Array.isArray(storedSessionTabs)) {
-      for (let i = 0; i < storedSessionTabs.length; i++) {
-        const s = storedSessionTabs[i];
-        if (s && typeof s.tabId === 'number' && Number.isFinite(s.tabId)) {
-          byId.set(s.tabId, { ...s, connected: false });
-        }
-      }
-    }
-
-    const liveBrowserIds = new Set();
+    const openBrowserTabs = await queryGeminiTabs(chromeApi);
+    const candidates = [];
     if (Array.isArray(openBrowserTabs)) {
       for (let i = 0; i < openBrowserTabs.length; i++) {
         const bTab = openBrowserTabs[i];
@@ -432,77 +344,46 @@ export function initPopup(env = globalThis) {
               : '';
         if (!effectiveUrl.startsWith('https://gemini.google.com/')) continue;
 
-        liveBrowserIds.add(bTab.id);
-        const pathname = extractPathnameFromUrl(effectiveUrl) || '/app';
-        if (!isEligibleChatRoute(pathname)) {
-          byId.delete(bTab.id);
-          continue;
-        }
+        const pathname = extractGeminiPathname(effectiveUrl) || '/app';
+        if (!isEligibleChatRoute(pathname)) continue;
 
-        const existing = byId.get(bTab.id);
-        byId.set(bTab.id, {
+        candidates.push({
           tabId: bTab.id,
-          sessionId: existing?.sessionId || '',
-          url: effectiveUrl || existing?.url || '',
-          title:
-            typeof bTab.title === 'string' && bTab.title.trim()
-              ? bTab.title
-              : existing?.title || '',
-          routePath: existing?.routePath || pathname,
+          sessionId: '',
+          url: effectiveUrl,
+          title: typeof bTab.title === 'string' ? bTab.title : '',
+          routePath: pathname,
           discarded: bTab.discarded === true,
           frozen: bTab.frozen === true,
           loading: bTab.status === 'loading',
-          approvedCount:
-            typeof existing?.approvedCount === 'number' && Number.isFinite(existing.approvedCount)
-              ? existing.approvedCount
-              : 0,
-          breakerState: existing?.breakerState || BREAKER_STATES.CLOSED,
-          breakerReason: existing?.breakerReason || '',
-          tabEnabledOverride:
-            existing?.tabEnabledOverride === null || typeof existing?.tabEnabledOverride === 'boolean'
-              ? existing.tabEnabledOverride
-              : null,
+          approvedCount: 0,
+          breakerState: BREAKER_STATES.CLOSED,
+          breakerReason: '',
+          tabEnabledOverride: null,
           connected: false,
         });
       }
-
-      for (const id of Array.from(byId.keys())) {
-        if (!liveBrowserIds.has(id)) {
-          byId.delete(id);
-        }
-      }
     }
 
-    const candidates = Array.from(byId.values()).sort((a, b) => a.tabId - b.tabId);
+    candidates.sort((a, b) => a.tabId - b.tabId);
     if (candidates.length === 0) {
       hostPermissionGranted = await checkGeminiHostPermission(chromeApi);
       return [];
     }
 
     hostPermissionGranted = true;
-    const probed = await Promise.all(
-      candidates.map((item) =>
-        probeLiveTabFromPopup(item, { allowLazyInject: !swOk && policy.globalEnabled }),
-      ),
-    );
+    const probed = await Promise.all(candidates.map((item) => probeLiveTab(item)));
     return probed.filter((item) => isEligibleChatRoute(item.routePath || '/app'));
   };
 
   const refreshTabs = async () => {
-    const tabs = await discoverTabsResilient();
+    const tabs = await discoverTabsDirect();
     renderTabs(tabs);
     return tabs;
   };
 
   const onStorageChanged = (changes, areaName) => {
     if (!changes || typeof changes !== 'object') return;
-    if (areaName === 'session' && SESSION_KEY_TABS in changes) {
-      const nextTabs = changes[SESSION_KEY_TABS]?.newValue;
-      if (Array.isArray(nextTabs)) {
-        renderTabs(nextTabs);
-      }
-      return;
-    }
     if ((!areaName || areaName === 'local') && STORAGE_KEY_POLICY in changes) {
       policy = normalizePolicyConfig(changes[STORAGE_KEY_POLICY]?.newValue);
       syncForm();
@@ -526,9 +407,7 @@ export function initPopup(env = globalThis) {
     commitPolicyPatch({ showInPageHud: Boolean(showInPageHudEl.checked) });
   });
   customAllowLabelsEl?.addEventListener?.('input', () => {
-    if (customLabelsDebounceTimer !== null) {
-      clearTimer(customLabelsDebounceTimer);
-    }
+    if (customLabelsDebounceTimer !== null) clearTimer(customLabelsDebounceTimer);
     customLabelsDebounceTimer = setTimer(() => {
       customLabelsDebounceTimer = null;
       commitPolicyPatch({ customAllowLabels: customAllowLabelsEl.value });
@@ -563,9 +442,7 @@ export function initPopup(env = globalThis) {
       resolveFocusedTabId(win, chromeApi),
     ]);
     policy = storedPolicy;
-    if (resolvedFocusId !== null) {
-      focusedTabId = resolvedFocusId;
-    }
+    if (resolvedFocusId !== null) focusedTabId = resolvedFocusId;
     syncForm();
     await refreshTabs();
   })();

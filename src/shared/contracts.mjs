@@ -1,11 +1,8 @@
 export const STORAGE_KEY_POLICY = 'gwap_policy_config_v1';
-export const SESSION_KEY_TABS = 'gwap_session_tabs_v1';
 export const PORT_NAME_KEEPALIVE = 'gwap_keepalive_port_v1';
 export const PORT_ROTATE_INTERVAL_MS = 240_000;
 export const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
-// Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
 export const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
-export const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
 export const RAF_WAKE_EVENT = '__gwap_raf_wake__';
 export const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
@@ -25,20 +22,18 @@ export const BREAKER_STATES = Object.freeze({
 
 export const MSG_TYPES = Object.freeze({
   TAB_READY: 'TAB_READY',
-  SCHEDULE_TICK: 'SCHEDULE_TICK',
   WAKE_TICK: 'WAKE_TICK',
   TAB_TELEMETRY: 'TAB_TELEMETRY',
   PING: 'PING',
   PONG: 'PONG',
-  QUERY_ALL_TABS: 'QUERY_ALL_TABS',
   RESET_TAB_BREAKER: 'RESET_TAB_BREAKER',
   SET_TAB_OVERRIDE: 'SET_TAB_OVERRIDE',
-  SYNC_APPROVED_COUNT: 'SYNC_APPROVED_COUNT',
+  SUBFRAME_EVENT: 'SUBFRAME_EVENT',
 });
 
 export const DEFAULT_POLICY_CONFIG = Object.freeze({
   globalEnabled: true,
-  approvalTier: 'always', // 'always' | 'session' | 'once'
+  approvalTier: 'always',
   autoAdvanceTask: true,
   autoClickContinue: true,
   allowQuickYesChips: true,
@@ -83,16 +78,10 @@ export function normalizePolicyConfig(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
     globalEnabled:
-      typeof src.globalEnabled === 'boolean'
-        ? src.globalEnabled
-        : DEFAULT_POLICY_CONFIG.globalEnabled,
-    approvalTier: VALID_TIERS.has(src.approvalTier)
-      ? src.approvalTier
-      : DEFAULT_POLICY_CONFIG.approvalTier,
+      typeof src.globalEnabled === 'boolean' ? src.globalEnabled : DEFAULT_POLICY_CONFIG.globalEnabled,
+    approvalTier: VALID_TIERS.has(src.approvalTier) ? src.approvalTier : DEFAULT_POLICY_CONFIG.approvalTier,
     autoAdvanceTask:
-      typeof src.autoAdvanceTask === 'boolean'
-        ? src.autoAdvanceTask
-        : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
+      typeof src.autoAdvanceTask === 'boolean' ? src.autoAdvanceTask : DEFAULT_POLICY_CONFIG.autoAdvanceTask,
     autoClickContinue:
       typeof src.autoClickContinue === 'boolean'
         ? src.autoClickContinue
@@ -102,17 +91,10 @@ export function normalizePolicyConfig(raw = {}) {
         ? src.allowQuickYesChips
         : DEFAULT_POLICY_CONFIG.allowQuickYesChips,
     showInPageHud:
-      typeof src.showInPageHud === 'boolean'
-        ? src.showInPageHud
-        : DEFAULT_POLICY_CONFIG.showInPageHud,
+      typeof src.showInPageHud === 'boolean' ? src.showInPageHud : DEFAULT_POLICY_CONFIG.showInPageHud,
     clickDelayMs: clampInt(src.clickDelayMs, 0, 5000, DEFAULT_POLICY_CONFIG.clickDelayMs),
     settleWindowMs: clampInt(src.settleWindowMs, 300, 30_000, DEFAULT_POLICY_CONFIG.settleWindowMs),
-    elementCooldownMs: clampInt(
-      src.elementCooldownMs,
-      500,
-      60_000,
-      DEFAULT_POLICY_CONFIG.elementCooldownMs,
-    ),
+    elementCooldownMs: clampInt(src.elementCooldownMs, 500, 60_000, DEFAULT_POLICY_CONFIG.elementCooldownMs),
     maxConsecutiveContinues: clampInt(
       src.maxConsecutiveContinues,
       1,
@@ -125,9 +107,7 @@ export function normalizePolicyConfig(raw = {}) {
 
 export function normalizeTabOverride(enabledOrNull, globalEnabled = true) {
   const normalized = typeof enabledOrNull === 'boolean' ? enabledOrNull : null;
-  if (normalized === true && globalEnabled === true) {
-    return null;
-  }
+  if (normalized === true && globalEnabled === true) return null;
   return normalized;
 }
 
@@ -143,6 +123,17 @@ export function generateRuntimeId(prefix = 'gwap') {
 export function computeEffectiveEnabled(globalEnabled, tabEnabledOverride) {
   if (globalEnabled === false) return false;
   return tabEnabledOverride !== false;
+}
+
+export function extractGeminiPathname(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== 'gemini.google.com') return '';
+    return parsed.pathname || '/';
+  } catch {
+    return '';
+  }
 }
 
 export function createTabSessionState(pathname = '/app', nowMs = Date.now(), initial = {}) {
@@ -163,19 +154,15 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now(), ini
     tabEnabledOverride,
     initialHistoricalNodes: new WeakSet(),
     clickedCooldownMap: new WeakMap(),
-    observedShadowRoots: new WeakSet(),
     lastDomMutationAt: nowMs,
     isStreamingActive: false,
     consecutiveContinues: 0,
     approvedCount,
-    subframeApprovedCount: 0,
     lastActionLabel: '',
     lastResponseFingerprint: '',
     recentResponseFingerprints: [],
     lastResponseLength: 0,
     breakerState: BREAKER_STATES.CLOSED,
     breakerReason: '',
-    subframeBreakerState: BREAKER_STATES.CLOSED,
-    subframeBreakerReason: '',
   };
 }

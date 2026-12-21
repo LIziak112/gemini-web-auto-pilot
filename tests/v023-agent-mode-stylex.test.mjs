@@ -314,10 +314,9 @@ test('v0.2.3 [Repro-4]: React late <span>允许</span> insertion or characterDat
   engine.stop();
 });
 
-test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate HUD or clobber top-frame TabRegistry port, and aggregates approvedCount to top-frame HUD', async () => {
-  // 1. Subframe bootContentScript skips HUD mount when win !== win.top
+test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate HUD or clobber top-frame port, and relays SUBFRAME_EVENT delta to top frame', async () => {
   const { doc: subDoc, win: subWin } = createMockDocument('/agent/iframe-inner', false);
-  subWin.top = {}; // simulate child iframe (win !== win.top)
+  subWin.top = {};
   subDoc.addEventListener = () => {};
   subDoc.removeEventListener = () => {};
   subWin.addEventListener = () => {};
@@ -327,7 +326,6 @@ test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate H
     window: subWin,
     document: subDoc,
     location: subWin.location,
-    navigator: {},
     chrome: {
       runtime: {
         id: 'ext-v023',
@@ -343,17 +341,11 @@ test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate H
     },
   });
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal(
-    subDoc.body.childNodes.some((n) => n.id === 'gwap-hud-host'),
-    false,
-    'Child iframe must NOT mount a duplicate #gwap-hud-host floating pill',
-  );
+  assert.equal(subDoc.body.childNodes.some((n) => n.id === 'gwap-hud-host'), false);
   subBoot.teardown();
 
-  // 2. Service Worker preserves top-frame port/URL/title when subframe (frameId: 12) connects and aggregates approvedCount
   const connectListeners = new Set();
   const topPosted = [];
-  const subPosted = [];
   const sw = initBackgroundServiceWorker({
     chromeApi: {
       runtime: {
@@ -379,7 +371,7 @@ test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate H
   const subPort = {
     name: PORT_NAME_KEEPALIVE,
     sender: { frameId: 12, tab: { id: 77, url: 'https://gemini.google.com/agent/frame-inner', title: 'Iframe' } },
-    postMessage: (m) => subPosted.push(m),
+    postMessage: () => {},
     onMessage: { addListener: (fn) => subMsgListeners.add(fn) },
     onDisconnect: { addListener() {} },
   };
@@ -388,30 +380,22 @@ test('v0.2.3 [Repro-5]: Subframe (iframe frameId > 0) does not mount duplicate H
   for (const fn of topMsgListeners) {
     fn({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'top-sess', routePath: '/app/main-chat', approvedCount: 1 } });
   }
-
   for (const fn of connectListeners) fn(subPort);
-  for (const fn of subMsgListeners) {
-    fn({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sub-sess', routePath: '/agent/frame-inner', approvedCount: 0 } });
-  }
 
-  const snapAfterSubConnect = sw.registry.get(77);
-  assert.equal(snapAfterSubConnect.port, topPort, 'Subframe port must NOT overwrite top-frame port');
-  assert.equal(snapAfterSubConnect.url, 'https://gemini.google.com/app/main-chat', 'Subframe must NOT clobber top-frame URL');
-  assert.equal(snapAfterSubConnect.approvedCount, 1, 'Subframe initial 0 count must NOT zero out top-frame approvedCount');
+  const entry = sw.tabs.get(77);
+  assert.equal(entry.port, topPort, 'Subframe port must NOT overwrite top-frame port');
+  assert.equal(entry.url, 'https://gemini.google.com/app/main-chat');
+  assert.equal(entry.approvedCount, 1);
 
-  // Now subframe approves 1 confirmation card inside the Agent iframe!
   for (const fn of subMsgListeners) {
-    fn({ type: MSG_TYPES.TAB_TELEMETRY, payload: { sessionId: 'sub-sess', approvedCount: 1 } });
+    fn({ type: MSG_TYPES.SUBFRAME_EVENT, approvedDelta: 1, label: '允许' });
   }
-  assert.equal(sw.registry.get(77).approvedCount, 2, 'Total tab approvedCount must sum top-frame (1) + subframe (1) = 2');
   assert.ok(
-    topPosted.some((m) => m.type === MSG_TYPES.SYNC_APPROVED_COUNT && m.approvedCount === 2),
-    'Service Worker must notify top-frame port of aggregated approvedCount so HUD updates immediately',
+    topPosted.some((m) => m.type === MSG_TYPES.SUBFRAME_EVENT && m.approvedDelta === 1),
+    'Service Worker relays stateless SUBFRAME_EVENT delta to top-frame port',
   );
-
   sw.dispose();
 });
-
 
 test('v0.2.3 [Interrogate-1]: isEligibleChatRoute blocks query/hash-suffixed disallowed routes and protocol-relative // paths', () => {
   assert.equal(isEligibleChatRoute('/settings?tab=privacy'), false);
@@ -436,70 +420,7 @@ test('v0.2.3 [Interrogate-2]: hasEditableTextInputsDeep blocks contenteditable="
   assert.equal(actions.length, 0, 'Card containing contenteditable="plaintext-only" must never be auto-clicked');
 });
 
-test('v0.2.3 [Interrogate-3]: Subframe 240s port rotation is idempotent by sessionId (zero double-counting), and top-frame reload/route-change clears stale subframe counts', async () => {
-  const connectListeners = new Set();
-  const topPosted = [];
-  const sw = initBackgroundServiceWorker({
-    chromeApi: {
-      runtime: {
-        onConnect: { addListener: (fn) => connectListeners.add(fn), removeListener: (fn) => connectListeners.delete(fn) },
-        onMessage: { addListener() {}, removeListener() {} },
-      },
-      tabs: { onRemoved: { addListener() {}, removeListener() {} }, update: async () => ({}) },
-      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-      alarms: { create() {}, onAlarm: { addListener() {}, removeListener() {} } },
-    },
-  });
-  await sw.ready;
-
-  const makePort = (frameId, url) => {
-    const msgListeners = new Set();
-    const discListeners = new Set();
-    const posted = [];
-    return {
-      name: PORT_NAME_KEEPALIVE,
-      sender: { frameId, tab: { id: 88, url, title: 'Tab 88' } },
-      posted,
-      postMessage: (m) => {
-        posted.push(m);
-        if (frameId === 0) topPosted.push(m);
-      },
-      onMessage: { addListener: (fn) => msgListeners.add(fn) },
-      onDisconnect: { addListener: (fn) => discListeners.add(fn) },
-      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
-      emitDisc: () => { for (const fn of discListeners) fn(); },
-    };
-  };
-
-  const top1 = makePort(0, 'https://gemini.google.com/agent/1');
-  for (const fn of connectListeners) fn(top1);
-  top1.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'top-1', routePath: '/agent/1', approvedCount: 0 } });
-
-  // Subframe connects, approves 1 card, then rotates port twice with the SAME sessionId
-  const sub1 = makePort(5, 'https://gemini.google.com/agent/frame');
-  for (const fn of connectListeners) fn(sub1);
-  sub1.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sf-same', routePath: '/agent/frame', approvedCount: 1 } });
-  assert.equal(sw.registry.get(88).approvedCount, 1);
-
-  sub1.emitDisc();
-  const sub2 = makePort(5, 'https://gemini.google.com/agent/frame');
-  for (const fn of connectListeners) fn(sub2);
-  sub2.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sf-same', routePath: '/agent/frame', approvedCount: 1 } });
-  assert.equal(sw.registry.get(88).approvedCount, 1, 'Port rotation with same subframe sessionId must stay 1 (not 2)');
-
-  sub2.emitDisc();
-  // Now top frame reloads to a new document (top-2 on /agent/2) -> stale subframe count must reset to 0
-  top1.emitDisc();
-  const top2 = makePort(0, 'https://gemini.google.com/agent/2');
-  for (const fn of connectListeners) fn(top2);
-  top2.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'top-2', routePath: '/agent/2', approvedCount: 0 } });
-  assert.equal(sw.registry.get(88).approvedCount, 0, 'Top-frame reload with new sessionId must reset stale subframe count to 0');
-  assert.equal(sw.registry.get(88).subframeApprovedCount, 0);
-
-  sw.dispose();
-});
-
-test('v0.2.3 [Interrogate-4]: Top-frame HUD pause and SPA navigation to /settings propagate SET_TAB_OVERRIDE(false) to subframes, and multiple subframes do not collide on SCHEDULE_TICK timers', async () => {
+test('v0.2.3 [Interrogate-3..5]: Subframe 240s port rotation never double-counts deltas, top-frame pause & /settings gate subframes, and subframe breaker trip propagates to top-frame engine', async () => {
   const clock = createVirtualClock(10_000);
   const connectListeners = new Set();
   const sw = initBackgroundServiceWorker({
@@ -516,120 +437,91 @@ test('v0.2.3 [Interrogate-4]: Top-frame HUD pause and SPA navigation to /setting
   });
   await sw.ready;
 
-  const makePort = (frameId) => {
-    const msgListeners = new Set();
-    const posted = [];
-    return {
-      name: PORT_NAME_KEEPALIVE,
-      sender: { frameId, tab: { id: 99, url: 'https://gemini.google.com/agent/run', title: 'Agent' } },
-      posted,
-      postMessage: (m) => posted.push(m),
-      onMessage: { addListener: (fn) => msgListeners.add(fn) },
-      onDisconnect: { addListener() {} },
-      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
-    };
-  };
-
-  const top = makePort(0);
-  const subA = makePort(10);
-  const subB = makePort(11);
-  for (const p of [top, subA, subB]) {
-    for (const fn of connectListeners) fn(p);
-  }
-  top.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 't-99', routePath: '/agent/run', approvedCount: 0 } });
-  subA.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sa-99', routePath: '/agent/f1', approvedCount: 0 } });
-  subB.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 'sb-99', routePath: '/agent/f2', approvedCount: 0 } });
-
-  // Both subframes schedule animation_settle simultaneously -> neither must overwrite the other!
-  subA.emitMsg({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 150, reason: 'animation_settle' });
-  subB.emitMsg({ type: MSG_TYPES.SCHEDULE_TICK, delayMs: 150, reason: 'animation_settle' });
-  clock.advanceBy(200);
-  assert.equal(subA.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).length, 1, 'subA must receive WAKE_TICK');
-  assert.equal(subB.posted.filter((m) => m.type === MSG_TYPES.WAKE_TICK).length, 1, 'subB must receive WAKE_TICK');
-
-  // Top-frame HUD pause (TAB_TELEMETRY with tabEnabledOverride: false) propagates to both subframes
-  subA.posted.length = 0;
-  top.emitMsg({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 't-99', routePath: '/agent/run', tabEnabledOverride: false, approvedCount: 0 },
-  });
-  assert.ok(
-    subA.posted.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
-    'Top-frame HUD pause must send SET_TAB_OVERRIDE(false) to subframes',
-  );
-
-  // Resume top frame, then SPA-navigate top frame to /settings -> subframes must be paused!
-  top.emitMsg({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 't-99', routePath: '/agent/run', tabEnabledOverride: null, approvedCount: 0 },
-  });
-  subA.posted.length = 0;
-  top.emitMsg({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 't-99', routePath: '/settings', tabEnabledOverride: null, approvedCount: 0 },
-  });
-  assert.ok(
-    subA.posted.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
-    'Top-frame SPA navigation to /settings must pause subframes',
-  );
-
-  sw.dispose();
-});
-
-test('v0.2.3 [Interrogate-5]: Subframe circuit-breaker trip propagates to top frame and survives routine top-frame CLOSED telemetry until explicit reset', async () => {
-  const connectListeners = new Set();
-  const sw = initBackgroundServiceWorker({
-    chromeApi: {
-      runtime: {
-        onConnect: { addListener: (fn) => connectListeners.add(fn), removeListener: (fn) => connectListeners.delete(fn) },
-        onMessage: { addListener() {}, removeListener() {} },
+  const makeDuplexChrome = (frameId, url) => ({
+    runtime: {
+      id: 'ext-sf',
+      connect: ({ name }) => {
+        const toClient = new Set();
+        const toSw = new Set();
+        const discSw = new Set();
+        const swSide = {
+          name,
+          sender: { frameId, tab: { id: 88, url, title: 'Tab 88' } },
+          postMessage: (m) => { for (const fn of toClient) fn(m); },
+          onMessage: { addListener: (fn) => toSw.add(fn) },
+          onDisconnect: { addListener: (fn) => discSw.add(fn) },
+        };
+        const clientSide = {
+          name,
+          postMessage: (m) => { for (const fn of toSw) fn(m); },
+          disconnect: () => { for (const fn of discSw) fn(); },
+          onMessage: { addListener: (fn) => toClient.add(fn) },
+          onDisconnect: { addListener() {} },
+        };
+        for (const fn of connectListeners) fn(swSide);
+        return clientSide;
       },
-      tabs: { onRemoved: { addListener() {}, removeListener() {} }, update: async () => ({}) },
-      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-      alarms: { create() {}, onAlarm: { addListener() {}, removeListener() {} } },
     },
   });
-  await sw.ready;
 
-  const makePort = (frameId) => {
-    const msgListeners = new Set();
-    const posted = [];
-    return {
-      name: PORT_NAME_KEEPALIVE,
-      sender: { frameId, tab: { id: 105, url: 'https://gemini.google.com/agent/q', title: 'Quota' } },
-      posted,
-      postMessage: (m) => posted.push(m),
-      onMessage: { addListener: (fn) => msgListeners.add(fn) },
-      onDisconnect: { addListener() {} },
-      emitMsg: (m) => { for (const fn of msgListeners) fn(m); },
-    };
-  };
-
-  const top = makePort(0);
-  const sub = makePort(7);
-  for (const p of [top, sub]) {
-    for (const fn of connectListeners) fn(p);
-  }
-  top.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 't-105', routePath: '/agent/q', breakerState: 'CLOSED' } });
-  sub.emitMsg({ type: MSG_TYPES.TAB_READY, payload: { sessionId: 's-105', routePath: '/agent/sub', breakerState: 'CLOSED' } });
-
-  // Subframe trips TRIPPED_QUOTA
-  sub.emitMsg({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 's-105', breakerState: 'TRIPPED_QUOTA', breakerReason: 'quota exceeded' },
+  const topDom = createMockDocument('/agent/run', true);
+  const subDom = createMockDocument('/agent/sub', true);
+  const topEngine = createContentAutoPilot({
+    document: topDom.doc,
+    window: topDom.win,
+    chrome: makeDuplexChrome(0, 'https://gemini.google.com/agent/run'),
+    location: topDom.win.location,
+    timerApi: clock.createUnthrottledTimerApi('top'),
+    isTopFrame: true,
   });
-  assert.equal(sw.registry.get(105).breakerState, 'TRIPPED_QUOTA');
-  assert.ok(
-    top.posted.some((m) => m.type === MSG_TYPES.SYNC_APPROVED_COUNT && m.subframeBreakerState === 'TRIPPED_QUOTA'),
-    'Top frame must be notified when a subframe trips a circuit breaker',
-  );
-
-  // Routine top-frame telemetry with localBreakerState: CLOSED must NOT overwrite active subframe trip
-  top.emitMsg({
-    type: MSG_TYPES.TAB_TELEMETRY,
-    payload: { sessionId: 't-105', localBreakerState: 'CLOSED', breakerState: 'TRIPPED_QUOTA' },
+  const subEngine = createContentAutoPilot({
+    document: subDom.doc,
+    window: subDom.win,
+    chrome: makeDuplexChrome(5, 'https://gemini.google.com/agent/sub'),
+    location: subDom.win.location,
+    timerApi: clock.createUnthrottledTimerApi('sub'),
+    isTopFrame: false,
   });
-  assert.equal(sw.registry.get(105).breakerState, 'TRIPPED_QUOTA');
+  topEngine.start();
+  subEngine.start();
 
+  // Subframe clicks 1 card -> top-frame count becomes 1; rotating subframe port at +250s keeps count === 1!
+  const card = subDom.doc.createElement('section', { 'data-test-id': 'confirmation-action-card' });
+  const btn = subDom.doc.createElement('button');
+  btn.textContent = '允许';
+  btn.addEventListener('click', () => card.remove());
+  card.appendChild(btn);
+  subDom.main.appendChild(card);
+  subEngine.scanNow();
+  assert.equal(topEngine.getStateSnapshot().approvedCount, 1);
+  assert.equal(sw.tabs.get(88).approvedCount, 1);
+
+  clock.advanceBy(250_000); // triggers 240s port rotation + steady WAKE_TICKs
+  assert.equal(topEngine.getStateSnapshot().approvedCount, 1, '240s subframe port rotation never double-counts');
+
+  // Top-frame SPA navigation to /settings pauses subframe via SET_TAB_OVERRIDE(false)
+  topDom.win.location.pathname = '/settings';
+  topEngine.notifyRouteChanged('/settings');
+  assert.equal(subEngine.getStateSnapshot().effectiveEnabled, false, 'Top-frame /settings gates subframe');
+
+  // Back to /agent/run; subframe trips quota -> propagates TRIPPED_QUOTA to top-frame engine & SW!
+  topDom.win.location.pathname = '/agent/run';
+  topEngine.notifyRouteChanged('/agent/run');
+  card.remove();
+  const alertEl = subDom.doc.createElement('div', { role: 'alert' });
+  alertEl.textContent = 'You have reached your usage limit';
+  const contCard = subDom.doc.createElement('section', { 'data-test-id': 'confirmation-action-card' });
+  const contBtn = subDom.doc.createElement('button');
+  contBtn.textContent = 'Continue';
+  contCard.appendChild(contBtn);
+  subDom.main.appendChild(alertEl);
+  subDom.main.appendChild(contCard);
+  subEngine.scanNow();
+
+  assert.equal(topEngine.getStateSnapshot().breakerState, 'TRIPPED_QUOTA');
+  assert.equal(sw.tabs.get(88).breakerState, 'TRIPPED_QUOTA');
+
+  topEngine.stop();
+  subEngine.stop();
   sw.dispose();
 });

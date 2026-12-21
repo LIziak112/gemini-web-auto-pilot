@@ -507,7 +507,6 @@ test('v0.2.2 [Interrogate-4]: Detached attachShadow emits zero spurious signals,
       const unrelatedIcon = doc.createElement(`lazy-icon-${i}`);
       main.appendChild(unrelatedIcon);
       unrelatedIcon.attachShadow({ mode: 'open' });
-      engine.notifyShadowRootAttached();
     }
 
     assert.equal(

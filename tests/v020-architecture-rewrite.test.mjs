@@ -304,8 +304,8 @@ test('v0.2.0 [Arch-4]: Resuming a single tab while globalEnabled is OFF isolates
   });
 
   assert.equal(localStore[STORAGE_KEY_POLICY].globalEnabled, true);
-  assert.equal(sw.registry.get(101).tabEnabledOverride, null, 'Target Tab 101 is resumed');
-  assert.equal(sw.registry.get(102).tabEnabledOverride, false, 'Sibling Tab 102 MUST stay paused');
+  assert.equal(sw.tabs.get(101).tabEnabledOverride, null, 'Target Tab 101 is resumed');
+  assert.equal(sw.tabs.get(102).tabEnabledOverride, false, 'Sibling Tab 102 MUST stay paused');
   assert.ok(
     posted102.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
     'Sibling Tab 102 must receive explicit pause command',

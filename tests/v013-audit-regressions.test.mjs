@@ -7,7 +7,6 @@ import {
   DEFAULT_POLICY_CONFIG,
   MSG_TYPES,
   PORT_NAME_KEEPALIVE,
-  SESSION_KEY_TABS,
   STORAGE_KEY_POLICY,
   createTabSessionState,
 } from '../src/shared/contracts.mjs';
@@ -386,148 +385,6 @@ test('v0.1.3 [P0-5]: Typographic curly quotes, Traditional Chinese destructive m
   }
 });
 
-test('v0.1.3 [P1-1 & P2-2]: SW cold-boot awaits hydration, prunes closed ghost tabs, delivers offline commands via sendMessage/pendingSync, and scales 3-tier adaptive polling', async () => {
-  let nowMs = 1_000_000;
-  const sessionStore = {
-    [SESSION_KEY_TABS]: [
-      { tabId: 701, title: 'Alive Tab', approvedCount: 5, breakerState: BREAKER_STATES.TRIPPED_CAP, breakerReason: 'cap' },
-      { tabId: 799, title: 'Closed Ghost Tab', approvedCount: 2, breakerState: BREAKER_STATES.CLOSED },
-    ],
-  };
-  const localStore = {
-    [STORAGE_KEY_POLICY]: { globalEnabled: true, approvalTier: 'always' },
-  };
-  const directTabMessages = [];
-  const tabUpdates = [];
-
-  let activeIntervalFn = null;
-  let activeIntervalDelay = 0;
-  const timerApi = {
-    now: () => nowMs,
-    setTimeout: (fn, ms) => setTimeout(fn, ms),
-    clearTimeout: (id) => clearTimeout(id),
-    setInterval: (fn, ms) => {
-      activeIntervalFn = fn;
-      activeIntervalDelay = ms;
-      return 99;
-    },
-    clearInterval: () => {
-      activeIntervalFn = null;
-      activeIntervalDelay = 0;
-    },
-  };
-
-  const listeners = {
-    onConnect: null,
-    onMessage: null,
-    onStorageChanged: null,
-  };
-
-  const chromeApi = {
-    runtime: {
-      onInstalled: { addListener: () => {}, removeListener: () => {} },
-      onConnect: { addListener: (fn) => { listeners.onConnect = fn; }, removeListener: () => {} },
-      onMessage: { addListener: (fn) => { listeners.onMessage = fn; }, removeListener: () => {} },
-    },
-    tabs: {
-      onRemoved: { addListener: () => {}, removeListener: () => {} },
-      query: async () => {
-        await new Promise((r) => setTimeout(r, 15));
-        return [{ id: 701, url: 'https://gemini.google.com/app/alive' }];
-      },
-      sendMessage: async (tabId, payload) => {
-        directTabMessages.push({ tabId, payload });
-      },
-      update: async (tabId, props) => {
-        tabUpdates.push({ tabId, props });
-      },
-    },
-    storage: {
-      onChanged: { addListener: (fn) => { listeners.onStorageChanged = fn; }, removeListener: () => {} },
-      local: {
-        get: async () => {
-          await new Promise((r) => setTimeout(r, 15));
-          return { ...localStore };
-        },
-      },
-      session: {
-        get: async () => {
-          await new Promise((r) => setTimeout(r, 15));
-          return { ...sessionStore };
-        },
-        set: async (obj) => Object.assign(sessionStore, obj),
-      },
-    },
-    alarms: {
-      onAlarm: { addListener: () => {}, removeListener: () => {} },
-      create: async () => {},
-    },
-    action: {
-      setBadgeText: async () => {},
-      setBadgeBackgroundColor: async () => {},
-    },
-  };
-
-  const sw = initBackgroundServiceWorker({ chromeApi, timerApi, nowFn: () => nowMs });
-
-  // Immediately query BEFORE sw.ready resolves (simulates Popup waking sleeping MV3 SW!)
-  const coldBootQuery = await new Promise((resolve) => {
-    const isAsync = listeners.onMessage({ type: MSG_TYPES.QUERY_ALL_TABS }, {}, resolve);
-    assert.equal(isAsync, true, 'Cold-boot QUERY_ALL_TABS must return true to keep sendResponse channel open');
-  });
-  assert.equal(coldBootQuery.ok, true);
-  assert.deepEqual(
-    coldBootQuery.tabs.map((t) => t.tabId),
-    [701],
-    'Hydrated live tab 701 must be returned while closed ghost tab 799 is pruned',
-  );
-
-  // Send offline SET_TAB_OVERRIDE while port is still null -> falls back to chrome.tabs.sendMessage!
-  const offlinePause = await new Promise((resolve) => {
-    listeners.onMessage({ type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 701, enabled: false }, {}, resolve);
-  });
-  assert.equal(offlinePause.ok, true);
-  assert.equal(directTabMessages.length, 1);
-  assert.deepEqual(directTabMessages[0], {
-    tabId: 701,
-    payload: { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: false },
-  });
-
-  // Reset breaker and resume tab 701, then connect Port -> verify 3-tier adaptive polling: 1500ms -> 10000ms -> 0ms (sleep)
-  await new Promise((resolve) => {
-    listeners.onMessage({ type: MSG_TYPES.RESET_TAB_BREAKER, tabId: 701 }, {}, resolve);
-  });
-  await new Promise((resolve) => {
-    listeners.onMessage({ type: MSG_TYPES.SET_TAB_OVERRIDE, tabId: 701, enabled: true }, {}, resolve);
-  });
-
-  const posted = [];
-  const port701 = {
-    name: PORT_NAME_KEEPALIVE,
-    sender: { tab: { id: 701, url: 'https://gemini.google.com/app/alive', title: 'Alive Tab' } },
-    postMessage: (m) => posted.push(m),
-    onMessage: { addListener: () => {} },
-    onDisconnect: { addListener: () => {} },
-  };
-  listeners.onConnect(port701);
-  assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
-  assert.equal(activeIntervalDelay, 1500);
-
-  // First-principles background liveness: active hidden/unknown tab maintains steady 1500ms pulse past 5+ minutes
-  nowMs += 320_000;
-  activeIntervalFn?.();
-  assert.equal(sw.getPollIntervalMs(), SW_ACTIVE_POLL_INTERVAL_MS);
-
-  // Global disable restores autoDiscardable: true on tab 701
-  listeners.onStorageChanged({ [STORAGE_KEY_POLICY]: { newValue: { globalEnabled: false } } }, 'local');
-  assert.ok(
-    tabUpdates.some((u) => u.tabId === 701 && u.props.autoDiscardable === true),
-    'Disabling auto-pilot must restore autoDiscardable: true for Chrome Memory Saver',
-  );
-
-  sw.dispose();
-});
-
 test('v0.1.3 [P1-2, P1-4, P1-5, P1-6, P1-7, P1-8]: Shared observer, excluded typing immunity, global kill-switch, <user-query> prompt reset, A->B->A->B loop breaker, 180ms pre-click abort, and mixed Shadow label', () => {
   // P1-8: Mixed Light DOM + sibling Shadow DOM label extraction
   const { doc } = createMockDocument('/app/p1-8', false);
@@ -788,17 +645,13 @@ test('v0.1.3 [P2-1 & P2-3]: Bundler rejects non-relative/aliased imports without
 
   const savedPolicies = [];
   const popupChrome = {
-    runtime: {
-      id: 'ext-id',
-      sendMessage: async (msg) => {
-        if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-          return {
-            ok: true,
-            tabs: [{ tabId: 42, title: 'Deep Research Architecture Audit', approvedCount: 3, breakerState: BREAKER_STATES.CLOSED }],
-          };
-        }
-        return { ok: true };
-      },
+    runtime: { id: 'ext-id' },
+    tabs: {
+      query: async () => [{ id: 42, url: 'https://gemini.google.com/app/42', title: 'Deep Research Architecture Audit' }],
+      sendMessage: async () => ({
+        ok: true,
+        telemetry: { approvedCount: 3, breakerState: BREAKER_STATES.CLOSED, title: 'Deep Research Architecture Audit' },
+      }),
     },
     storage: {
       local: {
@@ -901,78 +754,37 @@ test('v0.1.3 [@pstack interrogate 5 findings]: >2000-char growing responses neve
   assert.equal(r3.decision, 'EXECUTE_NOW', 'Actively growing >2000-char response must never false-trip stagnation');
   assert.equal(ts.breakerState, BREAKER_STATES.CLOSED);
 
-  // 2. Cold-boot onConnect BEFORE storage.session hydration merges persisted pause override & approvedCount,
-  //    AND transient port disconnect preserves tab state instead of deleting the entry!
-  const sessionStore = {
-    [SESSION_KEY_TABS]: [
-      {
-        tabId: 909,
-        title: 'Paused Long Task',
-        approvedCount: 8,
-        tabEnabledOverride: false,
-        breakerState: BREAKER_STATES.TRIPPED_QUOTA,
-        breakerReason: 'quota exceeded',
-      },
-    ],
-  };
+  // 2. Transient Port disconnect marks entry.port = null without wiping tab entry before tabs.onRemoved
   let onConnectFn = null;
-  const chromeMock = {
-    runtime: {
-      onInstalled: { addListener: () => {}, removeListener: () => {} },
-      onConnect: { addListener: (fn) => { onConnectFn = fn; }, removeListener: () => {} },
-      onMessage: { addListener: () => {}, removeListener: () => {} },
-    },
-    tabs: {
-      onRemoved: { addListener: () => {}, removeListener: () => {} },
-      query: async () => [{ id: 909, url: 'https://gemini.google.com/app/909' }],
-      update: async () => {},
-    },
-    storage: {
-      onChanged: { addListener: () => {}, removeListener: () => {} },
-      local: { get: async () => ({}) },
-      session: {
-        get: async () => {
-          await new Promise((r) => setTimeout(r, 25));
-          return { ...sessionStore };
-        },
-        set: async (obj) => Object.assign(sessionStore, obj),
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onInstalled: { addListener: () => {}, removeListener: () => {} },
+        onConnect: { addListener: (fn) => { onConnectFn = fn; }, removeListener: () => {} },
+        onMessage: { addListener: () => {}, removeListener: () => {} },
       },
+      tabs: { onRemoved: { addListener: () => {}, removeListener: () => {} }, query: async () => [], update: async () => {} },
+      storage: { onChanged: { addListener: () => {}, removeListener: () => {} }, local: { get: async () => ({}) } },
+      alarms: { onAlarm: { addListener: () => {}, removeListener: () => {} }, create: async () => {} },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     },
-    alarms: { onAlarm: { addListener: () => {}, removeListener: () => {} }, create: async () => {} },
-    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
-  };
-
-  const sw = initBackgroundServiceWorker({ chromeApi: chromeMock });
-  const portPosted = [];
+  });
+  await sw.ready;
   let portDisconnectFn = null;
-  const earlyPort = {
+  let portMsgFn = null;
+  const livePort = {
     name: PORT_NAME_KEEPALIVE,
-    sender: { tab: { id: 909, url: 'https://gemini.google.com/app/909', title: 'Paused Long Task' } },
-    postMessage: (m) => portPosted.push(m),
-    onMessage: { addListener: () => {} },
+    sender: { tab: { id: 909, url: 'https://gemini.google.com/app/909', title: 'Paused Long Task' }, frameId: 0 },
+    postMessage: () => {},
+    onMessage: { addListener: (fn) => { portMsgFn = fn; } },
     onDisconnect: { addListener: (fn) => { portDisconnectFn = fn; } },
   };
-
-  // Connect port BEFORE 25ms storage.session hydration finishes
-  onConnectFn(earlyPort);
-  await sw.ready;
-  await new Promise((r) => setTimeout(r, 10));
-
-  const hydratedEntry = sw.registry.get(909);
-  assert.equal(hydratedEntry.tabEnabledOverride, false, 'Cold-boot early port must merge persisted pause override');
-  assert.equal(hydratedEntry.approvedCount, 8);
-  assert.equal(hydratedEntry.breakerState, BREAKER_STATES.TRIPPED_QUOTA);
-  assert.ok(
-    portPosted.some((m) => m.type === MSG_TYPES.SET_TAB_OVERRIDE && m.enabled === false),
-    'Merged pause override must be pushed down to the early-connected Port',
-  );
-
-  // Transient Port disconnect marks entry.port = null without wiping tab state
+  onConnectFn(livePort);
+  portMsgFn({ type: MSG_TYPES.TAB_READY, payload: { approvedCount: 8, tabEnabledOverride: false, breakerState: BREAKER_STATES.TRIPPED_QUOTA } });
   portDisconnectFn();
-  const afterDisc = sw.registry.get(909);
+  const afterDisc = sw.tabs.get(909);
   assert.ok(afterDisc, 'Transient port disconnect must NOT delete tab entry before tabs.onRemoved');
   assert.equal(afterDisc.port, null);
-  assert.equal(afterDisc.tabEnabledOverride, false);
   assert.equal(afterDisc.approvedCount, 8);
   sw.dispose();
 

@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import {
   MSG_TYPES,
   PORT_NAME_KEEPALIVE,
-  SESSION_KEY_TABS,
   SW_HEARTBEAT_PERIOD_MINUTES,
 } from '../src/shared/contracts.mjs';
 import { initBackgroundServiceWorker } from '../src/background/service-worker.mjs';
@@ -175,29 +174,15 @@ test('Official Chrome Skill Rule #7 & Install Injection: storage.session survive
     type: MSG_TYPES.TAB_TELEMETRY,
     payload: { approvedCount: 6, breakerState: 'CLOSED', breakerReason: '' },
   });
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(sessionStore[SESSION_KEY_TABS]?.[0]?.approvedCount, 6);
+  assert.equal(sw1.tabs.get(401)?.approvedCount, 6);
 
-  // 3. Terminate SW #1 (ephemeral ~30s timeout) and cold-boot SW #2 with same storage.session
+  // 3. Terminate SW #1 (ephemeral ~30s timeout) and cold-boot SW #2 -> reconciles open Gemini tabs via tabs.query
   sw1.dispose();
   const chrome2 = makeChromeMock();
   const sw2 = initBackgroundServiceWorker({ chromeApi: chrome2 });
   await sw2.ready;
-
-  let queryResp = null;
-  chrome2.runtime.onMessage.emit(
-    { type: MSG_TYPES.QUERY_ALL_TABS },
-    {},
-    (res) => {
-      queryResp = res;
-    },
-  );
-  assert.equal(queryResp?.ok, true);
-  assert.equal(queryResp?.tabs?.length, 2);
-  assert.equal(queryResp?.tabs?.[0]?.tabId, 401);
-  assert.equal(queryResp?.tabs?.[0]?.approvedCount, 6);
-  assert.equal(queryResp?.tabs?.[1]?.tabId, 402);
-  assert.equal(queryResp?.tabs?.[1]?.approvedCount, 0);
+  assert.equal(sw2.tabs.size, 2);
+  assert.ok(sw2.tabs.has(401) && sw2.tabs.has(402));
   sw2.dispose();
 
   // 4. Verify bootContentScript idempotency guard (__GWAP_BOOTED__) on double injection

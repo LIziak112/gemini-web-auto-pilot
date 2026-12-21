@@ -1,35 +1,29 @@
 import { STORAGE_KEY_POLICY, normalizePolicyConfig } from './contracts.mjs';
 
 export function createTimerDriver(timerApi = globalThis) {
-  const useNativeGlobal = !timerApi || timerApi === globalThis;
-  const now =
-    typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
-  const setTimer = useNativeGlobal
+  const useNative = !timerApi || timerApi === globalThis;
+  const now = typeof timerApi?.now === 'function' ? () => timerApi.now() : () => Date.now();
+  const setTimer = useNative
     ? (fn, ms) => setTimeout(fn, ms)
     : typeof timerApi.setTimeout === 'function'
       ? (fn, ms) => timerApi.setTimeout(fn, ms)
       : (fn, ms) => setTimeout(fn, ms);
-  const clearTimer = useNativeGlobal
-    ? (id) => {
-        if (id !== null && id !== undefined) clearTimeout(id);
-      }
+  const clearTimer = useNative
+    ? (id) => { if (id !== null && id !== undefined) clearTimeout(id); }
     : (id) => {
         if (id === null || id === undefined) return;
         if (typeof timerApi.clearTimeout === 'function') timerApi.clearTimeout(id);
         else clearTimeout(id);
       };
-  const setPoll = useNativeGlobal
+  const setPoll = useNative
     ? (fn, ms) => setInterval(fn, ms)
     : typeof timerApi.setInterval === 'function'
       ? (fn, ms) => timerApi.setInterval(fn, ms)
       : null;
-  const clearPoll = useNativeGlobal
-    ? (id) => {
-        if (id !== null && id !== undefined) clearInterval(id);
-      }
+  const clearPoll = useNative
+    ? (id) => { if (id !== null && id !== undefined) clearInterval(id); }
     : (id) => {
-        if (id === null || id === undefined) return;
-        timerApi.clearInterval?.(id);
+        if (id !== null && id !== undefined) timerApi.clearInterval?.(id);
       };
 
   return { now, setTimer, clearTimer, setPoll, clearPoll };
@@ -88,10 +82,7 @@ export async function readStorageKey(storageArea, chromeApi, key) {
     } else {
       items = await storageArea.get(key);
     }
-    if (items && typeof items === 'object' && key in items) {
-      return items[key];
-    }
-    return undefined;
+    return items && typeof items === 'object' && key in items ? items[key] : undefined;
   } catch {
     return undefined;
   }
@@ -105,13 +96,8 @@ export async function readPolicyStorage(chromeApi) {
 export async function writePolicyStorage(chromeApi, policy) {
   const local = chromeApi?.storage?.local;
   if (!local || typeof local.set !== 'function') return false;
-  const normalized = normalizePolicyConfig(policy);
-  try {
-    await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalized });
-    return true;
-  } catch {
-    return false;
-  }
+  await invokeChromeMethod(local, local.set, { [STORAGE_KEY_POLICY]: normalizePolicyConfig(policy) });
+  return true;
 }
 
 function isGeminiTabCandidate(tab) {
@@ -129,9 +115,8 @@ export async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.go
   const tabsApi = chromeApi?.tabs;
   if (!tabsApi || typeof tabsApi.query !== 'function') return null;
   const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
-  if (Array.isArray(result) && result.length > 0) {
-    return result;
-  }
+  if (Array.isArray(result) && result.length > 0) return result;
+
   const allTabs = await invokeChromeMethod(tabsApi, tabsApi.query, {});
   if (Array.isArray(allTabs)) {
     const matched = allTabs.filter(isGeminiTabCandidate);
@@ -159,8 +144,7 @@ export async function sendTabRpc(chromeApi, tabId, payload, options = undefined)
       return await new Promise((resolve) => {
         fn.call(tabsApi, ...callArgs, (val) => {
           const err = chromeApi?.runtime?.lastError;
-          if (err) resolve({ ok: false, response: null });
-          else resolve({ ok: true, response: val ?? null });
+          resolve(err ? { ok: false, response: null } : { ok: true, response: val ?? null });
         });
       });
     }
@@ -171,46 +155,21 @@ export async function sendTabRpc(chromeApi, tabId, payload, options = undefined)
   }
 }
 
-async function invokeRuntimeSendMessage(chromeApi, msg) {
+export async function sendRuntimeRpc(chromeApi, msg) {
   const runtime = chromeApi?.runtime;
   const fn = runtime?.sendMessage;
   if (typeof fn !== 'function') return null;
   try {
     if (!isAsyncFunction(fn) && fn.length >= 2) {
-      const res = await new Promise((resolve) => {
+      return await new Promise((resolve) => {
         fn.call(runtime, msg, (val) => {
           const err = chromeApi?.runtime?.lastError;
-          if (err) resolve(null);
-          else resolve(val ?? null);
+          resolve(err ? null : (val ?? null));
         });
       });
-      return res;
     }
-    const res = await fn.call(runtime, msg);
-    return res ?? null;
+    return (await fn.call(runtime, msg)) ?? null;
   } catch {
     return null;
-  }
-}
-
-export async function sendRuntimeRpc(chromeApi, msg, { timeoutMs = 0, timerApi = globalThis } = {}) {
-  const rpcPromise = invokeRuntimeSendMessage(chromeApi, msg);
-  if (!(timeoutMs > 0)) {
-    return await rpcPromise;
-  }
-  const { setTimer, clearTimer } = createTimerDriver(timerApi);
-  let timerId = null;
-  try {
-    const timeoutPromise = new Promise((resolve) => {
-      timerId = setTimer(() => {
-        timerId = null;
-        resolve(null);
-      }, timeoutMs);
-    });
-    return await Promise.race([rpcPromise, timeoutPromise]);
-  } finally {
-    if (timerId !== null) {
-      clearTimer(timerId);
-    }
   }
 }

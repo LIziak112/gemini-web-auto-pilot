@@ -310,24 +310,24 @@ test('Popup: renders multi-tab monitor and dispatches SET_TAB_OVERRIDE / RESET_T
   ];
 
   const chrome = {
-    runtime: {
-      id: 'test-ext-id',
-      sendMessage(msg, cb) {
-        sentMessages.push(msg);
-        if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-          cb({ ok: true, tabs: tabsState });
-        } else if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE) {
-          const target = tabsState.find((t) => t.tabId === msg.tabId);
-          if (target) target.tabEnabledOverride = msg.enabled;
-          cb({ ok: true });
-        } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER) {
-          const target = tabsState.find((t) => t.tabId === msg.tabId);
-          if (target) {
-            target.breakerState = BREAKER_STATES.CLOSED;
-            target.breakerReason = '';
-          }
-          cb({ ok: true });
+    runtime: { id: 'test-ext-id' },
+    tabs: {
+      query: async () =>
+        tabsState.map((t) => ({
+          id: t.tabId,
+          url: `https://gemini.google.com/app/${t.tabId}`,
+          title: `Gemini ${t.tabId}`,
+        })),
+      sendMessage: async (tabId, msg) => {
+        sentMessages.push({ ...msg, tabId });
+        const target = tabsState.find((t) => t.tabId === tabId);
+        if (msg.type === MSG_TYPES.SET_TAB_OVERRIDE && target) {
+          target.tabEnabledOverride = msg.enabled;
+        } else if (msg.type === MSG_TYPES.RESET_TAB_BREAKER && target) {
+          target.breakerState = BREAKER_STATES.CLOSED;
+          target.breakerReason = '';
         }
+        return { ok: true, telemetry: target };
       },
     },
     storage: {
@@ -344,7 +344,7 @@ test('Popup: renders multi-tab monitor and dispatches SET_TAB_OVERRIDE / RESET_T
   await popup.ready;
 
   assert.equal(tabsList.children.length, 2);
-  assert.equal(sentMessages[0].type, MSG_TYPES.QUERY_ALL_TABS);
+  assert.equal(sentMessages[0].type, MSG_TYPES.PING);
 
   // First tab is running -> clicking Pause dispatches SET_TAB_OVERRIDE(101, false)
   const firstRowButtons = tabsList.children[0].querySelectorAll('.btn-sm');

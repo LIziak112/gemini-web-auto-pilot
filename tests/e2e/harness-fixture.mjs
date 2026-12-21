@@ -548,10 +548,27 @@ export function createVirtualClock(initialMs = 1_700_000_000_000) {
     pendingCount,
     clearAll,
     createUnthrottledTimerApi(owner = 'sw') {
+      const intervals = new Map();
+      let nextIntId = 900_000;
       return {
         now: () => currentMs,
         setTimeout: (fn, ms = 0) => schedule(fn, ms, owner, false, ms),
         clearTimeout: (id) => clear(id),
+        setInterval: (fn, ms = 1500) => {
+          const intId = nextIntId++;
+          const step = () => {
+            if (!intervals.has(intId)) return;
+            intervals.set(intId, schedule(step, ms, owner, false, ms));
+            fn();
+          };
+          intervals.set(intId, schedule(step, ms, owner, false, ms));
+          return intId;
+        },
+        clearInterval: (intId) => {
+          const tid = intervals.get(intId);
+          intervals.delete(intId);
+          if (tid !== undefined) clear(tid);
+        },
       };
     },
     createThrottledTabTimerApi(owner, isHiddenFn, onThrottled) {
@@ -823,7 +840,10 @@ export function createMultiTabHarness({
   }
 
   function queryAllTabs() {
-    return swChrome.runtime.sendMessage({ type: MSG_TYPES.QUERY_ALL_TABS });
+    const list = Array.from(tabs.values())
+      .sort((a, b) => a.tabId - b.tabId)
+      .map((t) => ({ tabId: t.tabId, ...t.engine.getStateSnapshot() }));
+    return { ok: true, tabs: list };
   }
 
   function resetTabBreaker(tabId) {
