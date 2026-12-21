@@ -556,3 +556,301 @@ test('v0.2.9 [Repro-5]: SW healSingleTab forces half-open port reconnect and WAK
   engine.stop();
   transport.stop();
 });
+
+test('v0.2.9 [Interrogate-1]: v2->v3 hot-reload uses disjoint virtual rAF handle range (0x60000000+) and resuming while hidden pulses stranded frames immediately', () => {
+  const listeners = new Map();
+  const timers = [];
+  const doc = {
+    hidden: true,
+    documentElement: { dataset: { gwapActive: '1' } },
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent: (evt) => {
+      for (const fn of listeners.get(evt?.type) || []) fn(evt);
+    },
+  };
+
+  // Simulate v0.2.8 already active with pending hidden callback idA = 0x40000000
+  const v2Pending = new Map();
+  let v2Next = 0x40000000;
+  const win = {
+    performance: { now: () => 500 },
+    setTimeout: (fn) => {
+      timers.push(fn);
+      return timers.length;
+    },
+    clearTimeout: () => {},
+    queueMicrotask: (fn) => queueMicrotask(fn),
+    requestAnimationFrame: (cb) => {
+      const id = v2Next++;
+      v2Pending.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      v2Pending.delete(id);
+    },
+  };
+  doc.addEventListener(RAF_WAKE_EVENT, () => {
+    for (const [id, cb] of Array.from(v2Pending.entries())) {
+      v2Pending.delete(id);
+      cb(500);
+    }
+  });
+  Object.defineProperty(win, Symbol.for('__gwap_raf_keepalive_v2__'), {
+    value: true,
+    configurable: false,
+    writable: false,
+  });
+
+  let aFired = 0;
+  let bFired = 0;
+  const idA = win.requestAnimationFrame(() => {
+    aFired += 1;
+  });
+  assert.equal(idA, 0x40000000);
+
+  // Hot-reload installs v0.2.9 (v3) while idA is still pending in v2
+  assert.equal(installMainWorldRafKeepalive(win, doc), true);
+  const idB = win.requestAnimationFrame(() => {
+    bFired += 1;
+  });
+  assert.notEqual(idB, idA, 'v3 virtual rAF handle range must be disjoint from v2 (0x40000000)');
+
+  // Cancelling pre-reload idA must cancel cbA in v2 and keep post-reload cbB intact!
+  win.cancelAnimationFrame(idA);
+  doc.dispatchEvent({ type: RAF_WAKE_EVENT });
+  assert.equal(aFired, 0, 'Cancelled pre-reload v2 callback must not fire');
+  assert.equal(bFired, 1, 'Active post-reload v3 callback must still fire');
+});
+
+test('v0.2.9 [Interrogate-2]: Backward NTP wall-clock jump never starves 20s WAKE_TICK PONG keepalive or alarm port rotation', () => {
+  let nowMs = 1_000_000;
+  const outbound = [];
+  let onPortMsg = null;
+  let connectCalls = 0;
+
+  const transport = createKeepaliveTransport({
+    chrome: {
+      runtime: {
+        id: 'ext-skew',
+        connect: () => {
+          connectCalls += 1;
+          return {
+            name: PORT_NAME_KEEPALIVE,
+            postMessage: (m) => outbound.push(m),
+            onMessage: { addListener: (fn) => { onPortMsg = fn; } },
+            onDisconnect: { addListener: () => {} },
+            disconnect: () => {},
+          };
+        },
+      },
+    },
+    now: () => nowMs,
+    setTimer: () => 1,
+    clearTimer: () => {},
+  });
+
+  transport.start();
+  assert.equal(connectCalls, 1);
+  outbound.length = 0;
+
+  // NTP steps wall clock backward by 5 minutes (1_000_000 -> 700_000)
+  nowMs = 700_000;
+  onPortMsg({ type: MSG_TYPES.WAKE_TICK, sentAt: nowMs });
+  nowMs = 720_500;
+  onPortMsg({ type: MSG_TYPES.WAKE_TICK, sentAt: nowMs });
+  assert.equal(
+    outbound.filter((m) => m.type === MSG_TYPES.PONG).length,
+    1,
+    '20s WAKE_TICK PONG keepalive must recover immediately after backward wall-clock skew',
+  );
+
+  // Alarm PING rotation after +65s post-skew with rotateIntervalMs=60_000 must rotate cleanly
+  nowMs = 765_000;
+  onPortMsg({ type: MSG_TYPES.PING, ts: nowMs, rotateIntervalMs: 60_000 });
+  assert.equal(connectCalls, 2, 'Port rotation must recover after backward wall-clock skew');
+  transport.stop();
+});
+
+test('v0.2.9 [Interrogate-3]: swInstanceId prevents redundant port churn on in-flight heal PING while healing orphaned subframes on alarm', async () => {
+  let onSwConnect = null;
+  let topMsgHandler = null;
+  let subMsgHandler = null;
+  const makeFrameEnv = (isTopFrame) => {
+    const doc = {
+      hidden: true,
+      title: 'OwnClass',
+      body: { nodeType: 1, tagName: 'MAIN', childNodes: [], getAttribute: () => null },
+      documentElement: { dataset: {} },
+      dispatchEvent: () => {},
+    };
+    const win = {
+      MutationObserver: class { observe() {} disconnect() {} },
+      Event: class { constructor(t) { this.type = t; } },
+      location: { pathname: '/app/ownclass', href: 'https://gemini.google.com/app/ownclass' },
+    };
+    doc.defaultView = win;
+    let connects = 0;
+    let lastClientDisconnect = null;
+    const engine = createContentAutoPilot({
+      document: doc,
+      window: win,
+      location: win.location,
+      isTopFrame,
+      chrome: {
+        runtime: {
+          id: 'ext-swid',
+          connect: () => {
+            connects += 1;
+            const clientListeners = [];
+            const swListeners = [];
+            let swDisc = null;
+            const clientPort = {
+              name: PORT_NAME_KEEPALIVE,
+              postMessage: (m) => { for (const fn of swListeners) fn(m); },
+              onMessage: { addListener: (fn) => clientListeners.push(fn) },
+              onDisconnect: { addListener: (fn) => { lastClientDisconnect = fn; } },
+              disconnect: () => { swDisc?.(); },
+            };
+            const swPort = {
+              name: PORT_NAME_KEEPALIVE,
+              sender: { tab: { id: 88, url: win.location.href, title: doc.title }, frameId: isTopFrame ? 0 : 1 },
+              postMessage: (m) => { for (const fn of clientListeners) fn(m); },
+              onMessage: { addListener: (fn) => swListeners.push(fn) },
+              onDisconnect: { addListener: (fn) => { swDisc = fn; } },
+            };
+            onSwConnect?.(swPort);
+            return clientPort;
+          },
+        },
+      },
+    });
+    return {
+      engine,
+      getConnects: () => connects,
+      dropSubPortInSwOnly: () => { lastClientDisconnect = lastClientDisconnect; },
+    };
+  };
+
+  let alarmListener = null;
+  let blockFirstSend = true;
+  let releaseInFlightPing = null;
+  const topEnv = makeFrameEnv(true);
+  const subEnv = makeFrameEnv(false);
+
+  // Start subframe before SW exists -> subframe holds a half-open port (connects === 1, boundSwId === '')
+  subEnv.engine.start();
+  assert.equal(subEnv.getConnects(), 1);
+  subMsgHandler = (msg) => subEnv.engine.notifyVisibilityOrResume({ expectedSwId: msg.swInstanceId });
+
+  const sw = initBackgroundServiceWorker({
+    chromeApi: {
+      runtime: {
+        onConnect: { addListener: (fn) => { onSwConnect = fn; }, removeListener: () => {} },
+        onMessage: { addListener: () => {}, removeListener: () => {} },
+      },
+      storage: {
+        local: { get: async () => ({}) },
+        onChanged: { addListener: () => {}, removeListener: () => {} },
+      },
+      tabs: {
+        query: async () => [{ id: 88, url: 'https://gemini.google.com/app/ownclass', title: 'OwnClass', status: 'complete' }],
+        sendMessage: async (_tabId, payload, opts) => {
+          if (blockFirstSend && opts?.frameId === 0) {
+            blockFirstSend = false;
+            await new Promise((r) => { releaseInFlightPing = r; });
+          }
+          if (opts?.frameId === 0) {
+            let resp = null;
+            topMsgHandler?.(payload, {}, (r) => { resp = r; });
+            return resp;
+          }
+          // Tab-wide broadcast reaches both top-frame and subframe
+          let resp = null;
+          topMsgHandler?.(payload, {}, (r) => { resp = r; });
+          subMsgHandler?.(payload);
+          return resp;
+        },
+      },
+      alarms: {
+        create: async () => {},
+        onAlarm: { addListener: (fn) => { alarmListener = fn; }, removeListener: () => {} },
+      },
+    },
+    timerApi: {
+      now: () => 20_000,
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (id) => clearTimeout(id),
+      setInterval: () => 55,
+      clearInterval: () => {},
+    },
+  });
+
+  // Wait a tick so healSingleTab(88) has launched its in-flight PING (while entry.port was null)
+  await new Promise((r) => setTimeout(r, 10));
+
+  // While PING is in flight, top-frame boots and connects directly to this SW instance!
+  topEnv.engine.start();
+  topMsgHandler = (msg, s, sr) => topEnv.engine.handleRuntimeMessage(msg, s, sr);
+  assert.equal(topEnv.getConnects(), 1, 'Top-frame connected once to current SW');
+
+  // Now release the in-flight healSingleTab PING -> MUST NOT churn top-frame port (still 1 connect)!
+  releaseInFlightPing?.();
+  await sw.ready;
+  assert.equal(
+    topEnv.getConnects(),
+    1,
+    'In-flight healSingleTab PING must not churn an already-connected port for the same swInstanceId',
+  );
+
+  // Trigger SW heartbeat alarm -> orphaned subframe (half-open from before SW boot) MUST reconnect, while top-frame stays at 1!
+  alarmListener?.({ name: 'gwap_sw_heartbeat_v1' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(topEnv.getConnects(), 1, 'Alarm broadcast must not churn healthy top-frame port');
+  assert.equal(subEnv.getConnects(), 2, 'Alarm broadcast must heal half-open subframe port');
+  assert.equal(sw.tabs.get(88)?.subframePorts.size, 1);
+
+  sw.dispose();
+  topEnv.engine.stop();
+  subEnv.engine.stop();
+});
+
+test('v0.2.9 [Interrogate-4]: collectPageScanSnapshot isolates throwing onShadowRoot callbacks without aborting scan', async () => {
+  const { collectPageScanSnapshot } = await import('../src/shared/scan-context.mjs');
+  const btn = {
+    nodeType: 1,
+    tagName: 'BUTTON',
+    id: '',
+    className: '',
+    childNodes: [{ nodeType: 3, nodeValue: 'Allow' }],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+  };
+  const sr = { nodeType: 11, childNodes: [btn] };
+  const host = {
+    nodeType: 1,
+    tagName: 'DIV',
+    id: '',
+    className: '',
+    shadowRoot: sr,
+    childNodes: [],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+  };
+  const root = {
+    nodeType: 1,
+    tagName: 'MAIN',
+    id: '',
+    className: '',
+    childNodes: [host],
+    getAttribute: () => null,
+    hasAttribute: () => false,
+  };
+
+  const snap = collectPageScanSnapshot(root, () => {
+    throw new Error('observer fault');
+  });
+  assert.equal(snap.candidates.length, 1, 'Throwing onShadowRoot callback must never abort DOM scan');
+});
