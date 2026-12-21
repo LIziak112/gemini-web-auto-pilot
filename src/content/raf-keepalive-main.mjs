@@ -1,10 +1,12 @@
 /**
  * MAIN-world background rAF keepalive for Gemini Web.
  *
- * When `document.hidden === false` (foreground), passes straight through to native
- * `requestAnimationFrame` with zero wrapper allocations or virtual-ID maps.
- * When `document.hidden === true` (background) and Auto-Pilot is active, falls back
- * to unpatched `setTimeout(32ms)` and drains up to 4 chained rAF batches on `RAF_WAKE_EVENT`.
+ * - Foreground (`document.hidden === false`): delegates directly to native `requestAnimationFrame`
+ *   and returns the native handle while tracking in-flight callbacks so any pending frame at the
+ *   moment of a `visible -> hidden` tab switch is cancelled on native rAF and rescued into the
+ *   hidden queue (preventing single-flight UI render schedulers from deadlocking on tab switch).
+ * - Background (`document.hidden === true`): queues onto unpatched `setTimeout(32ms)` captured at
+ *   `document_start` and drains up to 4 microtask-chained rAF batches per `RAF_WAKE_EVENT`.
  */
 export function installMainWorldRafKeepalive(win = globalThis.window, doc = globalThis.document) {
   if (!win || !doc) return false;
@@ -25,7 +27,7 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
     // Cross-origin top frame check is safe to continue on standard web protocols
   }
 
-  const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v2__');
+  const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v3__');
   const RAF_WAKE_EVENT = '__gwap_raf_wake__';
   if (win[INSTALLED_FLAG]) return false;
 
@@ -52,7 +54,9 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
   const VIRTUAL_ID_MAX = 0x7ffffff0;
 
   let nextVirtualId = VIRTUAL_ID_MIN;
+  let lastTimestamp = 0;
   let hiddenBatchTimer = null;
+  const inFlightFg = new Map();
   const pendingHidden = new Map();
 
   const isPaused = () => doc.documentElement?.dataset?.gwapActive === '0';
@@ -60,6 +64,12 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
     win.performance && typeof win.performance.now === 'function'
       ? win.performance.now()
       : Date.now();
+
+  const monotonicTs = (candidateTs) => {
+    const raw = Number.isFinite(candidateTs) ? candidateTs : readNow();
+    if (raw > lastTimestamp) lastTimestamp = raw;
+    return lastTimestamp;
+  };
 
   const invokeCallback = (cb, ts) => {
     try {
@@ -75,12 +85,27 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
     hiddenBatchTimer = origSetTimeout.call(win, flushHiddenBatch, HIDDEN_FRAME_INTERVAL_MS);
   }
 
+  function rescueInFlightForegroundFrames() {
+    if (doc.hidden !== true || inFlightFg.size === 0 || isPaused()) return false;
+    const entries = Array.from(inFlightFg.entries());
+    inFlightFg.clear();
+    for (let i = 0; i < entries.length; i++) {
+      const [nid, cb] = entries[i];
+      if (typeof origCaf === 'function') {
+        origCaf.call(win, nid);
+      }
+      pendingHidden.set(nid, cb);
+    }
+    return entries.length > 0;
+  }
+
   function flushHiddenBatch() {
     hiddenBatchTimer = null;
+    rescueInFlightForegroundFrames();
     if (pendingHidden.size === 0) return;
 
     const ids = Array.from(pendingHidden.keys());
-    const ts = readNow();
+    const ts = monotonicTs(readNow());
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
       const cb = pendingHidden.get(id);
@@ -97,7 +122,11 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
     doc.addEventListener(
       'visibilitychange',
       () => {
-        if (doc.hidden !== true && pendingHidden.size > 0) {
+        if (doc.hidden === true) {
+          if (rescueInFlightForegroundFrames()) {
+            scheduleHiddenBatch();
+          }
+        } else if (pendingHidden.size > 0) {
           if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
             origClearTimeout.call(win, hiddenBatchTimer);
             hiddenBatchTimer = null;
@@ -120,6 +149,7 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
       RAF_WAKE_EVENT,
       () => {
         if (doc.hidden !== true || isPaused()) return;
+        rescueInFlightForegroundFrames();
         let remaining = MAX_WAKE_BATCHES;
         const drain = () => {
           while (remaining > 0 && pendingHidden.size > 0 && doc.hidden === true && !isPaused()) {
@@ -141,6 +171,7 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
             wakeMicrotaskInFlight = false;
             return;
           }
+          rescueInFlightForegroundFrames();
           if (pendingHidden.size > 0) drain();
           if (hop < 6 && remaining > 0 && doc.hidden === true && !isPaused()) {
             enqueueMicrotask(step);
@@ -156,11 +187,32 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
 
   win.requestAnimationFrame = {
     requestAnimationFrame(callback) {
-      if (typeof callback !== 'function' || doc.hidden !== true || isPaused()) {
+      if (typeof callback !== 'function' || isPaused()) {
         return origRaf.call(win, callback);
       }
-      const id = nextVirtualId;
+      if (doc.hidden !== true) {
+        let nativeId = 0;
+        let settled = false;
+        let hasAssignedId = false;
+        nativeId = origRaf.call(win, (ts) => {
+          settled = true;
+          if (hasAssignedId) inFlightFg.delete(nativeId);
+          callback(monotonicTs(ts));
+        });
+        hasAssignedId = true;
+        if (!settled) {
+          inFlightFg.set(nativeId, callback);
+        }
+        return nativeId;
+      }
+
+      rescueInFlightForegroundFrames();
+      let id = nextVirtualId;
       nextVirtualId = nextVirtualId >= VIRTUAL_ID_MAX ? VIRTUAL_ID_MIN : nextVirtualId + 1;
+      while (pendingHidden.has(id)) {
+        id = nextVirtualId;
+        nextVirtualId = nextVirtualId >= VIRTUAL_ID_MAX ? VIRTUAL_ID_MIN : nextVirtualId + 1;
+      }
       pendingHidden.set(id, callback);
       scheduleHiddenBatch();
       return id;
@@ -169,6 +221,12 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
 
   win.cancelAnimationFrame = {
     cancelAnimationFrame(handle) {
+      if (inFlightFg.delete(handle)) {
+        if (typeof origCaf === 'function') {
+          origCaf.call(win, handle);
+        }
+        return;
+      }
       if (pendingHidden.delete(handle)) {
         if (pendingHidden.size === 0 && hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
           origClearTimeout.call(win, hiddenBatchTimer);

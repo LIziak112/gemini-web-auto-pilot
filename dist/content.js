@@ -1182,7 +1182,7 @@
     const FLAG_INSIDE_ALERT = 4;
     const FLAG_INSIDE_MODEL_RESPONSE = 8;
 
-    function collectPageScanSnapshot(root) {
+    function collectPageScanSnapshot(root, onShadowRoot = null) {
       const snapshot = {
         isStreaming: false,
         blockingModal: null,
@@ -1284,6 +1284,9 @@
           }
 
           if (node.shadowRoot) {
+            if (typeof onShadowRoot === 'function' && (nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
+              onShadowRoot(node.shadowRoot);
+            }
             stackNodes.push(node.shadowRoot);
             stackFlags.push(nextFlags);
           }
@@ -2208,6 +2211,7 @@
     const { MSG_TYPES, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS } = __mod_1;
 
     const PORT_RECONNECT_DELAY_MS = 60;
+    const WAKE_IDLE_ACK_INTERVAL_MS = 20_000;
 
     function createKeepaliveTransport({
       chrome,
@@ -2222,6 +2226,7 @@
       let invalidated = false;
       let port = null;
       let connectedAt = 0;
+      let lastInboundAckAt = 0;
       let rapidDrops = 0;
       let rotateTimer = null;
       let reconnectTimer = null;
@@ -2310,6 +2315,7 @@
           if (!nextPort) return;
           port = nextPort;
           connectedAt = Number(now()) || 0;
+          lastInboundAckAt = connectedAt;
 
           if (prevPort && prevPort !== nextPort) {
             try {
@@ -2322,16 +2328,23 @@
           nextPort.onMessage?.addListener?.((msg) => {
             if (!msg || typeof msg !== 'object' || port !== nextPort) return;
             rapidDrops = 0;
+            const nowTs = Number(now()) || 0;
             if (msg.type === MSG_TYPES.PING && active && !invalidated) {
               const threshold =
                 typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
                   ? msg.rotateIntervalMs
                   : PORT_ROTATE_INTERVAL_MS;
-              const elapsed = (Number(now()) || 0) - connectedAt;
+              const elapsed = nowTs - connectedAt;
               if (connectedAt > 0 && elapsed >= threshold) {
                 connect();
               } else {
-                send({ type: MSG_TYPES.PONG, ts: now() });
+                lastInboundAckAt = nowTs;
+                send({ type: MSG_TYPES.PONG, ts: nowTs });
+              }
+            } else if (msg.type === MSG_TYPES.WAKE_TICK && active && !invalidated) {
+              if (nowTs - lastInboundAckAt >= WAKE_IDLE_ACK_INTERVAL_MS) {
+                lastInboundAckAt = nowTs;
+                send({ type: MSG_TYPES.PONG, ts: nowTs });
               }
             }
             onInboundMessage?.(msg);
@@ -2414,7 +2427,16 @@
         return true;
       }
 
-      return { start, stop, send, ensureConnected, isContextValid };
+      function reconnect() {
+        if (!isContextValid()) {
+          markInvalidated();
+          return false;
+        }
+        if (active) connect();
+        return true;
+      }
+
+      return { start, stop, send, ensureConnected, reconnect, isContextValid };
     }
 
     return { createKeepaliveTransport };
@@ -2439,6 +2461,7 @@
       const {
         document: doc = globalThis.document,
         window: win = globalThis.window,
+        navigator: nav = env.navigator !== undefined ? env.navigator : win?.navigator,
         chrome = globalThis.chrome,
         location = win?.location || globalThis.location,
         timerApi = globalThis,
@@ -2460,6 +2483,9 @@
       let needsHistoricalCapture = false;
       let lastEmittedSignature = '';
       let postWakeMicrotaskInFlight = false;
+      let lockSeq = 0;
+      let activeLockToken = 0;
+      let releaseFreezeLock = null;
       const pendingClickTimers = new Set();
       const inFlightClickByButton = new Map();
 
@@ -2481,6 +2507,57 @@
       function isEffectiveEnabled() {
         if (isBlockedBySameOriginTopFrame()) return false;
         return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
+      }
+
+      function syncFreezeLock() {
+        const wantLock =
+          isTopFrame &&
+          started &&
+          !contextInvalidated &&
+          isEffectiveEnabled() &&
+          tabState.breakerState === BREAKER_STATES.CLOSED &&
+          isEligibleChatRoute(tabState.routePath);
+
+        if (!wantLock) {
+          if (activeLockToken !== 0) {
+            activeLockToken = 0;
+            if (typeof releaseFreezeLock === 'function') {
+              const release = releaseFreezeLock;
+              releaseFreezeLock = null;
+              release();
+            }
+          }
+          return;
+        }
+
+        if (activeLockToken !== 0) return;
+        const locksApi = nav?.locks;
+        if (!locksApi || typeof locksApi.request !== 'function') return;
+        lockSeq += 1;
+        const token = lockSeq;
+        activeLockToken = token;
+        void (async () => {
+          try {
+            await locksApi.request(
+              `gwap-keepalive-${tabState.sessionId}-${token}`,
+              () =>
+                new Promise((resolve) => {
+                  if (activeLockToken !== token) {
+                    resolve();
+                    return;
+                  }
+                  releaseFreezeLock = resolve;
+                }),
+            );
+          } catch {
+            // ignore restricted Web Lock contexts
+          } finally {
+            if (activeLockToken === token) {
+              activeLockToken = 0;
+              releaseFreezeLock = null;
+            }
+          }
+        })();
       }
 
       function schedulePostWakeMicrotaskScan() {
@@ -2629,6 +2706,7 @@
       });
 
       function emitState({ force = false } = {}) {
+        syncFreezeLock();
         if (contextInvalidated) return;
         const snap = getStateSnapshot();
         const sig = [
@@ -2735,7 +2813,7 @@
         const root = doc?.body;
         if (!root) return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
 
-        const pageSnapshot = collectPageScanSnapshot(root);
+        const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
         if (needsHistoricalCapture) {
           needsHistoricalCapture = false;
@@ -2901,6 +2979,7 @@
       function stop() {
         if (!started) return;
         started = false;
+        syncFreezeLock();
         cancelPendingActionTimers();
         domMonitor.stop();
         transport.stop();
@@ -2949,9 +3028,10 @@
         emitState({ force: true });
       }
 
-      function notifyVisibilityOrResume() {
+      function notifyVisibilityOrResume({ forceReconnect = false } = {}) {
         if (!started || contextInvalidated) return;
-        if (!transport.ensureConnected() && contextInvalidated) return;
+        const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected();
+        if (!ok && contextInvalidated) return;
         if (location?.pathname && location.pathname !== tabState.routePath) {
           handleRouteTransition(location.pathname);
         } else {
@@ -2963,7 +3043,8 @@
       function handleRuntimeMessage(msg, _sender, sendResponse) {
         if (!msg || typeof msg !== 'object') return false;
         if (msg.type === MSG_TYPES.PING) {
-          transport.ensureConnected();
+          if (msg.reconnectPort) transport.reconnect();
+          else transport.ensureConnected();
           if (started) {
             pulseHiddenRaf();
             scanNow();
@@ -3526,7 +3607,7 @@
     }
 
     function bootContentScript(globalEnv = globalThis) {
-      const { window: win, document: doc, chrome, location } = globalEnv;
+      const { window: win, document: doc, navigator: nav, chrome, location } = globalEnv;
       if (!win || !doc || !chrome?.runtime?.id) return null;
       if (win.__GWAP_BOOTED__) return win.__GWAP_BOOTED__;
 
@@ -3637,7 +3718,7 @@
       const onRuntimeMessage = (msg, sender, sendResponse) => {
         if (destroyed || !engine) return false;
         if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
-          engine.notifyVisibilityOrResume();
+          engine.notifyVisibilityOrResume({ forceReconnect: Boolean(msg.reconnectPort) });
           return false;
         }
         return engine.handleRuntimeMessage(msg, sender, sendResponse);
@@ -3708,6 +3789,7 @@
         engine = createContentAutoPilot({
           document: doc,
           window: win,
+          navigator: nav || win.navigator,
           chrome,
           location: location || win.location,
           isTopFrame,

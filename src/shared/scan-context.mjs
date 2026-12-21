@@ -17,7 +17,7 @@ const FLAG_INSIDE_USER_QUERY = 2;
 const FLAG_INSIDE_ALERT = 4;
 const FLAG_INSIDE_MODEL_RESPONSE = 8;
 
-export function collectPageScanSnapshot(root) {
+export function collectPageScanSnapshot(root, onShadowRoot = null) {
   const snapshot = {
     isStreaming: false,
     blockingModal: null,
@@ -119,6 +119,9 @@ export function collectPageScanSnapshot(root) {
       }
 
       if (node.shadowRoot) {
+        if (typeof onShadowRoot === 'function' && (nextFlags & FLAG_EXCLUDED_FOR_ACTIONS) === 0) {
+          onShadowRoot(node.shadowRoot);
+        }
         stackNodes.push(node.shadowRoot);
         stackFlags.push(nextFlags);
       }

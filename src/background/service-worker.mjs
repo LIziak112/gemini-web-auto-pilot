@@ -253,7 +253,12 @@ export function initBackgroundServiceWorker({
   };
 
   const pingTopFrameBounded = async (tabId) => {
-    const rpcPromise = sendTabRpc(chromeApi, tabId, { type: MSG_TYPES.PING, ts: getNow() }, { frameId: 0 });
+    const rpcPromise = sendTabRpc(
+      chromeApi,
+      tabId,
+      { type: MSG_TYPES.PING, ts: getNow(), reconnectPort: true },
+      { frameId: 0 },
+    );
     let timeoutId = null;
     try {
       const timeoutPromise = new Promise((resolve) => {

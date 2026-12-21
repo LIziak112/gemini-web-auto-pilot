@@ -41,6 +41,7 @@ export function createContentAutoPilot(env = {}) {
   const {
     document: doc = globalThis.document,
     window: win = globalThis.window,
+    navigator: nav = env.navigator !== undefined ? env.navigator : win?.navigator,
     chrome = globalThis.chrome,
     location = win?.location || globalThis.location,
     timerApi = globalThis,
@@ -62,6 +63,9 @@ export function createContentAutoPilot(env = {}) {
   let needsHistoricalCapture = false;
   let lastEmittedSignature = '';
   let postWakeMicrotaskInFlight = false;
+  let lockSeq = 0;
+  let activeLockToken = 0;
+  let releaseFreezeLock = null;
   const pendingClickTimers = new Set();
   const inFlightClickByButton = new Map();
 
@@ -83,6 +87,57 @@ export function createContentAutoPilot(env = {}) {
   function isEffectiveEnabled() {
     if (isBlockedBySameOriginTopFrame()) return false;
     return computeEffectiveEnabled(policy.globalEnabled, tabState.tabEnabledOverride);
+  }
+
+  function syncFreezeLock() {
+    const wantLock =
+      isTopFrame &&
+      started &&
+      !contextInvalidated &&
+      isEffectiveEnabled() &&
+      tabState.breakerState === BREAKER_STATES.CLOSED &&
+      isEligibleChatRoute(tabState.routePath);
+
+    if (!wantLock) {
+      if (activeLockToken !== 0) {
+        activeLockToken = 0;
+        if (typeof releaseFreezeLock === 'function') {
+          const release = releaseFreezeLock;
+          releaseFreezeLock = null;
+          release();
+        }
+      }
+      return;
+    }
+
+    if (activeLockToken !== 0) return;
+    const locksApi = nav?.locks;
+    if (!locksApi || typeof locksApi.request !== 'function') return;
+    lockSeq += 1;
+    const token = lockSeq;
+    activeLockToken = token;
+    void (async () => {
+      try {
+        await locksApi.request(
+          `gwap-keepalive-${tabState.sessionId}-${token}`,
+          () =>
+            new Promise((resolve) => {
+              if (activeLockToken !== token) {
+                resolve();
+                return;
+              }
+              releaseFreezeLock = resolve;
+            }),
+        );
+      } catch {
+        // ignore restricted Web Lock contexts
+      } finally {
+        if (activeLockToken === token) {
+          activeLockToken = 0;
+          releaseFreezeLock = null;
+        }
+      }
+    })();
   }
 
   function schedulePostWakeMicrotaskScan() {
@@ -231,6 +286,7 @@ export function createContentAutoPilot(env = {}) {
   });
 
   function emitState({ force = false } = {}) {
+    syncFreezeLock();
     if (contextInvalidated) return;
     const snap = getStateSnapshot();
     const sig = [
@@ -337,7 +393,7 @@ export function createContentAutoPilot(env = {}) {
     const root = doc?.body;
     if (!root) return { executed: 0, deferred: 0, tripped: false, blocked: false, actionsCount: 0 };
 
-    const pageSnapshot = collectPageScanSnapshot(root);
+    const pageSnapshot = collectPageScanSnapshot(root, domMonitor.observeShadowRoot);
 
     if (needsHistoricalCapture) {
       needsHistoricalCapture = false;
@@ -503,6 +559,7 @@ export function createContentAutoPilot(env = {}) {
   function stop() {
     if (!started) return;
     started = false;
+    syncFreezeLock();
     cancelPendingActionTimers();
     domMonitor.stop();
     transport.stop();
@@ -551,9 +608,10 @@ export function createContentAutoPilot(env = {}) {
     emitState({ force: true });
   }
 
-  function notifyVisibilityOrResume() {
+  function notifyVisibilityOrResume({ forceReconnect = false } = {}) {
     if (!started || contextInvalidated) return;
-    if (!transport.ensureConnected() && contextInvalidated) return;
+    const ok = forceReconnect ? transport.reconnect() : transport.ensureConnected();
+    if (!ok && contextInvalidated) return;
     if (location?.pathname && location.pathname !== tabState.routePath) {
       handleRouteTransition(location.pathname);
     } else {
@@ -565,7 +623,8 @@ export function createContentAutoPilot(env = {}) {
   function handleRuntimeMessage(msg, _sender, sendResponse) {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === MSG_TYPES.PING) {
-      transport.ensureConnected();
+      if (msg.reconnectPort) transport.reconnect();
+      else transport.ensureConnected();
       if (started) {
         pulseHiddenRaf();
         scanNow();

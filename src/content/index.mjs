@@ -50,7 +50,7 @@ function readHotReloadHandoverState(doc) {
 }
 
 export function bootContentScript(globalEnv = globalThis) {
-  const { window: win, document: doc, chrome, location } = globalEnv;
+  const { window: win, document: doc, navigator: nav, chrome, location } = globalEnv;
   if (!win || !doc || !chrome?.runtime?.id) return null;
   if (win.__GWAP_BOOTED__) return win.__GWAP_BOOTED__;
 
@@ -161,7 +161,7 @@ export function bootContentScript(globalEnv = globalThis) {
   const onRuntimeMessage = (msg, sender, sendResponse) => {
     if (destroyed || !engine) return false;
     if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
-      engine.notifyVisibilityOrResume();
+      engine.notifyVisibilityOrResume({ forceReconnect: Boolean(msg.reconnectPort) });
       return false;
     }
     return engine.handleRuntimeMessage(msg, sender, sendResponse);
@@ -232,6 +232,7 @@ export function bootContentScript(globalEnv = globalThis) {
     engine = createContentAutoPilot({
       document: doc,
       window: win,
+      navigator: nav || win.navigator,
       chrome,
       location: location || win.location,
       isTopFrame,

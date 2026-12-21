@@ -5,6 +5,7 @@ import {
 } from '../shared/contracts.mjs';
 
 const PORT_RECONNECT_DELAY_MS = 60;
+const WAKE_IDLE_ACK_INTERVAL_MS = 20_000;
 
 export function createKeepaliveTransport({
   chrome,
@@ -19,6 +20,7 @@ export function createKeepaliveTransport({
   let invalidated = false;
   let port = null;
   let connectedAt = 0;
+  let lastInboundAckAt = 0;
   let rapidDrops = 0;
   let rotateTimer = null;
   let reconnectTimer = null;
@@ -107,6 +109,7 @@ export function createKeepaliveTransport({
       if (!nextPort) return;
       port = nextPort;
       connectedAt = Number(now()) || 0;
+      lastInboundAckAt = connectedAt;
 
       if (prevPort && prevPort !== nextPort) {
         try {
@@ -119,16 +122,23 @@ export function createKeepaliveTransport({
       nextPort.onMessage?.addListener?.((msg) => {
         if (!msg || typeof msg !== 'object' || port !== nextPort) return;
         rapidDrops = 0;
+        const nowTs = Number(now()) || 0;
         if (msg.type === MSG_TYPES.PING && active && !invalidated) {
           const threshold =
             typeof msg.rotateIntervalMs === 'number' && msg.rotateIntervalMs > 0
               ? msg.rotateIntervalMs
               : PORT_ROTATE_INTERVAL_MS;
-          const elapsed = (Number(now()) || 0) - connectedAt;
+          const elapsed = nowTs - connectedAt;
           if (connectedAt > 0 && elapsed >= threshold) {
             connect();
           } else {
-            send({ type: MSG_TYPES.PONG, ts: now() });
+            lastInboundAckAt = nowTs;
+            send({ type: MSG_TYPES.PONG, ts: nowTs });
+          }
+        } else if (msg.type === MSG_TYPES.WAKE_TICK && active && !invalidated) {
+          if (nowTs - lastInboundAckAt >= WAKE_IDLE_ACK_INTERVAL_MS) {
+            lastInboundAckAt = nowTs;
+            send({ type: MSG_TYPES.PONG, ts: nowTs });
           }
         }
         onInboundMessage?.(msg);
@@ -211,5 +221,14 @@ export function createKeepaliveTransport({
     return true;
   }
 
-  return { start, stop, send, ensureConnected, isContextValid };
+  function reconnect() {
+    if (!isContextValid()) {
+      markInvalidated();
+      return false;
+    }
+    if (active) connect();
+    return true;
+  }
+
+  return { start, stop, send, ensureConnected, reconnect, isContextValid };
 }
