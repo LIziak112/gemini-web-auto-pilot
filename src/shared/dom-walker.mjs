@@ -369,6 +369,7 @@ function isUnslottedLightDomChild(el) {
 
 export function getParentAcrossShadow(node) {
   if (!node) return null;
+  if (node.assignedSlot) return node.assignedSlot;
   if (node.parentElement) return node.parentElement;
   if (node.parentNode) {
     if (node.parentNode.nodeType === 1) return node.parentNode;
@@ -451,7 +452,27 @@ export function isElementVisibleAndEnabled(btn) {
   }
 
   const innerTarget = resolveClickableTarget(btn);
-  if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) return false;
+  if (innerTarget && innerTarget !== btn) {
+    if (isDisabledElement(innerTarget)) return false;
+    const innerHasNativeVis = typeof innerTarget.checkVisibility === 'function';
+    if (
+      innerHasNativeVis &&
+      !innerTarget.checkVisibility({
+        checkOpacity: !isHiddenTab,
+        checkVisibilityCSS: true,
+        contentVisibilityAuto: false,
+      })
+    ) {
+      return false;
+    }
+    if (
+      findAncestorAcrossShadow(innerTarget, (el) =>
+        isHardHiddenOrExitingAncestor(el, win, !innerHasNativeVis),
+      )
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 

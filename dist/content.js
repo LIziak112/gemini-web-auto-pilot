@@ -152,6 +152,15 @@
         rawApproved <= 1_000_000
           ? rawApproved
           : 0;
+      const rawBreakerState = initial?.breakerState;
+      const breakerState =
+        typeof rawBreakerState === 'string' && Object.values(BREAKER_STATES).includes(rawBreakerState)
+          ? rawBreakerState
+          : BREAKER_STATES.CLOSED;
+      const breakerReason =
+        breakerState !== BREAKER_STATES.CLOSED && typeof initial?.breakerReason === 'string'
+          ? initial.breakerReason.slice(0, 240)
+          : '';
 
       return {
         sessionId: generateRuntimeId('gwap'),
@@ -167,8 +176,8 @@
         lastResponseFingerprint: '',
         recentResponseFingerprints: [],
         lastResponseLength: 0,
-        breakerState: BREAKER_STATES.CLOSED,
-        breakerReason: '',
+        breakerState,
+        breakerReason,
       };
     }
 
@@ -729,6 +738,7 @@
 
     function getParentAcrossShadow(node) {
       if (!node) return null;
+      if (node.assignedSlot) return node.assignedSlot;
       if (node.parentElement) return node.parentElement;
       if (node.parentNode) {
         if (node.parentNode.nodeType === 1) return node.parentNode;
@@ -811,7 +821,27 @@
       }
 
       const innerTarget = resolveClickableTarget(btn);
-      if (innerTarget && innerTarget !== btn && isDisabledElement(innerTarget)) return false;
+      if (innerTarget && innerTarget !== btn) {
+        if (isDisabledElement(innerTarget)) return false;
+        const innerHasNativeVis = typeof innerTarget.checkVisibility === 'function';
+        if (
+          innerHasNativeVis &&
+          !innerTarget.checkVisibility({
+            checkOpacity: !isHiddenTab,
+            checkVisibilityCSS: true,
+            contentVisibilityAuto: false,
+          })
+        ) {
+          return false;
+        }
+        if (
+          findAncestorAcrossShadow(innerTarget, (el) =>
+            isHardHiddenOrExitingAncestor(el, win, !innerHasNativeVis),
+          )
+        ) {
+          return false;
+        }
+      }
       return true;
     }
 
@@ -1975,7 +2005,7 @@
 
   // --- src/content/dom-observer.mjs ---
   const __mod_10 = (() => {
-    const { WALK_ACTIONS, findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode, isStopOrStreamingElement, walkShadowTree } = __mod_4;
+    const { STREAMING_SKIP_TAGS, WALK_ACTIONS, findAncestorAcrossShadow, getUpperTag, isButtonCandidateElement, isExcludedSubtreeNode, isStopOrStreamingElement, walkShadowTree } = __mod_4;
 
     const OBSERVER_OPTIONS = {
       childList: true,
@@ -1989,6 +2019,19 @@
       if (!node) return true;
       const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
       return el ? Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode)) : false;
+    }
+
+    function isStreamingIgnoredTarget(node) {
+      if (!node) return true;
+      const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+      return el
+        ? Boolean(
+            findAncestorAcrossShadow(
+              el,
+              (cur) => STREAMING_SKIP_TAGS.has(getUpperTag(cur)) || cur.id === 'gwap-hud-host',
+            ),
+          )
+        : false;
     }
 
     function isInsideButtonCandidate(node) {
@@ -2089,7 +2132,10 @@
             }
 
             if (m.type === 'attributes' && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
-              stopRemoved = true;
+              if (!isStreamingIgnoredTarget(m.target)) {
+                stopRemoved = true;
+              }
+              continue;
             }
             if (m.removedNodes && m.removedNodes.length > 0) {
               for (let r = 0; r < m.removedNodes.length; r++) {
@@ -3438,14 +3484,21 @@
 
   // --- src/content/index.mjs ---
   const __mod_0 = (() => {
-    const { MSG_TYPES, STORAGE_KEY_POLICY, generateRuntimeId, normalizePolicyConfig } = __mod_1;
+    const { BREAKER_STATES, MSG_TYPES, STORAGE_KEY_POLICY, generateRuntimeId, normalizePolicyConfig } = __mod_1;
     const { readPolicyStorage, sendRuntimeRpc, writePolicyStorage } = __mod_2;
     const { createContentAutoPilot } = __mod_3;
     const { createInPageHud } = __mod_12;
 
     function readHotReloadHandoverState(doc) {
       const ds = doc?.documentElement?.dataset;
-      if (!ds) return { tabEnabledOverride: null, approvedCount: 0 };
+      if (!ds) {
+        return {
+          tabEnabledOverride: null,
+          approvedCount: 0,
+          breakerState: BREAKER_STATES.CLOSED,
+          breakerReason: '',
+        };
+      }
 
       const rawOverride = ds.gwapTabOverride;
       const tabEnabledOverride =
@@ -3459,7 +3512,17 @@
           ? parsedCount
           : 0;
 
-      return { tabEnabledOverride, approvedCount };
+      const rawBreaker = ds.gwapBreakerState;
+      const breakerState =
+        typeof rawBreaker === 'string' && Object.values(BREAKER_STATES).includes(rawBreaker)
+          ? rawBreaker
+          : BREAKER_STATES.CLOSED;
+      const breakerReason =
+        breakerState !== BREAKER_STATES.CLOSED && typeof ds.gwapBreakerReason === 'string'
+          ? ds.gwapBreakerReason
+          : '';
+
+      return { tabEnabledOverride, approvedCount, breakerState, breakerReason };
     }
 
     function bootContentScript(globalEnv = globalThis) {
@@ -3517,6 +3580,13 @@
           else delete ds.gwapTabOverride;
           if (typeof snapshot.approvedCount === 'number' && Number.isFinite(snapshot.approvedCount)) {
             ds.gwapApprovedCount = String(Math.max(0, Math.floor(snapshot.approvedCount)));
+          }
+          if (snapshot.breakerState && snapshot.breakerState !== BREAKER_STATES.CLOSED) {
+            ds.gwapBreakerState = snapshot.breakerState;
+            ds.gwapBreakerReason = String(snapshot.breakerReason || '');
+          } else {
+            delete ds.gwapBreakerState;
+            delete ds.gwapBreakerReason;
           }
         }
       };
@@ -3597,12 +3667,16 @@
               const snap = engine.getStateSnapshot();
               if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
                 engine.setTabOverride(null);
-                void sendRuntimeRpc(chrome, {
-                  type: MSG_TYPES.SET_TAB_OVERRIDE,
-                  enabled: null,
-                  isolateOthers: true,
-                });
-                void commitPolicy({ globalEnabled: true });
+                void (async () => {
+                  const swAck = await sendRuntimeRpc(chrome, {
+                    type: MSG_TYPES.SET_TAB_OVERRIDE,
+                    enabled: null,
+                    isolateOthers: true,
+                  });
+                  if (swAck === null) {
+                    await commitPolicy({ globalEnabled: true });
+                  }
+                })();
                 return;
               }
               const nextOverride = snap.effectiveEnabled ? false : null;

@@ -149,6 +149,15 @@ const __mod_1 = (() => {
       rawApproved <= 1_000_000
         ? rawApproved
         : 0;
+    const rawBreakerState = initial?.breakerState;
+    const breakerState =
+      typeof rawBreakerState === 'string' && Object.values(BREAKER_STATES).includes(rawBreakerState)
+        ? rawBreakerState
+        : BREAKER_STATES.CLOSED;
+    const breakerReason =
+      breakerState !== BREAKER_STATES.CLOSED && typeof initial?.breakerReason === 'string'
+        ? initial.breakerReason.slice(0, 240)
+        : '';
 
     return {
       sessionId: generateRuntimeId('gwap'),
@@ -164,8 +173,8 @@ const __mod_1 = (() => {
       lastResponseFingerprint: '',
       recentResponseFingerprints: [],
       lastResponseLength: 0,
-      breakerState: BREAKER_STATES.CLOSED,
-      breakerReason: '',
+      breakerState,
+      breakerReason,
     };
   }
 
@@ -685,14 +694,18 @@ const __mod_0 = (() => {
       }
     };
 
+    const isPollableTabEntry = (entry) =>
+      !entry.discarded &&
+      !entry.frozen &&
+      (Boolean(entry.port) || entry.subframePorts.size > 0) &&
+      isEligibleChatRoute(entry.routePath) &&
+      computeEffectiveEnabled(policy.globalEnabled, entry.tabEnabledOverride) &&
+      entry.breakerState === BREAKER_STATES.CLOSED;
+
     const hasActiveConnectedTab = () => {
       if (disposed || !policy.globalEnabled) return false;
       for (const entry of tabs.values()) {
-        if (entry.discarded || entry.frozen) continue;
-        if (!entry.port && entry.subframePorts.size === 0) continue;
-        if (!computeEffectiveEnabled(policy.globalEnabled, entry.tabEnabledOverride)) continue;
-        if (entry.breakerState !== BREAKER_STATES.CLOSED) continue;
-        return true;
+        if (isPollableTabEntry(entry)) return true;
       }
       return false;
     };
@@ -721,13 +734,7 @@ const __mod_0 = (() => {
         }
         const sentAt = getNow();
         for (const entry of tabs.values()) {
-          if (
-            !entry.discarded &&
-            !entry.frozen &&
-            (entry.port || entry.subframePorts.size > 0) &&
-            computeEffectiveEnabled(policy.globalEnabled, entry.tabEnabledOverride) &&
-            entry.breakerState === BREAKER_STATES.CLOSED
-          ) {
+          if (isPollableTabEntry(entry)) {
             broadcastToTabPorts(entry, {
               type: MSG_TYPES.WAKE_TICK,
               reason: 'sw_active_poll',
@@ -760,7 +767,9 @@ const __mod_0 = (() => {
         entry.breakerState = patch.breakerState;
         entry.breakerReason = typeof patch.breakerReason === 'string' ? patch.breakerReason : '';
       }
-      if (patch.tabEnabledOverride === null || typeof patch.tabEnabledOverride === 'boolean') {
+      if (!prevSession && entry.tabEnabledOverride === false && patch.tabEnabledOverride === null) {
+        safePortPost(entry.port, { type: MSG_TYPES.SET_TAB_OVERRIDE, enabled: false });
+      } else if (patch.tabEnabledOverride === null || typeof patch.tabEnabledOverride === 'boolean') {
         entry.tabEnabledOverride = patch.tabEnabledOverride;
       }
       if (prevSession && entry.sessionId && prevSession !== entry.sessionId) {
@@ -1044,12 +1053,15 @@ const __mod_0 = (() => {
         syncTabSideEffects(entry);
         ensureActivePoll();
         const delivered = broadcastToTabPorts(entry, payload);
-        if (!delivered && typeof chromeApi?.tabs?.sendMessage === 'function') {
-          void (async () => {
-            const res = await sendTabRpc(chromeApi, targetTabId, payload);
-            sendResponse?.({ ok: res.ok, tabId: targetTabId });
-          })();
-          return true;
+        if (typeof chromeApi?.tabs?.sendMessage === 'function') {
+          if (!delivered) {
+            void (async () => {
+              const res = await sendTabRpc(chromeApi, targetTabId, payload);
+              sendResponse?.({ ok: res.ok, tabId: targetTabId });
+            })();
+            return true;
+          }
+          void sendTabRpc(chromeApi, targetTabId, payload);
         }
         sendResponse?.({ ok: delivered, tabId: targetTabId });
         return false;

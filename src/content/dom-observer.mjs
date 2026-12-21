@@ -1,4 +1,5 @@
 import {
+  STREAMING_SKIP_TAGS,
   WALK_ACTIONS,
   findAncestorAcrossShadow,
   getUpperTag,
@@ -20,6 +21,19 @@ function isExcludedOrHudTarget(node) {
   if (!node) return true;
   const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
   return el ? Boolean(findAncestorAcrossShadow(el, isExcludedSubtreeNode)) : false;
+}
+
+function isStreamingIgnoredTarget(node) {
+  if (!node) return true;
+  const el = node.nodeType === 1 ? node : node.parentElement || node.parentNode;
+  return el
+    ? Boolean(
+        findAncestorAcrossShadow(
+          el,
+          (cur) => STREAMING_SKIP_TAGS.has(getUpperTag(cur)) || cur.id === 'gwap-hud-host',
+        ),
+      )
+    : false;
 }
 
 function isInsideButtonCandidate(node) {
@@ -120,7 +134,10 @@ export function createDomMutationMonitor({
         }
 
         if (m.type === 'attributes' && m.target?.nodeType === 1 && isStopOrStreamingElement(m.target)) {
-          stopRemoved = true;
+          if (!isStreamingIgnoredTarget(m.target)) {
+            stopRemoved = true;
+          }
+          continue;
         }
         if (m.removedNodes && m.removedNodes.length > 0) {
           for (let r = 0; r < m.removedNodes.length; r++) {

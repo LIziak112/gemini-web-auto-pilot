@@ -32,11 +32,38 @@ export function maskNonCodeRegions(source) {
   let prevToken = '';
   let prevWasOp = true;
   const condParens = [];
+  const tplDepthStack = [];
 
   const blank = (start, end) => {
     for (let k = start; k < end; k++) {
       if (chars[k] !== '\n' && chars[k] !== '\r') chars[k] = ' ';
     }
+  };
+
+  const consumeTemplateSpan = (fromIdx) => {
+    let p = fromIdx + 1;
+    while (p < len) {
+      if (source[p] === '\\') {
+        p += 2;
+      } else if (source[p] === '`') {
+        p += 1;
+        blank(fromIdx, p);
+        prevToken = '`';
+        prevWasOp = false;
+        return p;
+      } else if (source[p] === '$' && source[p + 1] === '{') {
+        p += 2;
+        blank(fromIdx, p);
+        tplDepthStack.push(0);
+        prevToken = '${';
+        prevWasOp = true;
+        return p;
+      } else {
+        p += 1;
+      }
+    }
+    blank(fromIdx, p);
+    return p;
   };
 
   while (i < len) {
@@ -59,7 +86,23 @@ export function maskNonCodeRegions(source) {
       blank(start, i);
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === '`') {
+    if (ch === '`') {
+      i = consumeTemplateSpan(i);
+      continue;
+    }
+    if (tplDepthStack.length > 0) {
+      if (ch === '{') {
+        tplDepthStack[tplDepthStack.length - 1] += 1;
+      } else if (ch === '}') {
+        if (tplDepthStack[tplDepthStack.length - 1] === 0) {
+          tplDepthStack.pop();
+          i = consumeTemplateSpan(i);
+          continue;
+        }
+        tplDepthStack[tplDepthStack.length - 1] -= 1;
+      }
+    }
+    if (ch === "'" || ch === '"') {
       const quote = ch;
       const start = i;
       i += 1;

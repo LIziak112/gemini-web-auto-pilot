@@ -149,6 +149,15 @@ const __mod_1 = (() => {
       rawApproved <= 1_000_000
         ? rawApproved
         : 0;
+    const rawBreakerState = initial?.breakerState;
+    const breakerState =
+      typeof rawBreakerState === 'string' && Object.values(BREAKER_STATES).includes(rawBreakerState)
+        ? rawBreakerState
+        : BREAKER_STATES.CLOSED;
+    const breakerReason =
+      breakerState !== BREAKER_STATES.CLOSED && typeof initial?.breakerReason === 'string'
+        ? initial.breakerReason.slice(0, 240)
+        : '';
 
     return {
       sessionId: generateRuntimeId('gwap'),
@@ -164,8 +173,8 @@ const __mod_1 = (() => {
       lastResponseFingerprint: '',
       recentResponseFingerprints: [],
       lastResponseLength: 0,
-      breakerState: BREAKER_STATES.CLOSED,
-      breakerReason: '',
+      breakerState,
+      breakerReason,
     };
   }
 
@@ -578,7 +587,7 @@ const __mod_3 = (() => {
 // --- src/popup/popup.mjs ---
 const __mod_0 = (() => {
   const { BREAKER_STATES, MSG_TYPES, STORAGE_KEY_POLICY, computeEffectiveEnabled, extractGeminiPathname, normalizePolicyConfig } = __mod_1;
-  const { checkGeminiHostPermission, createTimerDriver, invokeChromeMethod, queryGeminiTabs, readPolicyStorage, safeAsync, sendTabRpc, writePolicyStorage } = __mod_2;
+  const { checkGeminiHostPermission, createTimerDriver, invokeChromeMethod, queryGeminiTabs, readPolicyStorage, safeAsync, sendRuntimeRpc, sendTabRpc, writePolicyStorage } = __mod_2;
   const { isEligibleChatRoute } = __mod_3;
 
   const CUSTOM_LABELS_DEBOUNCE_MS = 250;
@@ -710,22 +719,33 @@ const __mod_0 = (() => {
       const resumingFromGlobalOff = !policy.globalEnabled && !effectiveEnabled;
       const nextOverride = effectiveEnabled ? false : null;
 
+      const swAck = await sendRuntimeRpc(chromeApi, {
+        type: MSG_TYPES.SET_TAB_OVERRIDE,
+        tabId: tab.tabId,
+        enabled: nextOverride,
+        ...(resumingFromGlobalOff ? { isolateOthers: true } : {}),
+      });
+
       if (resumingFromGlobalOff) {
-        const pauseTasks = [];
-        for (let i = 0; i < lastTabs.length; i++) {
-          const sibling = lastTabs[i];
-          if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
-            pauseTasks.push(
-              sendTabRpc(chromeApi, sibling.tabId, {
-                type: MSG_TYPES.SET_TAB_OVERRIDE,
-                enabled: false,
-              }),
-            );
+        if (swAck === null) {
+          const pauseTasks = [];
+          for (let i = 0; i < lastTabs.length; i++) {
+            const sibling = lastTabs[i];
+            if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
+              pauseTasks.push(
+                sendTabRpc(chromeApi, sibling.tabId, {
+                  type: MSG_TYPES.SET_TAB_OVERRIDE,
+                  enabled: false,
+                }),
+              );
+            }
           }
+          if (pauseTasks.length > 0) await Promise.all(pauseTasks);
+          policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
+          await writePolicyStorage(chromeApi, policy);
+        } else {
+          policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
         }
-        if (pauseTasks.length > 0) await Promise.all(pauseTasks);
-        policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
-        await writePolicyStorage(chromeApi, policy);
         syncForm();
       }
 
@@ -737,6 +757,7 @@ const __mod_0 = (() => {
     };
 
     const handleResetBreaker = async (tabId) => {
+      await sendRuntimeRpc(chromeApi, { type: MSG_TYPES.RESET_TAB_BREAKER, tabId });
       await sendTabRpc(chromeApi, tabId, { type: MSG_TYPES.RESET_TAB_BREAKER });
       await refreshTabs();
     };

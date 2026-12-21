@@ -1,4 +1,5 @@
 import {
+  BREAKER_STATES,
   MSG_TYPES,
   STORAGE_KEY_POLICY,
   generateRuntimeId,
@@ -14,7 +15,14 @@ import { createInPageHud } from './hud.mjs';
 
 function readHotReloadHandoverState(doc) {
   const ds = doc?.documentElement?.dataset;
-  if (!ds) return { tabEnabledOverride: null, approvedCount: 0 };
+  if (!ds) {
+    return {
+      tabEnabledOverride: null,
+      approvedCount: 0,
+      breakerState: BREAKER_STATES.CLOSED,
+      breakerReason: '',
+    };
+  }
 
   const rawOverride = ds.gwapTabOverride;
   const tabEnabledOverride =
@@ -28,7 +36,17 @@ function readHotReloadHandoverState(doc) {
       ? parsedCount
       : 0;
 
-  return { tabEnabledOverride, approvedCount };
+  const rawBreaker = ds.gwapBreakerState;
+  const breakerState =
+    typeof rawBreaker === 'string' && Object.values(BREAKER_STATES).includes(rawBreaker)
+      ? rawBreaker
+      : BREAKER_STATES.CLOSED;
+  const breakerReason =
+    breakerState !== BREAKER_STATES.CLOSED && typeof ds.gwapBreakerReason === 'string'
+      ? ds.gwapBreakerReason
+      : '';
+
+  return { tabEnabledOverride, approvedCount, breakerState, breakerReason };
 }
 
 export function bootContentScript(globalEnv = globalThis) {
@@ -86,6 +104,13 @@ export function bootContentScript(globalEnv = globalThis) {
       else delete ds.gwapTabOverride;
       if (typeof snapshot.approvedCount === 'number' && Number.isFinite(snapshot.approvedCount)) {
         ds.gwapApprovedCount = String(Math.max(0, Math.floor(snapshot.approvedCount)));
+      }
+      if (snapshot.breakerState && snapshot.breakerState !== BREAKER_STATES.CLOSED) {
+        ds.gwapBreakerState = snapshot.breakerState;
+        ds.gwapBreakerReason = String(snapshot.breakerReason || '');
+      } else {
+        delete ds.gwapBreakerState;
+        delete ds.gwapBreakerReason;
       }
     }
   };
@@ -166,12 +191,16 @@ export function bootContentScript(globalEnv = globalThis) {
           const snap = engine.getStateSnapshot();
           if (!currentPolicy.globalEnabled && !snap.effectiveEnabled) {
             engine.setTabOverride(null);
-            void sendRuntimeRpc(chrome, {
-              type: MSG_TYPES.SET_TAB_OVERRIDE,
-              enabled: null,
-              isolateOthers: true,
-            });
-            void commitPolicy({ globalEnabled: true });
+            void (async () => {
+              const swAck = await sendRuntimeRpc(chrome, {
+                type: MSG_TYPES.SET_TAB_OVERRIDE,
+                enabled: null,
+                isolateOthers: true,
+              });
+              if (swAck === null) {
+                await commitPolicy({ globalEnabled: true });
+              }
+            })();
             return;
           }
           const nextOverride = snap.effectiveEnabled ? false : null;

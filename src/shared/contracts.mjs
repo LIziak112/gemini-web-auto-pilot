@@ -147,6 +147,15 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now(), ini
     rawApproved <= 1_000_000
       ? rawApproved
       : 0;
+  const rawBreakerState = initial?.breakerState;
+  const breakerState =
+    typeof rawBreakerState === 'string' && Object.values(BREAKER_STATES).includes(rawBreakerState)
+      ? rawBreakerState
+      : BREAKER_STATES.CLOSED;
+  const breakerReason =
+    breakerState !== BREAKER_STATES.CLOSED && typeof initial?.breakerReason === 'string'
+      ? initial.breakerReason.slice(0, 240)
+      : '';
 
   return {
     sessionId: generateRuntimeId('gwap'),
@@ -162,7 +171,7 @@ export function createTabSessionState(pathname = '/app', nowMs = Date.now(), ini
     lastResponseFingerprint: '',
     recentResponseFingerprints: [],
     lastResponseLength: 0,
-    breakerState: BREAKER_STATES.CLOSED,
-    breakerReason: '',
+    breakerState,
+    breakerReason,
   };
 }

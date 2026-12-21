@@ -13,6 +13,7 @@ import {
   queryGeminiTabs,
   readPolicyStorage,
   safeAsync,
+  sendRuntimeRpc,
   sendTabRpc,
   writePolicyStorage,
 } from '../shared/chrome-bridge.mjs';
@@ -147,22 +148,33 @@ export function initPopup(env = globalThis) {
     const resumingFromGlobalOff = !policy.globalEnabled && !effectiveEnabled;
     const nextOverride = effectiveEnabled ? false : null;
 
+    const swAck = await sendRuntimeRpc(chromeApi, {
+      type: MSG_TYPES.SET_TAB_OVERRIDE,
+      tabId: tab.tabId,
+      enabled: nextOverride,
+      ...(resumingFromGlobalOff ? { isolateOthers: true } : {}),
+    });
+
     if (resumingFromGlobalOff) {
-      const pauseTasks = [];
-      for (let i = 0; i < lastTabs.length; i++) {
-        const sibling = lastTabs[i];
-        if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
-          pauseTasks.push(
-            sendTabRpc(chromeApi, sibling.tabId, {
-              type: MSG_TYPES.SET_TAB_OVERRIDE,
-              enabled: false,
-            }),
-          );
+      if (swAck === null) {
+        const pauseTasks = [];
+        for (let i = 0; i < lastTabs.length; i++) {
+          const sibling = lastTabs[i];
+          if (sibling && typeof sibling.tabId === 'number' && sibling.tabId !== tab.tabId) {
+            pauseTasks.push(
+              sendTabRpc(chromeApi, sibling.tabId, {
+                type: MSG_TYPES.SET_TAB_OVERRIDE,
+                enabled: false,
+              }),
+            );
+          }
         }
+        if (pauseTasks.length > 0) await Promise.all(pauseTasks);
+        policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
+        await writePolicyStorage(chromeApi, policy);
+      } else {
+        policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
       }
-      if (pauseTasks.length > 0) await Promise.all(pauseTasks);
-      policy = normalizePolicyConfig({ ...policy, globalEnabled: true });
-      await writePolicyStorage(chromeApi, policy);
       syncForm();
     }
 
@@ -174,6 +186,7 @@ export function initPopup(env = globalThis) {
   };
 
   const handleResetBreaker = async (tabId) => {
+    await sendRuntimeRpc(chromeApi, { type: MSG_TYPES.RESET_TAB_BREAKER, tabId });
     await sendTabRpc(chromeApi, tabId, { type: MSG_TYPES.RESET_TAB_BREAKER });
     await refreshTabs();
   };
