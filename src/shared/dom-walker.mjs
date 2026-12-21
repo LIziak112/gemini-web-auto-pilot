@@ -495,7 +495,7 @@ export function isElementVisibleAndEnabled(btn) {
     const isFlatTreeVisible = btn.checkVisibility({
       checkOpacity: !isHiddenTab,
       checkVisibilityCSS: true,
-      contentVisibilityAuto: true,
+      contentVisibilityAuto: !isHiddenTab,
     });
     if (!isFlatTreeVisible) return false;
   }
@@ -517,10 +517,21 @@ export function isElementVisibleAndEnabled(btn) {
           const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
           if (!animAllowed) return false;
         } else if (!chain.hasCoupledAnimatedFadeNode) {
-          // Non-zero opacity on <button> with inherited pointer-events: none is ONLY tolerated
-          // when an ancestor card/dialog below <main> has BOTH opacity < 1 AND an active enter animation
-          // on that exact same ancestor element.
-          return false;
+          const inAnimatedApprovalCard =
+            chain.hasActiveAnimation &&
+            Boolean(
+              findAncestorAcrossShadow(
+                btn,
+                (el) =>
+                  el !== btn &&
+                  typeof el.getAttribute === 'function' &&
+                  (el.getAttribute('data-test-id') === 'confirmation-action-card' ||
+                    /approval$/i.test(String(el.getAttribute('data-card-style') || ''))),
+              ),
+            );
+          if (!inAnimatedApprovalCard) {
+            return false;
+          }
         }
       }
     }

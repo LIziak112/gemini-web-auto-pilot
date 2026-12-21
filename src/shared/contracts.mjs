@@ -6,6 +6,7 @@ export const SW_HEARTBEAT_ALARM_NAME = 'gwap_sw_heartbeat_v1';
 // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
 export const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
 export const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+export const RAF_WAKE_EVENT = '__gwap_raf_wake__';
 export const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
 export const ACTION_TIERS = Object.freeze({

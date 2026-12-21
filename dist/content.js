@@ -11,6 +11,7 @@
     // Official Chrome 120+ alarms minimum period floor is 0.5 minutes (30s)
     const SW_HEARTBEAT_PERIOD_MINUTES = 0.5;
     const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+    const RAF_WAKE_EVENT = '__gwap_raf_wake__';
     const CLICKED_AT_ATTR = 'data-gwap-clicked-at';
 
     const ACTION_TIERS = Object.freeze({
@@ -186,7 +187,7 @@
       };
     }
 
-    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
+    return Object.freeze({ STORAGE_KEY_POLICY, SESSION_KEY_TABS, PORT_NAME_KEEPALIVE, PORT_ROTATE_INTERVAL_MS, SW_HEARTBEAT_ALARM_NAME, SW_HEARTBEAT_PERIOD_MINUTES, SHADOW_ATTACHED_EVENT, RAF_WAKE_EVENT, CLICKED_AT_ATTR, ACTION_TIERS, BREAKER_STATES, MSG_TYPES, DEFAULT_POLICY_CONFIG, normalizePolicyConfig, normalizeTabOverride, generateRuntimeId, computeEffectiveEnabled, createTabSessionState });
   })();
 
   // --- src/shared/chrome-bridge.mjs ---
@@ -228,6 +229,10 @@
       return { now, setTimer, clearTimer, setPoll, clearPoll };
     }
 
+    function isAsyncFunction(fn) {
+      return typeof fn === 'function' && fn.constructor?.name === 'AsyncFunction';
+    }
+
     async function safeAsync(fn) {
       try {
         return await fn();
@@ -249,7 +254,7 @@
     async function invokeChromeMethod(target, method, ...args) {
       if (!target || typeof method !== 'function') return undefined;
       try {
-        if (method.length > args.length) {
+        if (!isAsyncFunction(method) && method.length > args.length) {
           return await new Promise((resolve) => {
             method.call(target, ...args, (val) => {
               void globalThis.chrome?.runtime?.lastError;
@@ -267,7 +272,7 @@
       if (!storageArea || typeof storageArea.get !== 'function') return undefined;
       try {
         let items;
-        if (storageArea.get.length >= 2) {
+        if (!isAsyncFunction(storageArea.get) && storageArea.get.length >= 2) {
           items = await new Promise((resolve) => {
             storageArea.get([key], (val) => {
               void chromeApi?.runtime?.lastError;
@@ -303,44 +308,74 @@
       }
     }
 
+    function isGeminiTabCandidate(tab) {
+      if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) return false;
+      const rawUrl =
+        typeof tab.url === 'string' && tab.url.length > 0
+          ? tab.url
+          : typeof tab.pendingUrl === 'string'
+            ? tab.pendingUrl
+            : '';
+      return rawUrl.startsWith('https://gemini.google.com/');
+    }
+
     async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
       const tabsApi = chromeApi?.tabs;
       if (!tabsApi || typeof tabsApi.query !== 'function') return null;
       const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+      if (Array.isArray(result) && result.length > 0) {
+        return result;
+      }
+      const allTabs = await invokeChromeMethod(tabsApi, tabsApi.query, {});
+      if (Array.isArray(allTabs)) {
+        const matched = allTabs.filter(isGeminiTabCandidate);
+        if (matched.length > 0) return matched;
+      }
       return Array.isArray(result) ? result : null;
     }
 
-    async function sendTabRpc(chromeApi, tabId, payload) {
+    async function checkGeminiHostPermission(chromeApi) {
+      const permsApi = chromeApi?.permissions;
+      if (!permsApi || typeof permsApi.contains !== 'function') return true;
+      const granted = await invokeChromeMethod(permsApi, permsApi.contains, {
+        origins: ['https://gemini.google.com/*'],
+      });
+      return granted !== false;
+    }
+
+    async function sendTabRpc(chromeApi, tabId, payload, options = undefined) {
       const tabsApi = chromeApi?.tabs;
       const fn = tabsApi?.sendMessage;
       if (typeof fn !== 'function') return { ok: false, response: null };
+      const callArgs = options !== undefined ? [tabId, payload, options] : [tabId, payload];
       try {
-        if (fn.length >= 3) {
+        if (!isAsyncFunction(fn) && fn.length > callArgs.length) {
           return await new Promise((resolve) => {
-            fn.call(tabsApi, tabId, payload, (val) => {
+            fn.call(tabsApi, ...callArgs, (val) => {
               const err = chromeApi?.runtime?.lastError;
               if (err) resolve({ ok: false, response: null });
               else resolve({ ok: true, response: val ?? null });
             });
           });
         }
-        const response = await fn.call(tabsApi, tabId, payload);
+        const response = await fn.call(tabsApi, ...callArgs);
         return { ok: true, response: response ?? null };
       } catch {
         return { ok: false, response: null };
       }
     }
 
-    async function sendRuntimeRpc(chromeApi, msg) {
+    async function invokeRuntimeSendMessage(chromeApi, msg) {
       const runtime = chromeApi?.runtime;
       const fn = runtime?.sendMessage;
       if (typeof fn !== 'function') return null;
       try {
-        if (fn.length >= 2) {
+        if (!isAsyncFunction(fn) && fn.length >= 2) {
           const res = await new Promise((resolve) => {
             fn.call(runtime, msg, (val) => {
-              void chromeApi?.runtime?.lastError;
-              resolve(val ?? null);
+              const err = chromeApi?.runtime?.lastError;
+              if (err) resolve(null);
+              else resolve(val ?? null);
             });
           });
           return res;
@@ -352,7 +387,29 @@
       }
     }
 
-    return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, sendTabRpc, sendRuntimeRpc });
+    async function sendRuntimeRpc(chromeApi, msg, { timeoutMs = 0, timerApi = globalThis } = {}) {
+      const rpcPromise = invokeRuntimeSendMessage(chromeApi, msg);
+      if (!(timeoutMs > 0)) {
+        return await rpcPromise;
+      }
+      const { setTimer, clearTimer } = createTimerDriver(timerApi);
+      let timerId = null;
+      try {
+        const timeoutPromise = new Promise((resolve) => {
+          timerId = setTimer(() => {
+            timerId = null;
+            resolve(null);
+          }, timeoutMs);
+        });
+        return await Promise.race([rpcPromise, timeoutPromise]);
+      } finally {
+        if (timerId !== null) {
+          clearTimer(timerId);
+        }
+      }
+    }
+
+    return Object.freeze({ createTimerDriver, safeAsync, safePortPost, invokeChromeMethod, readStorageKey, readPolicyStorage, writePolicyStorage, queryGeminiTabs, checkGeminiHostPermission, sendTabRpc, sendRuntimeRpc });
   })();
 
   // --- src/shared/dom-walker.mjs ---
@@ -854,7 +911,7 @@
         const isFlatTreeVisible = btn.checkVisibility({
           checkOpacity: !isHiddenTab,
           checkVisibilityCSS: true,
-          contentVisibilityAuto: true,
+          contentVisibilityAuto: !isHiddenTab,
         });
         if (!isFlatTreeVisible) return false;
       }
@@ -876,10 +933,21 @@
               const animAllowed = chain.sawAnimationApi ? chain.hasActiveAnimation : true;
               if (!animAllowed) return false;
             } else if (!chain.hasCoupledAnimatedFadeNode) {
-              // Non-zero opacity on <button> with inherited pointer-events: none is ONLY tolerated
-              // when an ancestor card/dialog below <main> has BOTH opacity < 1 AND an active enter animation
-              // on that exact same ancestor element.
-              return false;
+              const inAnimatedApprovalCard =
+                chain.hasActiveAnimation &&
+                Boolean(
+                  findAncestorAcrossShadow(
+                    btn,
+                    (el) =>
+                      el !== btn &&
+                      typeof el.getAttribute === 'function' &&
+                      (el.getAttribute('data-test-id') === 'confirmation-action-card' ||
+                        /approval$/i.test(String(el.getAttribute('data-card-style') || ''))),
+                  ),
+                );
+              if (!inAnimatedApprovalCard) {
+                return false;
+              }
             }
           }
         }
@@ -2949,7 +3017,7 @@
 
   // --- src/content/engine.mjs ---
   const __gwap_m10_engine = (() => {
-    const { ACTION_TIERS, BREAKER_STATES, CLICKED_AT_ATTR, MSG_TYPES, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
+    const { ACTION_TIERS, BREAKER_STATES, CLICKED_AT_ATTR, MSG_TYPES, RAF_WAKE_EVENT, computeEffectiveEnabled, createTabSessionState, normalizePolicyConfig, normalizeTabOverride } = __gwap_m0_contracts;
     const { createTimerDriver } = __gwap_m1_chrome_bridge;
     const { collectCandidateButtonsFast, extractCleanButtonLabel, findAncestorAcrossShadow, isElementVisibleAndEnabled } = __gwap_m2_dom_walker;
     const { findTopmostBlockingModal, isBlockingModalElement, isEligibleChatRoute, isSafeActionContext, scoreActionLabel, selectBestActions } = __gwap_m4_matcher;
@@ -3077,11 +3145,24 @@
         clearTimer,
         getReadyPayload: getStateSnapshot,
         onInboundMessage: (msg) => {
+          const pulseHiddenRaf = () => {
+            if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
+              const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
+              const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
+              try {
+                doc.dispatchEvent(evt);
+              } catch {
+                // ignore synthetic doc mocks without EventTarget
+              }
+            }
+          };
           if (msg.type === MSG_TYPES.WAKE_TICK) {
+            pulseHiddenRaf();
             if (shouldScanOnWakePulse()) {
               scanNow();
             }
           } else if (msg.type === MSG_TYPES.PING) {
+            pulseHiddenRaf();
             if (doc?.hidden === true || shouldScanOnWakePulse()) {
               scanNow();
             }
@@ -4202,6 +4283,11 @@
 
       const onRuntimeMessage = (msg, sender, sendResponse) => {
         if (destroyed || !engine) return false;
+        // Prevent child about:blank / subframes from hijacking tab-level PING responses and clobbering top-frame telemetry
+        if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
+          engine.notifyVisibilityOrResume();
+          return false;
+        }
         return engine.handleRuntimeMessage(msg, sender, sendResponse);
       };
 

@@ -459,3 +459,64 @@ test('v0.2.5 [Repro-5]: Popup discovers uncommitted pendingUrl tabs via empty-qu
   );
   popupB.dispose();
 });
+
+test('v0.2.5 [Repro-6]: Hidden background tab bypasses off-viewport content-visibility:auto false-negatives and drains MAIN-world rAF frames on WAKE_TICK', async () => {
+  const { isElementVisibleAndEnabled } = await import('../src/shared/dom-walker.mjs');
+  const { installMainWorldRafKeepalive } = await import('../src/content/raf-keepalive-main.mjs');
+  const { RAF_WAKE_EVENT } = await import('../src/shared/contracts.mjs');
+
+  // 1. Off-viewport content-visibility:auto in hidden background tab
+  const hiddenDoc = { hidden: true, defaultView: { getComputedStyle: () => ({ opacity: '1', pointerEvents: 'auto', display: 'block', visibility: 'visible' }) } };
+  let lastCvOpts = null;
+  const offViewportBtn = {
+    isConnected: true,
+    disabled: false,
+    ownerDocument: hiddenDoc,
+    getAttribute: () => null,
+    checkVisibility: (opts) => {
+      lastCvOpts = opts;
+      return opts.contentVisibilityAuto ? false : true;
+    },
+  };
+  assert.equal(
+    isElementVisibleAndEnabled(offViewportBtn),
+    true,
+    'Hidden background tab must set contentVisibilityAuto:false so off-viewport appended confirmation cards still click',
+  );
+  assert.equal(lastCvOpts?.contentVisibilityAuto, false);
+
+  // 2. MAIN-world rAF cascading frames drain immediately on RAF_WAKE_EVENT even when setTimeout is 60s-throttled
+  const listeners = new Map();
+  const mockDoc = {
+    hidden: true,
+    documentElement: { dataset: { gwapActive: '1' } },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent(evt) {
+      for (const fn of listeners.get(evt.type) || []) fn(evt);
+    },
+  };
+  const mockWin = {
+    performance: { now: () => 1000 },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame() {},
+    // Simulate Chrome 5-minute background 60s setTimeout throttling (never fires synchronously!)
+    setTimeout: () => 99,
+    clearTimeout() {},
+  };
+  installMainWorldRafKeepalive(mockWin, mockDoc);
+
+  let frameSteps = 0;
+  mockWin.requestAnimationFrame(() => {
+    frameSteps += 1;
+    mockWin.requestAnimationFrame(() => {
+      frameSteps += 1;
+    });
+  });
+  assert.equal(frameSteps, 0, 'Throttled background setTimeout has not fired yet');
+
+  mockDoc.dispatchEvent({ type: RAF_WAKE_EVENT });
+  assert.equal(frameSteps, 2, 'RAF_WAKE_EVENT from unthrottled SW WAKE_TICK must immediately drain cascading hidden rAF frames');
+});

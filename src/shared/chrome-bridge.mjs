@@ -35,6 +35,10 @@ export function createTimerDriver(timerApi = globalThis) {
   return { now, setTimer, clearTimer, setPoll, clearPoll };
 }
 
+function isAsyncFunction(fn) {
+  return typeof fn === 'function' && fn.constructor?.name === 'AsyncFunction';
+}
+
 export async function safeAsync(fn) {
   try {
     return await fn();
@@ -56,7 +60,7 @@ export function safePortPost(port, payload) {
 export async function invokeChromeMethod(target, method, ...args) {
   if (!target || typeof method !== 'function') return undefined;
   try {
-    if (method.length > args.length) {
+    if (!isAsyncFunction(method) && method.length > args.length) {
       return await new Promise((resolve) => {
         method.call(target, ...args, (val) => {
           void globalThis.chrome?.runtime?.lastError;
@@ -74,7 +78,7 @@ export async function readStorageKey(storageArea, chromeApi, key) {
   if (!storageArea || typeof storageArea.get !== 'function') return undefined;
   try {
     let items;
-    if (storageArea.get.length >= 2) {
+    if (!isAsyncFunction(storageArea.get) && storageArea.get.length >= 2) {
       items = await new Promise((resolve) => {
         storageArea.get([key], (val) => {
           void chromeApi?.runtime?.lastError;
@@ -110,44 +114,74 @@ export async function writePolicyStorage(chromeApi, policy) {
   }
 }
 
+function isGeminiTabCandidate(tab) {
+  if (!tab || typeof tab.id !== 'number' || !Number.isFinite(tab.id)) return false;
+  const rawUrl =
+    typeof tab.url === 'string' && tab.url.length > 0
+      ? tab.url
+      : typeof tab.pendingUrl === 'string'
+        ? tab.pendingUrl
+        : '';
+  return rawUrl.startsWith('https://gemini.google.com/');
+}
+
 export async function queryGeminiTabs(chromeApi, urlPattern = 'https://gemini.google.com/*') {
   const tabsApi = chromeApi?.tabs;
   if (!tabsApi || typeof tabsApi.query !== 'function') return null;
   const result = await invokeChromeMethod(tabsApi, tabsApi.query, { url: urlPattern });
+  if (Array.isArray(result) && result.length > 0) {
+    return result;
+  }
+  const allTabs = await invokeChromeMethod(tabsApi, tabsApi.query, {});
+  if (Array.isArray(allTabs)) {
+    const matched = allTabs.filter(isGeminiTabCandidate);
+    if (matched.length > 0) return matched;
+  }
   return Array.isArray(result) ? result : null;
 }
 
-export async function sendTabRpc(chromeApi, tabId, payload) {
+export async function checkGeminiHostPermission(chromeApi) {
+  const permsApi = chromeApi?.permissions;
+  if (!permsApi || typeof permsApi.contains !== 'function') return true;
+  const granted = await invokeChromeMethod(permsApi, permsApi.contains, {
+    origins: ['https://gemini.google.com/*'],
+  });
+  return granted !== false;
+}
+
+export async function sendTabRpc(chromeApi, tabId, payload, options = undefined) {
   const tabsApi = chromeApi?.tabs;
   const fn = tabsApi?.sendMessage;
   if (typeof fn !== 'function') return { ok: false, response: null };
+  const callArgs = options !== undefined ? [tabId, payload, options] : [tabId, payload];
   try {
-    if (fn.length >= 3) {
+    if (!isAsyncFunction(fn) && fn.length > callArgs.length) {
       return await new Promise((resolve) => {
-        fn.call(tabsApi, tabId, payload, (val) => {
+        fn.call(tabsApi, ...callArgs, (val) => {
           const err = chromeApi?.runtime?.lastError;
           if (err) resolve({ ok: false, response: null });
           else resolve({ ok: true, response: val ?? null });
         });
       });
     }
-    const response = await fn.call(tabsApi, tabId, payload);
+    const response = await fn.call(tabsApi, ...callArgs);
     return { ok: true, response: response ?? null };
   } catch {
     return { ok: false, response: null };
   }
 }
 
-export async function sendRuntimeRpc(chromeApi, msg) {
+async function invokeRuntimeSendMessage(chromeApi, msg) {
   const runtime = chromeApi?.runtime;
   const fn = runtime?.sendMessage;
   if (typeof fn !== 'function') return null;
   try {
-    if (fn.length >= 2) {
+    if (!isAsyncFunction(fn) && fn.length >= 2) {
       const res = await new Promise((resolve) => {
         fn.call(runtime, msg, (val) => {
-          void chromeApi?.runtime?.lastError;
-          resolve(val ?? null);
+          const err = chromeApi?.runtime?.lastError;
+          if (err) resolve(null);
+          else resolve(val ?? null);
         });
       });
       return res;
@@ -156,5 +190,27 @@ export async function sendRuntimeRpc(chromeApi, msg) {
     return res ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function sendRuntimeRpc(chromeApi, msg, { timeoutMs = 0, timerApi = globalThis } = {}) {
+  const rpcPromise = invokeRuntimeSendMessage(chromeApi, msg);
+  if (!(timeoutMs > 0)) {
+    return await rpcPromise;
+  }
+  const { setTimer, clearTimer } = createTimerDriver(timerApi);
+  let timerId = null;
+  try {
+    const timeoutPromise = new Promise((resolve) => {
+      timerId = setTimer(() => {
+        timerId = null;
+        resolve(null);
+      }, timeoutMs);
+    });
+    return await Promise.race([rpcPromise, timeoutPromise]);
+  } finally {
+    if (timerId !== null) {
+      clearTimer(timerId);
+    }
   }
 }

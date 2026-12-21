@@ -554,7 +554,59 @@ async function runBrowserSuite() {
     );
     console.log('✔ [Scenario 5] Child iframe aggregated to top HUD (HUD=5, 0 iframe HUDs) and /settings gated cleanly');
 
-    console.log('\nALL 5 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
+    // Scenario 6: Dead/unresponsive Service Worker + about:blank iframe -> Popup Active Tabs direct discovery & pause fallback
+    await browserCdp.evalInSession(
+      pageSession,
+      `(() => {
+        history.pushState({}, '', '/agent/cdp-e2e');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        const blankFrame = document.createElement('iframe');
+        blankFrame.id = 'about-blank-probe';
+        blankFrame.src = 'about:blank';
+        document.getElementById('app-root').appendChild(blankFrame);
+      })()`,
+    );
+    await waitFor(
+      async () => (await getHudSnapshot()).state === 'running',
+      { label: 'HUD back to running on /agent/cdp-e2e' },
+    );
+
+    const deadSwPopupCheck = await browserCdp.evalInSession(
+      popupSession,
+      `(async () => {
+        await chrome.storage.session.clear();
+        const mod = await import('./popup.js');
+        const deadChrome = Object.create(chrome);
+        deadChrome.runtime = Object.create(chrome.runtime);
+        deadChrome.runtime.sendMessage = async () => {
+          throw new Error('Could not establish connection. Receiving end does not exist.');
+        };
+        const ctl = mod.initPopup({ document, window, chrome: deadChrome });
+        await ctl.ready;
+        const badge = document.getElementById('popupVersionBadge')?.textContent || '';
+        const row = document.querySelector('.tab-row[data-tab-id="' + ${geminiTabId} + '"]');
+        const subBefore = row?.querySelector('.tab-sub')?.textContent || '';
+        const pauseBtn = row?.querySelector('button[data-action="toggle-tab"]');
+        pauseBtn?.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const badgeAfter = document.querySelector('.tab-row[data-tab-id="' + ${geminiTabId} + '"] .badge')?.textContent || '';
+        ctl.dispose();
+        return { badge, subBefore, badgeAfter };
+      })()`,
+    );
+    assert.equal(deadSwPopupCheck.badge, 'v0.2.5');
+    assert.ok(
+      deadSwPopupCheck.subBefore.includes('已放行 5'),
+      `Popup must read live frame-0 approved count without SW or about:blank clobber (got: ${deadSwPopupCheck.subBefore})`,
+    );
+    assert.equal(deadSwPopupCheck.badgeAfter, '已暂停');
+    await waitFor(
+      async () => (await getHudSnapshot()).state === 'paused',
+      { label: 'Live Gemini tab HUD paused directly from Popup while SW is dead' },
+    );
+    console.log('✔ [Scenario 6] Popup Active Tabs survived dead SW + about:blank subframe (v0.2.5 badge, live count, direct pause)');
+
+    console.log('\nALL 6 REAL CHROMIUM (--headless=new) E2E & MV3 CHAOS SCENARIOS PASSED.');
   } finally {
     browserCdp?.close();
     try {

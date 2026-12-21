@@ -33,6 +33,7 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
   const INSTALLED_FLAG = Symbol.for('__gwap_raf_keepalive_v2__');
   const SHADOW_HOOK_FLAG = Symbol.for('__gwap_shadow_hook_v1__');
   const SHADOW_ATTACHED_EVENT = '__gwap_shadow_attached__';
+  const RAF_WAKE_EVENT = '__gwap_raf_wake__';
 
   const elemProto = win?.Element?.prototype;
   if (elemProto && typeof elemProto.attachShadow === 'function' && !elemProto[SHADOW_HOOK_FLAG]) {
@@ -242,6 +243,20 @@ export function installMainWorldRafKeepalive(win = globalThis.window, doc = glob
           }
           scheduleHiddenBatch();
         } else if (doc.hidden !== true && pendingHidden.size > 0) {
+          if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
+            origClearTimeout.call(win, hiddenBatchTimer);
+            hiddenBatchTimer = null;
+          }
+          flushHiddenBatch();
+        }
+      },
+      true,
+    );
+    doc.addEventListener(
+      RAF_WAKE_EVENT,
+      () => {
+        if (doc.hidden !== true || isExtensionExplicitlyPaused()) return;
+        for (let pass = 0; pass < 4 && pendingHidden.size > 0 && doc.hidden === true; pass++) {
           if (hiddenBatchTimer !== null && typeof origClearTimeout === 'function') {
             origClearTimeout.call(win, hiddenBatchTimer);
             hiddenBatchTimer = null;

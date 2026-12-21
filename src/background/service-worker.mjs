@@ -349,10 +349,15 @@ export function initBackgroundServiceWorker({
     healingTabIds.add(tabId);
     try {
       if (typeof chromeApi?.tabs?.sendMessage === 'function') {
-        const pingRes = await sendTabRpc(chromeApi, tabId, {
-          type: MSG_TYPES.PING,
-          ts: getNow(),
-        });
+        const pingRes = await sendTabRpc(
+          chromeApi,
+          tabId,
+          {
+            type: MSG_TYPES.PING,
+            ts: getNow(),
+          },
+          { frameId: 0 },
+        );
         if (pingRes.ok) {
           if (!disposed && pingRes.response?.telemetry) {
             const updated = registry.updateTelemetry(tabId, pingRes.response.telemetry);
@@ -375,8 +380,9 @@ export function initBackgroundServiceWorker({
     }
   };
 
-  const healDisconnectedTabs = (healMode = 'none') => {
+  const healDisconnectedTabs = async (healMode = 'none') => {
     if (disposed || healMode === 'none') return;
+    const tasks = [];
     for (const entry of registry.tabs.values()) {
       if (entry.port || entry.discarded || entry.frozen || entry.loading) continue;
       if (healMode === 'orphans') {
@@ -384,7 +390,10 @@ export function initBackgroundServiceWorker({
           continue;
         }
       }
-      void healSingleTab(entry.tabId);
+      tasks.push(healSingleTab(entry.tabId));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
     }
   };
 
@@ -403,9 +412,10 @@ export function initBackgroundServiceWorker({
     return diff.changed;
   };
 
-  const reconcileOpenGeminiTabs = async ({ healMode = 'none' } = {}) => {
+  const reconcileOpenGeminiTabs = async ({ healMode = 'none', awaitHeal = false } = {}) => {
     if (disposed || !chromeApi?.tabs?.query) {
-      healDisconnectedTabs(healMode);
+      if (awaitHeal) await healDisconnectedTabs(healMode);
+      else void healDisconnectedTabs(healMode);
       return;
     }
 
@@ -423,7 +433,11 @@ export function initBackgroundServiceWorker({
     }
 
     await reconcileInFlight;
-    healDisconnectedTabs(healMode);
+    if (awaitHeal) {
+      await healDisconnectedTabs(healMode);
+    } else {
+      void healDisconnectedTabs(healMode);
+    }
   };
 
   const hydrateInitialState = async () => {
@@ -727,14 +741,14 @@ export function initBackgroundServiceWorker({
                 syncSubframeEligibility(updated);
               }
               if (updated.pendingSyncOverride || updated.pendingSyncReset) {
-              const raw =
-                msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
-              if (
-                updated.pendingSyncOverride &&
-                raw.tabEnabledOverride === updated.tabEnabledOverride
-              ) {
-                updated.pendingSyncOverride = false;
-              }
+                const raw =
+                  msg.payload && typeof msg.payload === 'object' ? msg.payload : msg;
+                if (
+                  updated.pendingSyncOverride &&
+                  raw.tabEnabledOverride === updated.tabEnabledOverride
+                ) {
+                  updated.pendingSyncOverride = false;
+                }
                 if (
                   updated.pendingSyncReset &&
                   raw.breakerState === BREAKER_STATES.CLOSED
@@ -795,6 +809,20 @@ export function initBackgroundServiceWorker({
     }
   };
 
+  const onTabReplaced = (addedTabId, removedTabId) => {
+    healingTabIds.delete(removedTabId);
+    lastDiscardSettingByTab.delete(removedTabId);
+    lastBadgeByTab.delete(removedTabId);
+    const migrated = registry.replaceTab(addedTabId, removedTabId);
+    if (migrated) {
+      syncTabSideEffects(migrated);
+      ensureActivePoll();
+      maybeApplyPendingUpdate();
+      void persistSessionSnapshots();
+    }
+    void reconcileOpenGeminiTabs({ healMode: 'none' });
+  };
+
   const onTabUpdated = (_tabId, changeInfo, tab) => {
     if (!tab || typeof tab.id !== 'number') return;
     const effectiveUrl = tab.url || tab.pendingUrl || '';
@@ -848,21 +876,21 @@ export function initBackgroundServiceWorker({
     if (!msg || typeof msg !== 'object') return false;
 
     if (msg.type === MSG_TYPES.QUERY_ALL_TABS) {
-      const healMode =
-        msg.heal === 'disconnected' || msg.heal === 'all' ? 'disconnected' : 'orphans';
+      const explicitHeal = msg.heal === 'disconnected' || msg.heal === 'all';
+      const healMode = explicitHeal ? 'disconnected' : 'orphans';
 
       if (!tabsHydrated || (!hydrated && registry.size === 0)) {
         void (async () => {
           await ready;
-          healDisconnectedTabs(healMode);
+          await reconcileOpenGeminiTabs({ healMode, awaitHeal: explicitHeal });
           sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
         })();
         return true;
       }
 
-      if (registry.size === 0 && typeof chromeApi?.tabs?.query === 'function') {
+      if ((explicitHeal || registry.size === 0) && typeof chromeApi?.tabs?.query === 'function') {
         void (async () => {
-          await reconcileOpenGeminiTabs({ healMode });
+          await reconcileOpenGeminiTabs({ healMode, awaitHeal: explicitHeal });
           sendResponse?.({ ok: true, tabs: registry.listSnapshots() });
         })();
         return true;
@@ -957,6 +985,7 @@ export function initBackgroundServiceWorker({
   chromeApi?.runtime?.onConnect?.addListener?.(onConnect);
   chromeApi?.runtime?.onMessage?.addListener?.(onRuntimeMessage);
   chromeApi?.tabs?.onRemoved?.addListener?.(onTabRemoved);
+  chromeApi?.tabs?.onReplaced?.addListener?.(onTabReplaced);
   chromeApi?.tabs?.onUpdated?.addListener?.(onTabUpdated);
   chromeApi?.storage?.onChanged?.addListener?.(onStorageChanged);
   chromeApi?.alarms?.onAlarm?.addListener?.(onAlarm);
@@ -980,6 +1009,7 @@ export function initBackgroundServiceWorker({
     chromeApi?.runtime?.onConnect?.removeListener?.(onConnect);
     chromeApi?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
     chromeApi?.tabs?.onRemoved?.removeListener?.(onTabRemoved);
+    chromeApi?.tabs?.onReplaced?.removeListener?.(onTabReplaced);
     chromeApi?.tabs?.onUpdated?.removeListener?.(onTabUpdated);
     chromeApi?.storage?.onChanged?.removeListener?.(onStorageChanged);
     chromeApi?.alarms?.onAlarm?.removeListener?.(onAlarm);

@@ -164,6 +164,11 @@ export function bootContentScript(globalEnv = globalThis) {
 
   const onRuntimeMessage = (msg, sender, sendResponse) => {
     if (destroyed || !engine) return false;
+    // Prevent child about:blank / subframes from hijacking tab-level PING responses and clobbering top-frame telemetry
+    if (!isTopFrame && msg?.type === MSG_TYPES.PING) {
+      engine.notifyVisibilityOrResume();
+      return false;
+    }
     return engine.handleRuntimeMessage(msg, sender, sendResponse);
   };
 

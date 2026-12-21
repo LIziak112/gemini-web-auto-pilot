@@ -24,7 +24,7 @@ export function extractGeminiPathname(rawUrl) {
 
 function createEmptyEntry(tabId, now, meta = {}) {
   const inferredPath =
-    typeof meta.routePath === 'string' && meta.routePath
+    typeof meta.routePath === 'string' && meta.routePath.startsWith('/')
       ? meta.routePath
       : extractGeminiPathname(meta.url) || '/app';
 
@@ -433,9 +433,13 @@ export class TabRegistry {
     if (typeof patch.sessionId === 'string' && patch.sessionId.length > 0) {
       entry.sessionId = patch.sessionId;
     }
-    if (typeof patch.url === 'string' && patch.url.length > 0) entry.url = patch.url;
+    if (typeof patch.url === 'string' && patch.url.startsWith('https://gemini.google.com/')) {
+      entry.url = patch.url;
+    } else if (!entry.url && typeof patch.url === 'string' && patch.url.length > 0) {
+      entry.url = patch.url;
+    }
     if (typeof patch.title === 'string' && patch.title.length > 0) entry.title = patch.title;
-    if (typeof patch.routePath === 'string' && patch.routePath.length > 0) {
+    if (typeof patch.routePath === 'string' && patch.routePath.startsWith('/')) {
       entry.routePath = patch.routePath;
     }
 
@@ -575,6 +579,57 @@ export class TabRegistry {
     }
     entry.timers.clear();
     return cleared;
+  }
+
+  replaceTab(addedTabId, removedTabId) {
+    if (
+      typeof addedTabId !== 'number' ||
+      !Number.isFinite(addedTabId) ||
+      typeof removedTabId !== 'number' ||
+      !Number.isFinite(removedTabId) ||
+      addedTabId === removedTabId
+    ) {
+      return null;
+    }
+    const oldEntry = this.tabs.get(removedTabId);
+    if (!oldEntry) return this.tabs.get(addedTabId) ?? null;
+
+    this.clearTabTimers(removedTabId);
+    this.tabs.delete(removedTabId);
+
+    const now = this.nowFn();
+    const existing = this.tabs.get(addedTabId);
+    if (existing) {
+      if (!existing.url && oldEntry.url) existing.url = oldEntry.url;
+      if (!existing.title && oldEntry.title) existing.title = oldEntry.title;
+      if (!existing.sessionId && oldEntry.sessionId) existing.sessionId = oldEntry.sessionId;
+      if (oldEntry.mainApprovedCount > existing.mainApprovedCount) {
+        existing.mainApprovedCount = oldEntry.mainApprovedCount;
+      }
+      if (existing.tabEnabledOverride === null && typeof oldEntry.tabEnabledOverride === 'boolean') {
+        existing.tabEnabledOverride = oldEntry.tabEnabledOverride;
+      }
+      if (
+        existing.mainBreakerState === BREAKER_STATES.CLOSED &&
+        oldEntry.mainBreakerState !== BREAKER_STATES.CLOSED
+      ) {
+        existing.mainBreakerState = oldEntry.mainBreakerState;
+        existing.mainBreakerReason = oldEntry.mainBreakerReason;
+      }
+      existing.lastSeenAt = now;
+      this.recomputeApprovedTotal(existing);
+      return existing;
+    }
+
+    oldEntry.tabId = addedTabId;
+    oldEntry.port = null;
+    oldEntry.subframePorts.clear();
+    oldEntry.discarded = true;
+    oldEntry.isStreamingActive = false;
+    oldEntry.lastSeenAt = now;
+    this.recomputeApprovedTotal(oldEntry);
+    this.tabs.set(addedTabId, oldEntry);
+    return oldEntry;
   }
 
   removeTab(tabId) {

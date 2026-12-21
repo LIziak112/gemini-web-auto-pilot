@@ -3,6 +3,7 @@ import {
   BREAKER_STATES,
   CLICKED_AT_ATTR,
   MSG_TYPES,
+  RAF_WAKE_EVENT,
   computeEffectiveEnabled,
   createTabSessionState,
   normalizePolicyConfig,
@@ -151,11 +152,24 @@ export function createContentAutoPilot(env = {}) {
     clearTimer,
     getReadyPayload: getStateSnapshot,
     onInboundMessage: (msg) => {
+      const pulseHiddenRaf = () => {
+        if (doc?.hidden === true && typeof doc.dispatchEvent === 'function') {
+          const EventCtor = typeof win?.Event === 'function' ? win.Event : globalThis.Event;
+          const evt = typeof EventCtor === 'function' ? new EventCtor(RAF_WAKE_EVENT) : { type: RAF_WAKE_EVENT };
+          try {
+            doc.dispatchEvent(evt);
+          } catch {
+            // ignore synthetic doc mocks without EventTarget
+          }
+        }
+      };
       if (msg.type === MSG_TYPES.WAKE_TICK) {
+        pulseHiddenRaf();
         if (shouldScanOnWakePulse()) {
           scanNow();
         }
       } else if (msg.type === MSG_TYPES.PING) {
+        pulseHiddenRaf();
         if (doc?.hidden === true || shouldScanOnWakePulse()) {
           scanNow();
         }
